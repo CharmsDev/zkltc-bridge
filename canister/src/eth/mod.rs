@@ -1,11 +1,20 @@
 //! Ethereum addresses, Charms spells and storage, and the transactions the gas wallet signs.
 
 mod address;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures;
+mod spell;
 mod storage;
+#[cfg(test)]
+mod vectors;
 
 use std::fmt;
 
 pub use address::{EthAddress, address_of, parse_address};
+pub use spell::{
+    CLAIM_PROOF_LEN, EthSpell, EthUtxoRef, ICharms, SPELL_VERSION, beam_out_spell,
+    check_claim_proof, claim_spell, placeholder_anchor, placeholder_spell, transact_calldata,
+};
 pub use storage::{
     Head, IMPLEMENTATION_SLOT, Kind, TAG_T, ZkltcToken, app_key, beam_source_slot, decode_head,
     encode_head, head_slots, utxo_key,
@@ -18,6 +27,10 @@ pub enum EthError {
     ZeroAddress,
     PublicKey,
     MalformedHead,
+    AmountOverflow,
+    ProofLength(usize),
+    ProofVk,
+    ProofInvalid,
 }
 
 impl fmt::Display for EthError {
@@ -28,6 +41,12 @@ impl fmt::Display for EthError {
             Self::ZeroAddress => f.write_str("the zero address is not allowed"),
             Self::PublicKey => f.write_str("not a SEC1 secp256k1 public key"),
             Self::MalformedHead => f.write_str("head record does not match the Charms layout"),
+            Self::AmountOverflow => f.write_str("zkLTC amounts overflow a uint64"),
+            Self::ProofLength(len) => {
+                write!(f, "a claim proof is {CLAIM_PROOF_LEN} bytes, got {len}")
+            }
+            Self::ProofVk => f.write_str("claim proof names another spell vk"),
+            Self::ProofInvalid => f.write_str("claim proof does not verify"),
         }
     }
 }

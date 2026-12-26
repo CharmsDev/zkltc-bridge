@@ -125,6 +125,7 @@ mod tests {
     use alloy_sol_types::SolValue;
 
     use super::*;
+    use crate::eth::vectors::{Json, SPELLS_JSON};
 
     fn plain() -> Head {
         Head {
@@ -183,6 +184,22 @@ mod tests {
         let expected =
             keccak256((0x74u32, FixedBytes([1u8; 32]), FixedBytes([2u8; 32])).abi_encode());
         assert_eq!(token.app_key(), expected.0);
+    }
+
+    #[test]
+    fn golden_app_keys() {
+        let json = Json::parse(SPELLS_JSON);
+        for token in json.get("tokens").items() {
+            let app = token.get("app");
+            let tag = app.get("tag").num().try_into().unwrap();
+            let key = app_key(tag, &app.get("identity").array(), &app.get("vk").array());
+            assert_eq!(key, token.get("appKey").array::<32>());
+        }
+        let vault_vk = json.get("vaultVk").array();
+        for vault in json.get("vaults").items() {
+            let key = app_key(TAG_T, &vault.get("identity").array(), &vault_vk);
+            assert_eq!(key, vault.get("appKey").array::<32>());
+        }
     }
 
     // Offsets from `storage-layout.json`: owner 0, kind 20, index 21, amount 22, all in slot 0.
