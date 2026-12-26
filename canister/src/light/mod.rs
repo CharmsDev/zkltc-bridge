@@ -4,6 +4,8 @@ mod client;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod proof;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 
