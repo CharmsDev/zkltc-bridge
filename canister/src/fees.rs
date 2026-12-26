@@ -22,7 +22,6 @@ pub struct FeeInputs {
     pub proving: u64,
 }
 
-/// Gas limits of the transactions an order sends from the gas wallet.
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GasLimits {
     pub placeholder: u64,
@@ -102,7 +101,7 @@ const INPUT_BASE_WU: u128 = 4 * (36 + 1 + 4);
 const P2WPKH_INPUT_WU: u128 = INPUT_BASE_WU + 1 + (1 + 72) + (1 + 33);
 const SCROLL_INPUT_WU: u128 = INPUT_BASE_WU + SCROLLS_WITNESS_WEIGHT_UNITS as u128;
 const P2WPKH_OUTPUT_WU: u128 = output_wu(22);
-/// P2TR, and P2WSH, the longest payout script a route accepts.
+/// P2TR, the same length as P2WSH, the longest payout script a route accepts.
 const P2TR_OUTPUT_WU: u128 = output_wu(34);
 /// `OP_RETURN`, then the pushes of the marker and the commitment.
 const COMMITMENT_OUTPUT_WU: u128 = output_wu(1 + 1 + SPELL_MARKER.len() + 1 + SPELL_COMMITMENT_LEN);
@@ -469,6 +468,28 @@ mod tests {
     fn rounds_network_fees_up() {
         assert_eq!(ltc_fee(1, 1), 1);
         assert_eq!(eth_cost_litoshis(1, 1, 1), 1);
+    }
+
+    #[test]
+    fn network_fees_saturate_instead_of_wrapping() {
+        assert_eq!(eth_cost_litoshis(2, 1 << 127, 1), u64::MAX);
+        assert_eq!(eth_cost_litoshis(2, 1 << 64, 1 << 63), u64::MAX);
+        assert_eq!(eth_cost_litoshis(u64::MAX, u128::MAX, 0), 0);
+        assert_eq!(ltc_fee(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn pricing_saturates() {
+        let p = pricing(u64::MAX);
+        assert_eq!(
+            p,
+            Pricing {
+                total_cost: u64::MAX,
+                fee_floor: u64::MAX,
+                min_amount: u64::MAX,
+            }
+        );
+        assert_eq!(fee(u64::MAX, &p), Some(u64::MAX));
     }
 
     #[test]
