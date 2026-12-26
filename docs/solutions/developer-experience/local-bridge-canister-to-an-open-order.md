@@ -10,6 +10,7 @@ applies_when:
   - Testing the UI or a client against the real bridge canister on a local icp network
   - A check needs a quote, a held deposit, or an open order, and no Litecoin node or Ethereum light client is running
 symptoms:
+  - "`open_route` returns `Waiting` with `the root key is not cached yet`"
   - "`open_route` returns a deposit address but no quote"
   - "`credit_ltc` fails because the configured `finality_litecoin` canister does not exist locally"
   - Credited deposits stay held and no order opens
@@ -21,9 +22,9 @@ tags: [icp, local-network, bridge-canister, mock-finality, write-once-pins, ui-t
 
 ## Context
 
-`icp deploy` on a local network installs the bridge with the init args in `icp.yaml`. That gets a deposit address and nothing else. A UI check that wants a minimum, a held deposit, or an order's progress runs into four gaps, found while verifying the bridge UI in [PR #4](https://github.com/CharmsDev/zkltc-bridge/pull/4):
+`icp deploy` on a local network installs the bridge with the init args in `icp.yaml`. That gets a deposit address and nothing else. A UI check that wants a minimum, a held deposit, or an order's progress runs into these gaps, found while verifying the bridge UI in [PR #4](https://github.com/CharmsDev/zkltc-bridge/pull/4) and the canister changes in [PR #5](https://github.com/CharmsDev/zkltc-bridge/pull/5):
 
-1. `open_route` returns no quote until the canister has fee bounds and fresh fee inputs.
+1. `open_route` returns `Waiting` until a controller or relayer call caches the canister's root key. Once the key is cached, `open_route` returns no quote until the canister has fee bounds and fresh fee inputs.
 2. The local init args name the mainnet `finality_litecoin` principal, `jgsgy-rqaaa-aaaay-aagka-cai`. It does not exist on a local network, so `credit_ltc` cannot certify a deposit.
 3. Credits are held, and no order opens, until all three write-once pins are set: `zkltc_identity`, `spell_vk` and `v16_falcon_pubkey`. `config()` shows them.
 4. `v16_falcon_pubkey` must parse as a 1,793-byte Falcon-1024 verifying key (`canister/src/config.rs`, `falcon_pubkey`), so placeholder bytes are rejected.
@@ -31,6 +32,15 @@ tags: [icp, local-network, bridge-canister, mock-finality, write-once-pins, ui-t
 ## Guidance
 
 Run these from the repo root after `icp network start -d && icp deploy --yes`.
+
+**Root key.** `credit_ltc` caches the root key before it reads the transaction's outputs. So one call as the deploying identity, a controller, warms the cache. The transaction can be any one that pays no bridge address:
+
+```bash
+icp canister call bridge credit_ltc '(record { tx = blob "\02\00\00\00\01\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\11\00\00\00\00\00\ff\ff\ff\ff\01\e8\03\00\00\00\00\00\00\00\00\00\00\00";
+  tx_index = 0 : nat32; block_hash = blob "<32 zero bytes>"; merkle_branch = vec {} }, null, vec {})'
+```
+
+It credits nothing and needs no finality canister.
 
 **Quote.** Call `set_fee_bounds` with a `FeeBounds` record, then `post_fee_inputs` with values inside the bounds. A small `quote_ttl_secs`, such as 20, lets a test watch quotes expire and refresh. Posting a different `ltc_feerate_kvb` moves the minimum.
 
@@ -51,10 +61,10 @@ icp canister install bridge --mode reinstall --yes --args "$args"
 icp canister call "$mock" mark_final '(blob "<txid escapes>", 100 : nat64)' \
   --candid mocks/finality_litecoin/finality_litecoin.did
 icp canister call bridge credit_ltc '(record { tx = blob "<tx escapes>"; tx_index = 0 : nat32;
-  block_hash = blob "<32 zero bytes>"; merkle_branch = vec {} }, null)'
+  block_hash = blob "<32 zero bytes>"; merkle_branch = vec {} }, null, vec { "<0x destination>" })'
 ```
 
-The txid is the double SHA-256 of the raw transaction, in internal byte order. A deposit below the route's minimum, or any deposit before launch, shows up in `held`.
+The third argument names the route's Ethereum destination. `open_route` stores nothing, so the first credit to a deposit address stores its route. The txid is the double SHA-256 of the raw transaction, in internal byte order. A deposit below the route's minimum, or any deposit before launch, shows up in `held`.
 
 **Launch.** Set the pins with an upgrade. The Falcon key must be real. Print the fixture key from the `fixtures` feature of `zkltc_bridge` with `hex::encode(&zkltc_bridge::ltc::fixtures::falcon_keypair().1)`, in a scratch crate that depends on `canister/` with `features = ["fixtures"]`. Then:
 
