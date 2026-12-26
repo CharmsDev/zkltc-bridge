@@ -314,15 +314,16 @@ async function watchLaunch(): Promise<void> {
   }
 }
 
+form.addEventListener("input", () => {
+  linkUnconfirmed = false;
+});
 form.addEventListener("change", render);
 form.addEventListener("submit", (event) => {
   event.preventDefault();
-  linkUnconfirmed = false;
   void open(selectedChain(), addressInput.value);
 });
 changeButton.addEventListener("click", () => {
   session.abort();
-  linkUnconfirmed = false;
   view = { kind: "choose" };
   history.replaceState(null, "", location.pathname);
   render();
