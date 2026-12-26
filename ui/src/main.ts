@@ -78,10 +78,13 @@ const chooseError = element("choose-error", HTMLParagraphElement);
 const chosen = element("chosen", HTMLDivElement);
 const chosenText = element("chosen-text", HTMLParagraphElement);
 const changeButton = element("change", HTMLButtonElement);
+const linkCue = element("link-cue", HTMLDivElement);
+const confirmButton = element("confirm", HTMLButtonElement);
 const openSteps = ["deposit-step", "send-step", "delivery-step"].map((id) =>
   element(id, HTMLLIElement),
 );
 const sendTo = element("send-to", HTMLParagraphElement);
+const addressRow = element("address-row", HTMLDivElement);
 const depositAddress = element("deposit-address", HTMLElement);
 const copyButton = element("copy", HTMLButtonElement);
 const quoteList = element("quote", HTMLUListElement);
@@ -96,6 +99,7 @@ const delivery = element("delivery", HTMLUListElement);
 
 let view: View = { kind: "choose" };
 let notLive = false;
+let linkUnconfirmed = false;
 let session = new AbortController();
 let connection: Bridge | undefined;
 
@@ -174,7 +178,10 @@ function renderOpen(open: OpenView): void {
     `Receive ${text.receive} on ${text.destinationChain} at `,
     destination,
   );
-  sendTo.textContent = `Send ${text.send} on ${text.sourceChain} to`;
+  sendTo.textContent = linkUnconfirmed
+    ? "Confirm your address in step 1 to see the deposit address."
+    : `Send ${text.send} on ${text.sourceChain} to`;
+  addressRow.hidden = linkUnconfirmed;
   depositAddress.textContent = open.route.depositAddress;
   const live = quoteIsLive(open.route.quote, Date.now() - QUOTE_REFRESH_GRACE_MS);
   const quote = live ? open.route.quote : undefined;
@@ -204,6 +211,7 @@ function render(): void {
   chooseError.textContent = view.kind === "choose" ? (view.error ?? "") : "";
   form.hidden = view.kind === "open";
   chosen.hidden = view.kind !== "open";
+  linkCue.hidden = view.kind !== "open" || !linkUnconfirmed;
   for (const step of openSteps) {
     step.classList.toggle("inactive", view.kind !== "open");
   }
@@ -286,7 +294,9 @@ async function open(chain: Chain, address: string): Promise<void> {
   history.replaceState(null, "", `?${new URLSearchParams({ chain, address: trimmed })}`);
   const focusCopy = form.contains(document.activeElement);
   track(signal, chain, trimmed, route);
-  if (focusCopy) {
+  if (linkUnconfirmed) {
+    confirmButton.focus();
+  } else if (focusCopy) {
     copyButton.focus();
   }
 }
@@ -307,14 +317,21 @@ async function watchLaunch(): Promise<void> {
 form.addEventListener("change", render);
 form.addEventListener("submit", (event) => {
   event.preventDefault();
+  linkUnconfirmed = false;
   void open(selectedChain(), addressInput.value);
 });
 changeButton.addEventListener("click", () => {
   session.abort();
+  linkUnconfirmed = false;
   view = { kind: "choose" };
   history.replaceState(null, "", location.pathname);
   render();
   addressInput.focus();
+});
+confirmButton.addEventListener("click", () => {
+  linkUnconfirmed = false;
+  render();
+  copyButton.focus();
 });
 copyButton.addEventListener("click", () => {
   navigator.clipboard.writeText(depositAddress.textContent).then(
@@ -332,6 +349,7 @@ const linkedAddress = params.get("address");
 if (isChain(linkedChain) && linkedAddress) {
   element(`chain-${linkedChain}`, HTMLInputElement).checked = true;
   addressInput.value = linkedAddress;
+  linkUnconfirmed = true;
   void open(linkedChain, linkedAddress);
 } else {
   render();

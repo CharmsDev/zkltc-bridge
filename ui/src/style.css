@@ -116,7 +116,8 @@ button {
   cursor: pointer;
 }
 
-button[type="submit"] {
+button[type="submit"],
+#confirm {
   justify-self: start;
   color: Canvas;
   background: var(--accent);
@@ -140,6 +141,16 @@ button[type="submit"] {
 }
 
 .chosen p {
+  margin: 0;
+}
+
+.link-cue {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.link-cue p {
   margin: 0;
 }
 
