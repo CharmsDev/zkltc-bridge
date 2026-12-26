@@ -1,0 +1,22 @@
+[package]
+name = "zkltc-bridge-relayer"
+description = "Cloudflare Worker that drives zkLTC bridge orders between Litecoin, ICP, and Ethereum"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+candid = "0.10.42"
+serde = { version = "1.0.230", features = ["derive"] }
+worker = { version = "0.10.0", default-features = false }
+
+[workspace]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = "debuginfo"

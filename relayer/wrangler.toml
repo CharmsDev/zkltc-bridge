@@ -1,0 +1,23 @@
+name = "zkltc-bridge-relayer"
+main = "build/index.js"
+compatibility_date = "2026-12-22"
+
+[build]
+command = "cargo install -q --locked --version '=0.10.0' worker-build && worker-build --release"
+
+[triggers]
+crons = ["*/1 * * * *"]
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[vars]
+# Internet Computer HTTP API host (https://icp-api.io or https://ic0.app).
+IC_HOST = "https://icp-api.io"
+
+# Bridge canister principal. Leave empty to disable the relayer.
+BRIDGE_CANISTER_ID = ""
