@@ -1,10 +1,13 @@
 //! Deterministic keys and transactions for tests, and an independent checker for the signatures
 //! the canister returns.
 
-use std::sync::OnceLock;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 use bitcoin::{
-    Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid,
+    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
     absolute::LockTime,
     consensus::serialize,
     hashes::{Hash, hash160, sha256d},
@@ -12,15 +15,21 @@ use bitcoin::{
     transaction::Version,
 };
 use charms_client::{
-    CURRENT_VERSION, NormalizedSpell,
+    CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction,
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
+    scrolls::scrolls_p2tr_script_pubkey,
     tx::{Chain, to_serialized_pv},
+    utxo_id_hash,
     utxo_tx::{spell_commitment_op_return, spell_ins_for_spell},
 };
-use charms_data::{NativeOutput, util};
+use charms_data::{Data, NativeOutput, TxId, UtxoId, util};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
-use super::{SpellPins, ZkltcApps};
+use super::{
+    LockRules, SpellPins, ZkltcApps,
+    check::{SCROLL_INDEX, TOKEN_INDEX},
+    p2wpkh_script,
+};
 
 /// The secret key behind every deposit address in these fixtures.
 pub const DEPOSIT_KEY: [u8; 32] = [0x11; 32];
@@ -105,6 +114,112 @@ pub fn seal(tx: &mut Transaction, carried: &NormalizedSpell) -> Vec<u8> {
         script_pubkey: spell_commitment_op_return(&spell),
     };
     spell
+}
+
+/// The P2TR script of a scroll keyed by the x-only public key of secret `[seed; 32]`.
+pub fn scroll_script(seed: u8) -> ScriptBuf {
+    let secp = Secp256k1::signing_only();
+    let (key, _) = PublicKey::from_secret_key(&secp, &secret_key(&[seed; 32])).x_only_public_key();
+    scrolls_p2tr_script_pubkey(&key)
+}
+
+fn pay(value: u64, script: &ScriptBuf) -> TxOut {
+    TxOut {
+        value: Amount::from_sat(value),
+        script_pubkey: script.clone(),
+    }
+}
+
+fn commitment_slot() -> TxOut {
+    pay(0, &ScriptBuf::new())
+}
+
+/// A v16 spell over zkLTC and its scrolls, with no public inputs.
+fn zkltc_spell(apps: &ZkltcApps, tx: NormalizedTransaction) -> NormalizedSpell {
+    NormalizedSpell {
+        tx,
+        app_public_inputs: BTreeMap::from([
+            (apps.scroll().clone(), Data::empty()),
+            (apps.token().clone(), Data::empty()),
+        ]),
+        ..NormalizedSpell::default()
+    }
+}
+
+/// `spells/lock.yaml` for `rules`: `net` zkLTC on output 0, beamed to the placeholder, and the
+/// scroll holding the LTC on output 1.
+pub fn lock_spell(rules: &LockRules) -> NormalizedSpell {
+    zkltc_spell(
+        &rules.apps,
+        NormalizedTransaction {
+            outs: vec![
+                NormalizedCharms::from([(TOKEN_INDEX, Data::from(&rules.net))]),
+                NormalizedCharms::from([(SCROLL_INDEX, Data::empty())]),
+            ],
+            beamed_outs: Some(BTreeMap::from([(0, utxo_id_hash(&rules.placeholder))])),
+            scrolls: Some(BTreeSet::from([1])),
+            ..NormalizedTransaction::default()
+        },
+    )
+}
+
+/// A lock of `rules` that pays `miner_fee` to miners, with its sealed spell.
+pub fn lock_tx(rules: &LockRules, miner_fee: u64) -> (Transaction, Vec<u8>) {
+    let mut tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: rules
+            .deposits
+            .iter()
+            .map(|(outpoint, _, _)| unsigned_input(*outpoint))
+            .collect(),
+        output: vec![
+            pay(rules.dust, &rules.treasury),
+            pay(rules.net, &scroll_script(0x5c)),
+            pay(rules.fee - rules.dust - miner_fee, &rules.treasury),
+            commitment_slot(),
+        ],
+    };
+    let spell = seal(&mut tx, &lock_spell(rules));
+    (tx, spell)
+}
+
+pub struct LockFixture {
+    pub rules: LockRules,
+    pub tx: Transaction,
+    pub spell: Vec<u8>,
+}
+
+/// The miner fee of [`lock`], exactly the cap its fee rate allows for two deposits.
+pub const LOCK_MINER_FEE: u64 = 3_000;
+
+/// Deposits of 0.6 and 0.45 LTC locked for a 0.5% fee at 10,000 litoshis per kvB.
+pub fn lock() -> LockFixture {
+    let deposit = p2wpkh_script(&public_key(&DEPOSIT_KEY));
+    let rules = LockRules {
+        deposits: vec![
+            (
+                OutPoint::new(Txid::from_byte_array([0xd1; 32]), 0),
+                60_000_000,
+                deposit.clone(),
+            ),
+            (
+                OutPoint::new(Txid::from_byte_array([0xd2; 32]), 3),
+                45_000_000,
+                deposit,
+            ),
+        ],
+        treasury: p2wpkh_script(&public_key(&TREASURY_KEY)),
+        net: 104_475_000,
+        fee: 525_000,
+        dust: 2_940,
+        fee_remaining: 400_000,
+        feerate_kvb: 10_000,
+        placeholder: UtxoId(TxId([0x77; 32]), 0),
+        apps: apps(),
+    };
+    let (tx, spell) = lock_tx(&rules, LOCK_MINER_FEE);
+    LockFixture { rules, tx, spell }
 }
 
 fn secret_key(secret: &[u8; 32]) -> SecretKey {

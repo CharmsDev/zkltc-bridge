@@ -4,6 +4,7 @@
 //! pins, and the clamped fee rate, and gets back what to sign or the rule that failed.
 
 mod address;
+mod check;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod sign;
@@ -15,10 +16,38 @@ use bitcoin::{OutPoint, Txid};
 use charms_data::{App, B32, SCROLL, TOKEN};
 
 pub use address::{address_of, p2wpkh_script, parse_address};
+pub use check::{LockRules, check_lock};
 pub use sign::{
     P2WPKH_WITNESS_WEIGHT, der_low_s, dust_limit, p2wpkh_sighash, set_p2wpkh_witness, vsize_bound,
 };
 pub use tx::{ScannedOutput, decode_tx, prev_output, scan_outputs};
+
+/// A transaction the checks accept, and what the canister signs in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LtcVariant {
+    pub txid: Txid,
+    pub miner_fee: u64,
+    pub vsize_bound: u64,
+    /// The scroll outpoints an unlock spends, in input order.
+    pub scroll_inputs: Vec<OutPoint>,
+    pub signed_inputs: Vec<SignInput>,
+}
+
+/// One P2WPKH input the canister signs with `SIGHASH_ALL`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInput {
+    pub index: usize,
+    pub sighash: [u8; 32],
+    pub key: SignerKey,
+}
+
+/// Which threshold key signs an input. The caller maps each to its derivation path: `Deposit` is
+/// the order's route key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignerKey {
+    Deposit,
+    Treasury,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
@@ -77,6 +106,23 @@ pub enum LtcError {
     MissingOutput(OutPoint),
     SpellUnpinned,
     Spell(String),
+    TxVersion,
+    LockTime,
+    Sequence(usize),
+    ScriptSig(usize),
+    Inputs,
+    OutputCount(usize),
+    Output(usize),
+    Dust(usize),
+    Commitment,
+    OutputsExceedInputs,
+    MinerFee { miner_fee: u128, cap: u64 },
+    SpellVersion(u32),
+    SpellApps,
+    SpellRefs,
+    SpellOuts,
+    SpellBeams,
+    SpellScrolls,
 }
 
 impl fmt::Display for LtcError {
@@ -96,6 +142,27 @@ impl fmt::Display for LtcError {
             Self::MissingOutput(outpoint) => write!(f, "no output {outpoint}"),
             Self::SpellUnpinned => f.write_str("transaction carries a spell but no pins are set"),
             Self::Spell(err) => write!(f, "spell does not verify: {err}"),
+            Self::TxVersion => f.write_str("transaction version must be 2"),
+            Self::LockTime => f.write_str("transaction locktime must be 0"),
+            Self::Sequence(index) => {
+                write!(f, "input {index} sequence must be 0xfffffffd or 0xffffffff")
+            }
+            Self::ScriptSig(index) => write!(f, "input {index} must have an empty scriptSig"),
+            Self::Inputs => f.write_str("inputs are not exactly the order's outpoints"),
+            Self::OutputCount(count) => write!(f, "transaction has {count} outputs"),
+            Self::Output(index) => write!(f, "output {index} has the wrong script or value"),
+            Self::Dust(index) => write!(f, "output {index} is below the dust limit"),
+            Self::Commitment => f.write_str("last output is not the spell's zero-value commitment"),
+            Self::OutputsExceedInputs => f.write_str("outputs exceed inputs"),
+            Self::MinerFee { miner_fee, cap } => {
+                write!(f, "miner fee {miner_fee} exceeds the cap {cap}")
+            }
+            Self::SpellVersion(version) => write!(f, "spell version {version} is not 16"),
+            Self::SpellApps => f.write_str("spell apps are not exactly zkLTC and its scrolls"),
+            Self::SpellRefs => f.write_str("spell has reference inputs"),
+            Self::SpellOuts => f.write_str("spell output charms do not match the order"),
+            Self::SpellBeams => f.write_str("spell beams do not match the order"),
+            Self::SpellScrolls => f.write_str("spell scroll outputs do not match the order"),
         }
     }
 }
