@@ -129,7 +129,8 @@ pub fn append(caller: Principal, event: AuditEvent) -> u64 {
     record(ic_cdk::api::time(), caller, event)
 }
 
-fn record(time: u64, caller: Principal, event: AuditEvent) -> u64 {
+/// Appends `event` at `time`, nanoseconds since the Unix epoch, and returns its `seq`.
+pub(crate) fn record(time: u64, caller: Principal, event: AuditEvent) -> u64 {
     LOG.with(|log| {
         log.append(&StoredEntry::V1(EntryV1 {
             time,

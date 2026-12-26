@@ -12,6 +12,7 @@ pub mod light;
 pub mod ltc;
 pub mod memory;
 pub mod model;
+pub mod orders;
 pub mod selection;
 pub mod state;
 

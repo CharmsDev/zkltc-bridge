@@ -29,6 +29,7 @@ candid = "0.10.42"
 charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
 charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
 ethereum_ssz = "0.9"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.2", features = ["custom"] }
 helios-consensus-core = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
 hex = "0.4.3"
