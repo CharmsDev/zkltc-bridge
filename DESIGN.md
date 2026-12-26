@@ -333,3 +333,14 @@ PR #1 adds this document, the workspace, and CI. The `bridge` canister stub stor
 ## PR #2 scope
 
 PR #2 implements the `bridge` canister: both flows, the data model and stable memory above, the beacon light client, threshold ECDSA custody, and the 12 invariants. Mock `finality_litecoin` and `scrolls_ethereum` canisters with the upstream Candid let PocketIC tests drive both directions end to end with real threshold ECDSA. The relayer and the UI stay stubs.
+
+## PR #4 scope
+
+PR #4 fixes four findings of a pre-mainnet review of the `bridge` canister. The relayer and the UI stay stubs.
+
+- **Cleared nonces keep their gas (Low).** A cleared nonce no longer refunds its gas when a cancel was signed, because a proof cannot show which transaction took the nonce. An order's Ethereum gas stays within its fee (Gas wallet nonces).
+- **Withdrawal redirects (Info).** The canister records the cold script each treasury withdrawal pays and audits a replacement that pays another one (Signatures).
+- **Claim proof signatures (Medium).** Controllers pin each implementation with its `ETH_VERIFIER_PUBKEY`, and the canister checks a claim proof's BIP-340 signature under it before the claim takes a nonce (Proof support).
+- **Route spam (Medium).** `open_route` derives the deposit address from a cached root key and writes nothing. The first credit stores the route, with the destination the relayer passes (Custody, Relayer).
+
+The review's note on embedded leaves in the Merkle Patricia proof check is not addressed. The canister refuses a storage proof that ends in a leaf embedded in its parent branch. That costs liveness, not funds. For 32-byte `keccak256` storage keys it needs at least 14 shared leading nibbles, about a 2^-56 chance.
