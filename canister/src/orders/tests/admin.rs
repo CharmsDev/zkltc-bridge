@@ -427,6 +427,22 @@ fn a_route_is_stored_at_its_first_credit() {
 }
 
 #[test]
+fn outputs_that_repeat_a_destination_store_its_route_once() {
+    let b = Bridge::new();
+    let (id, route) = b.route_to(Destination::Ethereum(user()));
+    let tx = payment(0xd1, &deposit_script(&route), &[60_000_000; 3]);
+    assert_eq!(b.destinations(&tx), vec![user(); 3]);
+    b.credit_ltc(&tx).unwrap();
+    assert_eq!(routes_opened(), 1);
+    for vout in 0..3 {
+        assert_eq!(
+            state::deposit(&DepositId::Ltc(outpoint(&tx, vout))).map(|deposit| deposit.route),
+            Some(id)
+        );
+    }
+}
+
+#[test]
 fn a_deposit_to_an_unnamed_unknown_address_is_not_credited() {
     let b = Bridge::new();
     let (id, route) = b.route_to(Destination::Ethereum(user()));

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::{Script, ScriptBuf, hashes::Hash};
 use candid::{CandidType, Deserialize};
@@ -110,8 +110,12 @@ pub async fn credit_ltc(
     let gas_wallet = gas_wallet_address(&ecdsa::derive(&root, &Wallet::Gas.path()))?;
     let named = destinations
         .into_iter()
-        .map(|address| {
-            let route = derive_route(&root, Destination::Ethereum(address))?;
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Destination::Ethereum)
+        .filter(|dest| state::route(&dest.route_id()).is_none())
+        .map(|dest| {
+            let route = derive_route(&root, dest)?;
             Ok((route.deposit.clone(), route))
         })
         .collect::<Result<BTreeMap<DepositAddress, Route>, Error>>()?;
