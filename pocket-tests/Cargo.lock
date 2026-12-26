@@ -6335,7 +6335,9 @@ dependencies = [
  "bitcoin",
  "candid",
  "hex",
+ "ic-management-canister-types",
  "pocket-ic",
+ "serde",
  "wat",
  "zkltc_bridge",
 ]

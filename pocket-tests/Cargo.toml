@@ -20,3 +20,6 @@ pocket-ic = "16.1.0"
 wat = "1.264.0"
 zkltc_bridge = { path = "../canister", features = ["fixtures"] }
 
+[dev-dependencies]
+ic-management-canister-types = "0.8.0"
+serde = { version = "1.0.230", features = ["derive"] }
