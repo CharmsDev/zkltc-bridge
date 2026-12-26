@@ -32,6 +32,12 @@ canisters:
           - npm ci --prefix ui
           - npm run build --prefix ui
 
+networks:
+  # A pinned version skips the unauthenticated GitHub API lookup for the latest launcher.
+  - name: local
+    mode: managed
+    version: v16.1.0-2026-12-11-03-25
+
 environments:
   - name: ic
     network: ic
