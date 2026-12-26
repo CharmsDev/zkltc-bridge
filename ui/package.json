@@ -7,11 +7,21 @@
     "node": "^26.15.1"
   },
   "scripts": {
+    "generate": "icp-bindgen --did-file ../canister/zkltc_bridge.did --out-dir src/declarations --actor-disabled --declarations-typescript --declarations-flat --force",
+    "pretypecheck": "npm run generate",
     "typecheck": "tsc",
+    "pretest": "npm run generate",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "prebuild": "npm run generate",
     "build": "vite build"
   },
   "devDependencies": {
+    "@icp-sdk/bindgen": "0.4.1",
+    "@types/node": "26.6.12",
     "typescript": "7.1.2",
     "vite": "8.4.6"
+  },
+  "dependencies": {
+    "@icp-sdk/core": "6.1.5"
   }
 }

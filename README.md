@@ -21,6 +21,7 @@ Toolchains: Rust 1.101.0 (`rust-toolchain.toml`), Node 26.15.1 (`.nvmrc`), [icp-
 cargo test --locked
 cargo test --locked --manifest-path relayer/Cargo.toml
 npm --prefix ui ci
+npm --prefix ui test
 npm --prefix ui run build
 ```
 
