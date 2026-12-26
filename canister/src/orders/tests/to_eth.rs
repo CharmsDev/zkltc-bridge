@@ -462,6 +462,58 @@ fn placeholder_nonce_clears_only_once_another_transaction_took_it() {
     );
 }
 
+/// Signs the placeholder, cancels it when `cancel`, and lets its nonce pass without the
+/// placeholder. Returns the order's authorized gas and the gas total before and after the nonce
+/// clears.
+fn clear_placeholder_nonce(cancel: bool) -> [(u64, u64); 2] {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    if cancel {
+        b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
+        block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    }
+    let gas = |b: &Bridge| {
+        (
+            b.order(id).authorized.eth_litoshis,
+            state::fee_state().totals.eth_gas,
+        )
+    };
+    let before = gas(&b);
+    let (tx_id, _) = placeholder_tx(&b.order(id));
+    let utxo = EthUtxoRef { tx_id, index: 0 };
+    b.chain.set_gas_nonce(1);
+    b.chain.finalize();
+    assert_eq!(placeholder_tx(&prove(&b, id, &utxo).unwrap()).1, None);
+    let after = gas(&b);
+    b.chain.finalize();
+    prove(&b, id, &utxo).unwrap();
+    assert_eq!(gas(&b), after);
+    [before, after]
+}
+
+fn placeholder_gas() -> u64 {
+    fees::eth_cost_litoshis(
+        bounds().gas.placeholder,
+        fee_inputs().eth_max_fee_per_gas,
+        fee_inputs().litoshis_per_eth,
+    )
+}
+
+#[test]
+fn a_cleared_nonce_with_a_cancel_refunds_its_gas_once() {
+    let [before, after] = clear_placeholder_nonce(true);
+    assert_eq!(before, (placeholder_gas(), placeholder_gas()));
+    assert_eq!(after, (0, 0));
+}
+
+#[test]
+fn a_cleared_nonce_without_a_cancel_keeps_its_gas() {
+    let [before, after] = clear_placeholder_nonce(false);
+    assert_eq!(before, (placeholder_gas(), placeholder_gas()));
+    assert_eq!(after, before);
+}
+
 #[test]
 fn claim_waits_for_the_certified_lock() {
     let mut b = Bridge::new();
