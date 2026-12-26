@@ -10,7 +10,7 @@ use super::harness::*;
 use crate::{
     ecdsa::DerivationPath,
     eth::{self, EthAddress, EthUtxoRef, Head, Kind},
-    fees::FeeInputs,
+    fees::{self, FeeInputs},
     ltc::{self, UnlockRules, fixtures as ltc_fx},
     model::{
         DepositId, DepositState, Destination, EthFinal, LtcFinal, LtcOutPoint, LtcUtxo, Order,
@@ -386,6 +386,16 @@ fn each_anchor_backs_one_order() {
         state::held(&route.dest.route_id()),
         [(DepositId::Eth(third), GROSS)]
     );
+
+    assert_eq!(b.credit_ltc(&funding).unwrap(), Credited::default());
+    for (vout, order) in [(1, first), (0, second)] {
+        assert_eq!(
+            state::treasury_utxo(&outpoint(&funding, vout))
+                .unwrap()
+                .state,
+            UtxoState::Reserved(order)
+        );
+    }
 }
 
 #[test]
@@ -428,6 +438,54 @@ fn beam_outs_pause_without_a_fresh_proof_of_the_pinned_implementation() {
     b.chain.finalize();
     assert!(matches!(sign(&b, id), Err(Error::Paused(_))));
     assert_eq!(b.signed_digests().len(), 0);
+
+    b.prove_implementation();
+    sign(&b, id).unwrap();
+    b.chain.block += engine::IMPLEMENTATION_MAX_AGE_BLOCKS;
+    b.chain.finalize();
+    b.post(
+        600,
+        FeeInputs {
+            eth_max_fee_per_gas: 20_000_000,
+            eth_priority_fee_per_gas: 2_000_000,
+            ..fee_inputs()
+        },
+    );
+    assert!(matches!(sign(&b, id), Err(Error::Paused(_))));
+    assert_eq!(b.signed_digests().len(), 2);
+}
+
+#[test]
+fn beam_out_gas_leaves_the_unlock_its_miner_fee() {
+    let mut b = Bridge::new();
+    let (_, _, _, id) = order_at_beam_out(&mut b);
+    b.prove_implementation();
+    let order = b.order(id);
+    let reserve = fees::ltc_fee(
+        fees::unlock_vsize(fees::UNLOCK_FEE_SCROLLS),
+        order.inputs.ltc_feerate_kvb,
+    );
+    let gas = bounds().gas;
+    let cost = |max_fee_per_gas: u128| {
+        fees::eth_cost_litoshis(
+            gas.beam_out_base + gas.beam_out_per_input,
+            max_fee_per_gas,
+            order.inputs.litoshis_per_eth,
+        )
+    };
+    let per_wei = cost(1_000_000_000_000) as u128;
+    let fee = u128::from(order.fee - reserve / 2) * 1_000_000_000_000 / per_wei;
+    assert!(cost(fee) <= order.fee);
+    assert!(cost(fee) + reserve > order.fee);
+    b.post(
+        1,
+        FeeInputs {
+            eth_max_fee_per_gas: fee,
+            ..fee_inputs()
+        },
+    );
+    assert!(matches!(sign(&b, id), Err(Error::Waiting(_))));
+    assert_eq!(state::highest_nonce(), None);
 }
 
 #[test]
@@ -522,6 +580,12 @@ fn unlock_variants_keep_the_anchor_and_change_scrolls_or_raise_the_rate() {
     let (scroll_txs, two) = scrolls(0xa1, &[60_000_000, 50_000_000]);
     let (tx, spell) = ltc_fx::unlock_tx(&rules, &two, 3_000);
     sign_unlock(&b, id, &tx, &spell, &scroll_txs).unwrap();
+    let (one_tx, one) = scrolls(0xb1, &[120_000_000]);
+    let (rescrolled, rescrolled_spell) = ltc_fx::unlock_tx(&rules, &one, 2_000);
+    assert!(matches!(
+        sign_unlock(&b, id, &rescrolled, &rescrolled_spell, &one_tx),
+        Err(Error::Waiting(_))
+    ));
 
     b.advance(600);
     let (lower, spell) = ltc_fx::unlock_tx(&rules, &two, 2_900);
@@ -539,9 +603,7 @@ fn unlock_variants_keep_the_anchor_and_change_scrolls_or_raise_the_rate() {
         Err(Error::Rejected(_))
     ));
 
-    let (one_tx, one) = scrolls(0xb1, &[120_000_000]);
-    let (rescrolled, spell) = ltc_fx::unlock_tx(&rules, &one, 2_000);
-    let signed = sign_unlock(&b, id, &rescrolled, &spell, &one_tx).unwrap();
+    let signed = sign_unlock(&b, id, &rescrolled, &rescrolled_spell, &one_tx).unwrap();
     ltc_fx::verify_p2wpkh_input(&signed, 0, &pay(10_000, &treasury_script())).unwrap();
     assert_eq!(b.order(id).authorized.ltc_miner, 3_000);
 }

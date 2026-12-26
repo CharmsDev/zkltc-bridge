@@ -1,5 +1,5 @@
 use bitcoin::{
-    Amount, OutPoint, Transaction, Txid,
+    Amount, OutPoint, Sequence, Transaction, Txid,
     consensus::{deserialize, serialize},
     hashes::Hash,
 };
@@ -450,6 +450,7 @@ fn placeholder_nonce_clears_only_once_another_transaction_took_it() {
     b.chain.set_gas_nonce(1);
     b.chain.finalize();
     assert_eq!(placeholder_tx(&prove(&b, id, &utxo).unwrap()).1, None);
+    assert!(matches!(sign(&b, id), Err(Error::Waiting(_))));
     b.advance(600);
     assert_eq!(
         sign(&b, id).unwrap(),
@@ -683,6 +684,33 @@ fn delivery_needs_the_placeholder_spent_after_the_lock_proof() {
 }
 
 #[test]
+fn a_checkpoint_at_the_lock_proof_neither_delivers_nor_clears_the_claim() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    let Step::ToEth(ToEthStep::Claim { proven_at, .. }) = b.order(id).step else {
+        panic!("the order is at {}", b.order(id).step.name());
+    };
+    let newest = b.chain.block;
+    b.chain.set_head(&placeholder, None);
+    b.chain.set_gas_nonce(2);
+    b.chain.block = proven_at - 1;
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Claim { nonce: Some(1), .. })
+    ));
+
+    b.chain.block = newest;
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Delivered { .. })
+    ));
+}
+
+#[test]
 fn gas_waits_without_a_nonce_while_the_fee_cannot_cover_it() {
     let b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000, 45_000_000]);
@@ -714,6 +742,19 @@ fn placeholder_gas_leaves_the_lock_and_claim_their_share() {
     b.post(1, with_eth_fee(fee));
     assert!(matches!(sign(&b, id), Err(Error::Waiting(_))));
     assert_eq!(state::highest_nonce(), None);
+
+    b.post(1, fee_inputs());
+    let first = sign(&b, id).unwrap();
+    b.post(
+        600,
+        FeeInputs {
+            eth_max_fee_per_gas: fee,
+            eth_priority_fee_per_gas: 2_000_000,
+            ..fee_inputs()
+        },
+    );
+    assert_eq!(sign(&b, id).unwrap(), first);
+    assert_eq!(b.signed_digests().len(), 1);
 }
 
 #[test]
@@ -817,6 +858,12 @@ fn lock_variants_raise_the_rate_within_the_budget() {
     assert!(matches!(
         sign_lock(&b, id, &lower, &spell),
         Err(Error::Rejected(_))
+    ));
+    let (mut same, spell) = lock(2_000);
+    same.input[0].sequence = Sequence::MAX;
+    assert!(matches!(
+        sign_lock(&b, id, &same, &spell),
+        Err(Error::Rejected(why)) if why.contains("raise the fee rate")
     ));
     for fee in (2_100..=2_700).step_by(100) {
         let (tx, spell) = lock(fee);
@@ -1017,6 +1064,10 @@ fn a_call_for_an_order_mid_signature_is_busy() {
     assert_eq!(block_on(engine::cancel_eth(&b.host, 0)), Err(Error::Busy));
     assert_eq!(
         block_on(engine::prove_eth(&b.host, ids[0], b.chain.proofs(&[]))),
+        Err(Error::Busy)
+    );
+    assert_eq!(
+        b.as_controller(|host| engine::reset_sign_budget(host, ids[0])),
         Err(Error::Busy)
     );
     assert_eq!(sign(&b, ids[1]).unwrap().nonce, 1);

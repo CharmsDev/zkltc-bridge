@@ -289,6 +289,27 @@ fn implementation_proofs_only_move_forward() {
 }
 
 #[test]
+fn the_confirmed_nonce_comes_from_the_newest_proven_block() {
+    let mut b = Bridge::new();
+    b.chain.set_gas_nonce(3);
+    b.prove_implementation();
+    let newest = b.chain.block;
+    b.chain.set_gas_nonce(1);
+    b.chain.block -= 2;
+    b.chain.finalize();
+    block_on(engine::prove_implementation(
+        &b.host,
+        b.chain.proofs(&[IMPLEMENTATION_SLOT]),
+    ))
+    .unwrap();
+    let eth_state = state::eth_state();
+    assert_eq!(
+        (eth_state.confirmed_nonce, eth_state.confirmed_block),
+        (3, newest)
+    );
+}
+
+#[test]
 fn routes_open_once_and_keep_a_live_quote() {
     let b = Bridge::new();
     let dest = Destination::Ethereum(user());
