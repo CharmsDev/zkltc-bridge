@@ -572,6 +572,7 @@ mod tests {
             (2, 20_000, UtxoState::Reserved(0)),
             (3, 30_000, UtxoState::Spent([7; 32])),
             (4, 40_000, UtxoState::Available),
+            (5, 50_000, UtxoState::Withdrawn([8; 32])),
         ]
         .map(|(byte, value, state)| TreasuryEntry {
             outpoint: outpoint(byte),

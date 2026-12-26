@@ -134,8 +134,9 @@ pub fn reset_sign_budget(host: &impl Host, id: OrderId) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sweeps available treasury UTXOs to the cold address and returns the signed transaction, which
-/// the audit entry also holds. While it signs, no order reserves an anchor.
+/// Sweeps available or withdrawn treasury UTXOs to the cold address and returns the signed
+/// transaction, which the audit entry also holds. Signing withdrawn UTXOs again replaces a stuck
+/// withdrawal at the current fee rate. While it signs, no order reserves an anchor.
 pub async fn withdraw_treasury(
     host: &impl Host,
     outpoints: Vec<LtcOutPoint>,
@@ -146,15 +147,19 @@ pub async fn withdraw_treasury(
     let cold = state::controls()
         .cold
         .ok_or_else(|| Error::Waiting("no cold address is set".to_string()))?;
-    let available = |outpoint: &LtcOutPoint| {
+    let withdrawable = |outpoint: &LtcOutPoint| {
         state::treasury_utxo(outpoint)
-            .filter(|utxo| utxo.state == UtxoState::Available)
+            .filter(|utxo| matches!(utxo.state, UtxoState::Available | UtxoState::Withdrawn(_)))
             .map(|utxo| (OutPoint::from(*outpoint), utxo.value))
-            .ok_or_else(|| Error::Rejected(format!("{outpoint} is not an available treasury UTXO")))
+            .ok_or_else(|| {
+                Error::Rejected(format!(
+                    "{outpoint} is not an available or withdrawn treasury UTXO"
+                ))
+            })
     };
     let inputs = outpoints
         .iter()
-        .map(available)
+        .map(withdrawable)
         .collect::<Result<Vec<_>, _>>()?;
     let feerate = current_inputs(&state::fee_state(), host.now())?.ltc_feerate_kvb;
     let (mut tx, variant) = ltc::build_withdrawal(
@@ -176,12 +181,12 @@ pub async fn withdraw_treasury(
     }
     outpoints
         .iter()
-        .map(available)
+        .map(withdrawable)
         .collect::<Result<Vec<_>, _>>()?;
     let txid = tx.compute_txid().to_byte_array();
     for outpoint in &outpoints {
         if let Some(mut utxo) = state::treasury_utxo(outpoint) {
-            utxo.state = UtxoState::Spent(txid);
+            utxo.state = UtxoState::Withdrawn(txid);
             state::put_treasury_utxo(*outpoint, utxo);
         }
     }

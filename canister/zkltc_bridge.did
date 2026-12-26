@@ -321,6 +321,9 @@ type UtxoState = variant {
   Spent : blob;
   Available;
   Reserved : nat64;
+  // Signed into the treasury withdrawal with this txid, in internal byte order. Only a later
+  // withdrawal to the cold address can sign it again, which replaces that one.
+  Withdrawn : blob;
 };
 service : (InitArgs) -> {
   // Up to 100 audit entries from `seq == start` on, oldest first.

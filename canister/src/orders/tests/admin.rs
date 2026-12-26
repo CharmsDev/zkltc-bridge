@@ -408,17 +408,68 @@ fn withdrawal_sweeps_available_treasury_utxos_to_the_cold_address() {
     for (index, value) in [300_000, 200_000].into_iter().enumerate() {
         ltc_fx::verify_p2wpkh_input(&tx, index, &pay(value, &treasury_script())).unwrap();
     }
+    assert_withdrawn(&outpoints, &tx);
+}
+
+fn assert_withdrawn(outpoints: &[LtcOutPoint], tx: &Transaction) {
     let txid = tx.compute_txid().to_byte_array();
-    for outpoint in &outpoints {
+    for outpoint in outpoints {
         assert_eq!(
             state::treasury_utxo(outpoint).unwrap().state,
-            UtxoState::Spent(txid)
+            UtxoState::Withdrawn(txid)
         );
     }
     let detail = controller_actions().pop().unwrap();
     let recorded = hex::decode(detail.rsplit(' ').next().unwrap()).unwrap();
-    assert_eq!(deserialize::<Transaction>(&recorded).unwrap(), tx);
-    assert!(matches!(withdraw(&b, &outpoints), Err(Error::Rejected(_))));
+    assert_eq!(&deserialize::<Transaction>(&recorded).unwrap(), tx);
+}
+
+fn miner_fee(tx: &Transaction, input_values: u64) -> u64 {
+    input_values - tx.output[0].value.to_sat()
+}
+
+#[test]
+fn a_stuck_withdrawal_is_replaced_at_a_higher_fee_rate() {
+    let b = Bridge::new();
+    let funding = payment(0xa0, &treasury_script(), &[300_000, 200_000]);
+    b.credit_ltc(&funding).unwrap();
+    let (cold, text) = cold_address();
+    b.as_controller(|host| engine::set_cold_address(host, text))
+        .unwrap();
+    let outpoints = [outpoint(&funding, 0), outpoint(&funding, 1)];
+    let stuck: Transaction = deserialize(&withdraw(&b, &outpoints).unwrap()).unwrap();
+
+    b.post(
+        1,
+        FeeInputs {
+            ltc_feerate_kvb: fee_inputs().ltc_feerate_kvb * 3,
+            ..fee_inputs()
+        },
+    );
+    let replacement: Transaction = deserialize(&withdraw(&b, &outpoints).unwrap()).unwrap();
+    assert_ne!(replacement.compute_txid(), stuck.compute_txid());
+    assert_eq!(replacement.input.len(), 2);
+    assert_eq!(replacement.output.len(), 1);
+    assert_eq!(replacement.output[0].script_pubkey, cold);
+    assert_eq!(
+        miner_fee(&replacement, 500_000),
+        3 * miner_fee(&stuck, 500_000)
+    );
+    for (index, value) in [300_000, 200_000].into_iter().enumerate() {
+        ltc_fx::verify_p2wpkh_input(&replacement, index, &pay(value, &treasury_script())).unwrap();
+    }
+    assert_withdrawn(&outpoints, &replacement);
+
+    let more = payment(0xa1, &treasury_script(), &[100_000]);
+    b.credit_ltc(&more).unwrap();
+    assert_eq!(state::treasury_balance(), 100_000);
+    let mixed = [outpoints[0], outpoint(&more, 0), outpoints[1]];
+    let sweep: Transaction = deserialize(&withdraw(&b, &mixed).unwrap()).unwrap();
+    for (index, value) in [300_000, 100_000, 200_000].into_iter().enumerate() {
+        ltc_fx::verify_p2wpkh_input(&sweep, index, &pay(value, &treasury_script())).unwrap();
+    }
+    assert_withdrawn(&mixed, &sweep);
+    assert_eq!(state::treasury_balance(), 0);
 }
 
 #[test]
@@ -458,7 +509,7 @@ fn a_withdrawal_signs_in_batches_and_spends_nothing_until_every_input_signs() {
 }
 
 #[test]
-fn withdrawal_spends_only_distinct_available_utxos_to_a_set_cold_address() {
+fn withdrawal_spends_only_distinct_available_or_withdrawn_utxos_to_a_set_cold_address() {
     let b = Bridge::new();
     let funding = payment(0xa0, &treasury_script(), &[300_000]);
     b.credit_ltc(&funding).unwrap();
@@ -467,17 +518,23 @@ fn withdrawal_spends_only_distinct_available_utxos_to_a_set_cold_address() {
     b.as_controller(|host| engine::set_cold_address(host, cold_address().1))
         .unwrap();
 
-    let reserved = outpoint(&payment(0xa1, &treasury_script(), &[10_000]), 0);
-    state::put_treasury_utxo(
-        reserved,
-        LtcUtxo {
-            value: 10_000,
-            state: UtxoState::Reserved(0),
-        },
-    );
+    let put = |seed, state| {
+        let outpoint = outpoint(&payment(seed, &treasury_script(), &[10_000]), 0);
+        state::put_treasury_utxo(
+            outpoint,
+            LtcUtxo {
+                value: 10_000,
+                state,
+            },
+        );
+        outpoint
+    };
+    let reserved = put(0xa1, UtxoState::Reserved(0));
+    let spent = put(0xa3, UtxoState::Spent([0xa3; 32]));
     let unknown = outpoint(&payment(0xa2, &treasury_script(), &[10_000]), 0);
-    let refused: [&[LtcOutPoint]; 4] = [
+    let refused: [&[LtcOutPoint]; 5] = [
         &[available, reserved],
+        &[available, spent],
         &[available, unknown],
         &[available, available],
         &[],
@@ -504,12 +561,12 @@ fn cold_addresses_must_be_on_the_configured_network() {
 }
 
 #[test]
-fn orders_take_no_anchor_while_a_withdrawal_signs() {
+fn orders_take_no_anchor_while_a_withdrawal_signs_nor_one_it_withdrew() {
     let mut b = Bridge::new();
     let route = b
         .route_to(Destination::Litecoin(payout_script().to_bytes()))
         .1;
-    let funding = payment(0xa0, &treasury_script(), &[300_000, 10_000]);
+    let funding = payment(0xa0, &treasury_script(), &[10_000, 300_000]);
     b.credit_ltc(&funding).unwrap();
     b.as_controller(|host| engine::set_cold_address(host, cold_address().1))
         .unwrap();
@@ -552,6 +609,7 @@ fn orders_take_no_anchor_while_a_withdrawal_signs() {
         Err(Error::Busy)
     );
     block_on(withdrawal).unwrap();
+    assert_eq!(state::treasury_balance(), 300_000);
     b.host.caller.set(relayer());
 
     let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
@@ -560,4 +618,8 @@ fn orders_take_no_anchor_while_a_withdrawal_signs() {
         state::treasury_utxo(&outpoint(&funding, 1)).unwrap().state,
         UtxoState::Reserved(opened[0])
     );
+    assert!(matches!(
+        state::treasury_utxo(&outpoint(&funding, 0)).unwrap().state,
+        UtxoState::Withdrawn(_)
+    ));
 }

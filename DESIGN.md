@@ -103,7 +103,7 @@ struct LtcSigned { txid, raw: Option<Vec<u8>>, inputs: Vec<LtcInputSig>, miner_f
 struct LtcInputSig { index: u32, digest: [u8; 32], signature: Option<[u8; 64]> }
 
 struct LtcUtxo { value: Litoshis, state: UtxoState }              // treasury UTXOs only, keyed by LtcOutPoint
-enum UtxoState { Available, Reserved(OrderId), Spent(Txid) }
+enum UtxoState { Available, Reserved(OrderId), Spent(Txid), Withdrawn(Txid) }
 
 struct EthTxRef { order: OrderId, call: Vec<u8>, gas_limit: u64, variants: Vec<EthVariant>, cancels: Vec<EthVariant> } // keyed by nonce
 struct EthVariant { fees: EthFees, digest: [u8; 32], raw: Option<Vec<u8>>, signed_at: u64 }
@@ -187,7 +187,7 @@ The canister controllers can upgrade the code, so they can do anything the code 
 
 The canister computes every digest it signs. It never signs a digest that the relayer supplies.
 
-- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. It requests at most 8 signatures at once, batch after batch, since the key's signing queue holds 20 requests for every canister on the signing subnet. A withdrawal keeps no partial signatures: nothing is marked spent until every input is signed, and a controller retries with the same or fewer outpoints. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
+- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. It requests at most 8 signatures at once, batch after batch, since the key's signing queue holds 20 requests for every canister on the signing subnet. A withdrawal keeps no partial signatures: nothing is marked withdrawn until every input is signed, and a controller retries with the same or fewer outpoints. `withdraw_treasury` takes UTXOs that are `Available` or `Withdrawn`, and marks each input `Withdrawn` with the new withdrawal's txid. A withdrawn UTXO can be re-signed only into another withdrawal to the cold address, so a controller replaces a stuck withdrawal at the current fee rate and at most one of them spends it on chain. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
 - Ethereum: the EIP-1559 signing hash and the EIP-712 `Spend(txId)` digest. It normalizes `s` to low-S and picks the recovery id `v` that recovers the address of the cached public key. The proxy checks `Spend` with OpenZeppelin 5.7.0 `SignatureChecker`, whose `ECDSA` accepts only 65-byte `(r, s, v)` signatures with low `s`.
 - Re-signing is bounded. One order step signs at most 8 variants, at least 10 minutes apart. Each new variant must change its set of scroll inputs or raise its fee rate. A variant whose set matches any earlier variant's must raise its rate above all of them, since any of them can be the one a mempool holds. Past the cap, the step waits until a controller resets its count, and the audit log records the reset. Cancels have their own bound.
 

@@ -293,6 +293,9 @@ pub enum UtxoState {
     Reserved(OrderId),
     /// Spent by the transaction with this txid, in internal byte order.
     Spent([u8; 32]),
+    /// Signed into the treasury withdrawal with this txid, in internal byte order. Only a later
+    /// withdrawal to the cold address can sign it again, which replaces that one.
+    Withdrawn([u8; 32]),
 }
 
 /// A gas wallet nonce ledger entry: the order transaction at one nonce and the cancels for it.
