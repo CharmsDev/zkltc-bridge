@@ -1001,6 +1001,77 @@ fn cancels_wait_for_the_timeout_outbid_the_stuck_fees_and_stop_at_three() {
 }
 
 #[test]
+fn a_replacement_outbids_the_cancels_at_its_nonce() {
+    let b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    let first = sign(&b, id).unwrap();
+    let cancel = raised(fee_inputs(), 30);
+    b.post(gas::CANCEL_AFTER_SECS, cancel);
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    b.post(600, raised(fee_inputs(), 20));
+    assert_eq!(sign(&b, id).unwrap(), first);
+    assert_eq!(state::gas_entry(0).unwrap().variants.len(), 1);
+    let over = raised(cancel, 10);
+    b.post(600, over);
+    assert_eq!(
+        sign(&b, id).unwrap().raw,
+        gas_tx(0, &over, 150_000, proxy(), placeholder_call(id))
+    );
+}
+
+#[test]
+fn a_cancel_outbids_every_variant_at_its_nonce() {
+    let b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 30));
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    b.post(600, raised(fee_inputs(), 50));
+    sign(&b, id).unwrap();
+    assert_eq!(state::gas_entry(0).unwrap().variants.len(), 2);
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 45));
+    assert!(matches!(
+        block_on(engine::cancel_eth(&b.host, 0)),
+        Err(Error::Waiting(_))
+    ));
+    let over = raised(raised(fee_inputs(), 50), 10);
+    b.post(1, over);
+    assert_eq!(
+        block_on(engine::cancel_eth(&b.host, 0)).unwrap().raw,
+        gas_tx(0, &over, gas::CANCEL_GAS, gas_wallet(), vec![])
+    );
+}
+
+#[test]
+fn a_nonce_its_step_no_longer_holds_takes_no_cancel() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    let (tx_id, _) = placeholder_tx(&b.order(id));
+    let utxo = EthUtxoRef { tx_id, index: 0 };
+    b.chain.set_head(&utxo, Some(placeholder_head(tx_id)));
+    b.chain.set_gas_nonce(1);
+    b.chain.finalize();
+    let storage: Vec<([u8; 20], [u8; 32])> = head_slots(&utxo)
+        .into_iter()
+        .map(|slot| (proxy().bytes(), slot))
+        .collect();
+    let without_the_gas_wallet = b
+        .chain
+        .state
+        .proofs(b.chain.block, &[proxy().bytes()], &storage);
+    let order = block_on(engine::prove_eth(&b.host, id, without_the_gas_wallet)).unwrap();
+    assert!(matches!(order.step, Step::ToEth(ToEthStep::Lock { .. })));
+    assert_eq!(state::eth_state().confirmed_nonce, 0);
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
+    assert!(matches!(
+        block_on(engine::cancel_eth(&b.host, 0)),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(state::gas_entry(0).unwrap().cancels, vec![]);
+}
+
+#[test]
 fn a_confirmed_nonce_takes_no_cancel_or_replacement() {
     let mut b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);

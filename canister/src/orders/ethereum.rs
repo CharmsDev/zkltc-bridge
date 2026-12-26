@@ -51,6 +51,18 @@ fn gas_tx(nonce: u64, fees: &EthFees, gas_limit: u64, to: EthAddress, data: Vec<
     }
 }
 
+/// The fees a new transaction at the entry's nonce must replace: each fee's maximum over every
+/// variant and cancel signed there.
+fn stuck_fees(entry: &EthTxRef) -> Option<EthFees> {
+    gas::highest(
+        entry
+            .variants
+            .iter()
+            .chain(&entry.cancels)
+            .map(|variant| variant.fees),
+    )
+}
+
 fn step_nonce(step: &mut Step) -> Option<&mut Option<u64>> {
     match step {
         Step::ToEth(ToEthStep::Placeholder { nonce, .. })
@@ -313,10 +325,11 @@ fn resume(
         });
     };
     let mut fee_state = state::fee_state();
+    let stuck = stuck_fees(&entry).unwrap_or(last.fees);
     let replacement = current_inputs(&fee_state, now)
         .ok()
         .map(|inputs| EthFees::from(&inputs))
-        .filter(|fees| gas::replacement_ok(&last.fees, fees));
+        .filter(|fees| gas::replacement_ok(&stuck, fees));
     if let Some(fees) = replacement
         && order.signs.admit(now).is_ok()
     {
@@ -379,6 +392,11 @@ pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error
     if nonce < state::eth_state().confirmed_nonce {
         return Err(Error::Rejected(format!("nonce {nonce} is confirmed")));
     }
+    if step_nonce(&mut load_order(order)?.step).copied() != Some(Some(nonce)) {
+        return Err(Error::Rejected(format!(
+            "order {order} no longer holds nonce {nonce}"
+        )));
+    }
     let tx_for = |fees: &EthFees| gas_tx(nonce, fees, CANCEL_GAS, gas_wallet, vec![]);
     let (tx, digest) = match entry.cancels.last() {
         Some(last) if last.raw.is_none() => (tx_for(&last.fees), last.digest),
@@ -395,11 +413,7 @@ pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error
             gas::cancel_allowed(first.signed_at, &cancels_at, now).map_err(waiting)?;
             let mut fee_state = state::fee_state();
             let inputs = current_inputs(&fee_state, now)?;
-            let stuck = entry
-                .cancels
-                .last()
-                .or(entry.variants.last())
-                .map(|variant| variant.fees)
+            let stuck = stuck_fees(&entry)
                 .ok_or_else(|| Error::NotFound(format!("variants at nonce {nonce}")))?;
             let fees = gas::cancel_fees(&stuck, &EthFees::from(&inputs)).map_err(waiting)?;
             let tx = tx_for(&fees);

@@ -81,7 +81,16 @@ pub fn replacement_ok(prev: &EthFees, new: &EthFees) -> bool {
         && bumped(prev.max_priority_fee_per_gas, new.max_priority_fee_per_gas)
 }
 
-/// The current fees, if they replace `stuck`, the highest variant at the nonce, a cancel included.
+/// Each fee's maximum over `fees`. Any transaction signed at a nonce can be the one a mempool
+/// holds, so a new one there must outbid this.
+pub fn highest(fees: impl IntoIterator<Item = EthFees>) -> Option<EthFees> {
+    fees.into_iter().reduce(|a, b| EthFees {
+        max_fee_per_gas: a.max_fee_per_gas.max(b.max_fee_per_gas),
+        max_priority_fee_per_gas: a.max_priority_fee_per_gas.max(b.max_priority_fee_per_gas),
+    })
+}
+
+/// The current fees, if they replace `stuck`, the highest fees at the nonce.
 pub fn cancel_fees(stuck: &EthFees, current: &EthFees) -> Result<EthFees, GasError> {
     if replacement_ok(stuck, current) {
         Ok(*current)
@@ -178,6 +187,15 @@ mod tests {
     fn huge_fees_have_no_replacement() {
         let prev = fees(u128::MAX, 1);
         assert!(!replacement_ok(&prev, &fees(u128::MAX, u128::MAX)));
+    }
+
+    #[test]
+    fn the_highest_fees_take_each_component_from_any_transaction() {
+        assert_eq!(highest([]), None);
+        assert_eq!(
+            highest([fees(1_000, 300), fees(2_000, 100), fees(1_500, 200)]),
+            Some(fees(2_000, 300))
+        );
     }
 
     #[test]
