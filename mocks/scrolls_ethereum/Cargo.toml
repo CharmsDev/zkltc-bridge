@@ -14,3 +14,6 @@ candid = "0.10.42"
 ic-cdk = "0.20.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11"
+
+[dev-dependencies]
+candid_parser = "0.4.4"
