@@ -83,7 +83,17 @@ pub enum SignatureFault {
 
 #[cfg(feature = "fixtures")]
 thread_local! {
+    static LAST_UPDATE_INSTRUCTIONS: Cell<u64> = const { Cell::new(0) };
     static SIGNATURE_FAULT: Cell<Option<SignatureFault>> = const { Cell::new(None) };
+}
+
+/// An endpoint drops its host in the message that replies, so this keeps the instructions of the
+/// update's whole call context.
+#[cfg(feature = "fixtures")]
+impl Drop for IcHost {
+    fn drop(&mut self) {
+        LAST_UPDATE_INSTRUCTIONS.set(ic_cdk::api::call_context_instruction_counter());
+    }
 }
 
 impl Host for IcHost {
@@ -460,6 +470,29 @@ async fn fixture_trap_holding_order(order: OrderId) {
 #[update]
 fn fixture_fault_signatures(fault: Option<SignatureFault>) {
     SIGNATURE_FAULT.set(fault);
+}
+
+/// The instructions the last update that ran an endpoint spent, summed over its messages.
+#[cfg(feature = "fixtures")]
+#[query]
+fn fixture_update_instructions() -> u64 {
+    LAST_UPDATE_INSTRUCTIONS.get()
+}
+
+/// The instructions `treasury(start, limit)` spends, its reply encoded.
+#[cfg(feature = "fixtures")]
+#[query]
+fn fixture_treasury_instructions(start: Option<LtcOutPoint>, limit: u64) -> u64 {
+    std::hint::black_box(candid::encode_one(treasury(start, limit)).ok());
+    ic_cdk::api::instruction_counter()
+}
+
+/// The instructions `orders(start, limit)` spends, its reply encoded.
+#[cfg(feature = "fixtures")]
+#[query]
+fn fixture_orders_instructions(start: OrderId, limit: u64) -> u64 {
+    std::hint::black_box(candid::encode_one(orders(start, limit)).ok());
+    ic_cdk::api::instruction_counter()
 }
 
 ic_cdk::export_candid!();

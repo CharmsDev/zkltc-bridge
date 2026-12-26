@@ -9,6 +9,7 @@ use zkltc_bridge::{
         ToLtcStep, UtxoState,
     },
     orders as engine,
+    selection::MAX_ORDER_DEPOSITS,
 };
 
 use crate::{
@@ -129,6 +130,18 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
             cancel_gas: 0,
         }
     );
+}
+
+#[test]
+#[ignore = "sign_lock requests every input's signature at once, and the key's queue holds 20"]
+fn an_order_of_32_deposits_locks() {
+    let mut b = Bridge::start();
+    let flow = ToEth::open(&b, 0xd1, &[30_000_000; MAX_ORDER_DEPOSITS]);
+    assert_eq!(b.order(flow.id).deposits.len(), MAX_ORDER_DEPOSITS);
+    flow.sign_placeholder(&b);
+    flow.land_placeholder(&mut b);
+    let lock = flow.lock(&mut b, 2_500);
+    assert_eq!(lock.input.len(), MAX_ORDER_DEPOSITS);
 }
 
 #[test]

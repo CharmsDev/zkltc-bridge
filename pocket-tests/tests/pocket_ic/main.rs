@@ -1,4 +1,5 @@
 mod bridge;
+mod cost;
 mod delivery;
 mod gas_wallet;
 mod guard;
