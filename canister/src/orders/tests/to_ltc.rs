@@ -8,6 +8,7 @@ use charms_data::{TxId, UtxoId};
 
 use super::harness::*;
 use crate::{
+    config::{self, InitArgs, UpgradeArgs},
     ecdsa::DerivationPath,
     eth::{self, EthAddress, EthUtxoRef, Head, Kind},
     fees::{self, Direction, FeeBounds, FeeInputs},
@@ -405,6 +406,25 @@ fn orders_open_only_once_the_payout_clears_the_dust_limit() {
     let order = b.order(credited.orders[0]);
     assert_eq!(order.deposits.len(), 2);
     assert!(order.net >= dust);
+}
+
+#[test]
+fn no_beam_out_opens_before_the_spell_pins() {
+    let mut b = Bridge::with_args(InitArgs {
+        v16_falcon_pubkey: None,
+        ..init_args()
+    });
+    let route = route_to_payout(&b);
+    let anchor = outpoint(&fund_treasury(&b, 0xa0, &[10_000]), 0);
+    let (_, credited) = deposit_to(&mut b, &route, 0xe1, GROSS);
+    assert_eq!(credited.orders, Vec::<OrderId>::new());
+    config::upgrade(UpgradeArgs {
+        v16_falcon_pubkey: Some(ltc_fx::falcon_keypair().1.clone()),
+        ..UpgradeArgs::default()
+    })
+    .unwrap();
+    let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
+    assert_eq!(beam_out(&b.order(opened[0])).0, anchor);
 }
 
 #[test]

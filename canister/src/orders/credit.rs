@@ -266,6 +266,8 @@ fn open_next(
     route_id: &RouteId,
     gas_wallet: Option<EthAddress>,
 ) -> Result<Option<OrderId>, Error> {
+    pins()?;
+    let token = token()?;
     let now = host.now();
     let route = load_route(route_id)?;
     let direction = direction(&route.dest);
@@ -325,8 +327,8 @@ fn open_next(
                     DepositId::Ltc(_) => None,
                 })
                 .collect();
-            let spell = eth::beam_out_spell(&token()?, &amounts, beam_dest_hash(&anchor))
-                .map_err(rejected)?;
+            let spell =
+                eth::beam_out_spell(&token, &amounts, beam_dest_hash(&anchor)).map_err(rejected)?;
             utxo.state = UtxoState::Reserved(id);
             state::put_treasury_utxo(anchor, utxo);
             Step::ToLtc(ToLtcStep::BeamOut {

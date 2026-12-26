@@ -8,6 +8,7 @@ use charms_data::{TxId, UtxoId};
 use super::harness::*;
 use crate::{
     audit::AuditEvent,
+    config::{self, InitArgs, UpgradeArgs},
     eth::{self, EthUtxoRef, Head, Kind},
     fees::{self, BEAM_DUST, FeeInputs},
     gas,
@@ -1208,4 +1209,47 @@ fn deposits_below_the_minimum_stay_held_until_fees_fall() {
     );
     let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
     assert_eq!(opened.len(), 1);
+}
+
+/// Installs with `args`, credits a deposit to the user, then sets `pin`.
+fn placeholder_waits_for(args: InitArgs, pin: UpgradeArgs) {
+    let b = Bridge::with_args(args);
+    let route = route_to_user(&b);
+    let tx = payment(0xd1, &deposit_script(&route), &[60_000_000]);
+    assert_eq!(b.credit_ltc(&tx).unwrap().orders, Vec::<OrderId>::new());
+    assert_eq!(state::held(&route.dest.route_id()).len(), 1);
+    config::upgrade(pin).unwrap();
+    let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
+    assert!(matches!(
+        b.order(opened[0]).step,
+        Step::ToEth(ToEthStep::Placeholder { .. })
+    ));
+}
+
+#[test]
+fn no_placeholder_opens_before_the_spell_pins() {
+    placeholder_waits_for(
+        InitArgs {
+            spell_vk: None,
+            ..init_args()
+        },
+        UpgradeArgs {
+            spell_vk: Some(ltc_fx::SPELL_VK.to_vec()),
+            ..UpgradeArgs::default()
+        },
+    );
+}
+
+#[test]
+fn no_placeholder_opens_before_the_zkltc_identity() {
+    placeholder_waits_for(
+        InitArgs {
+            zkltc_identity: None,
+            ..init_args()
+        },
+        UpgradeArgs {
+            zkltc_identity: Some(ltc_fx::ZKLTC_IDENTITY.to_vec()),
+            ..UpgradeArgs::default()
+        },
+    );
 }
