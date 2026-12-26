@@ -1,0 +1,13 @@
+// The bridge configuration in Candid form: the install argument and the `config` reply.
+type InitArgs = record {
+  ecdsa_key_name : text;
+  scrolls_ethereum : principal;
+  litecoin_network : LitecoinNetwork;
+  charms_proxy : text;
+  zkltc_identity : opt blob;
+  finality_litecoin : principal;
+  ethereum_chain_id : nat64;
+  zkltc_vk : blob;
+};
+type LitecoinNetwork = variant { Mainnet; Regtest; Testnet };
+service : (InitArgs) -> { config : () -> (InitArgs) query }

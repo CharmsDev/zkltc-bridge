@@ -1,0 +1,17 @@
+{
+  "name": "zkltc-bridge-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^26.15.1"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
+  }
+}
