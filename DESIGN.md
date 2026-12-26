@@ -74,39 +74,43 @@ The core shape, in Rust terms. Every collection lives in stable memory.
 ```rust
 enum Destination { Ethereum(EthAddress), Litecoin(LtcScript) } // canonical bytes, parsed once
 struct RouteId([u8; 32]);                                     // SHA-256 of the destination tag and bytes
-struct Route { dest: Destination, deposit: DepositAddress, quote: Option<Quote> }
+struct Route { dest: Destination, deposit: DepositAddress, deposit_key: PublicKey, quote: Option<Quote> }
 enum DepositAddress { Litecoin(P2wpkh), Ethereum(EthAddress) }
 
-enum DepositId { Ltc(OutPoint), Eth(EthUtxoRef) }
+enum DepositId { Ltc(LtcOutPoint), Eth(EthUtxoRef) }
 struct Deposit { route: RouteId, amount: Litoshis, state: DepositState }
 enum DepositState { Held, Committed(OrderId), Settled(OrderId) }
 
-struct Order { route: RouteId, deposits: Vec<DepositId>, gross: Litoshis, fee: Litoshis, net: Litoshis, step: Step, signs: SignBudget }
-struct SignBudget { variants: u8, last_signed_at: u64 }       // resets when the step advances
+struct Order {
+	route: RouteId, deposits: Vec<DepositId>, gross: Litoshis, fee: Litoshis, net: Litoshis,
+	step: Step, signs: SignBudget, authorized: Authorized, inputs: FeeInputs, opened_at: u64,
+}
+struct SignBudget { variants: u8, last_signed_at: u64 }           // resets when the step advances
+struct Authorized { ltc_miner: Litoshis, dust: Litoshis, eth_litoshis: Litoshis } // fee_remaining = fee - their sum
 enum Step { ToEth(ToEthStep), ToLtc(ToLtcStep) }
 enum ToEthStep {
-	Placeholder { salt: [u8; 32], tx: EthTxRef },
-	Lock { placeholder: EthUtxoRef, tx: Option<LtcSigned> },
-	Claim { lock: LtcFinal, tx: Option<EthTxRef> },
-	Delivered { claim: EthUtxoRef },
+	Placeholder { salt: [u8; 32], tx_id: [u8; 32], nonce: Option<u64> },
+	Lock { placeholder: EthUtxoRef, proven_at: u64, variants: Vec<LtcSigned> },
+	Claim { placeholder: EthUtxoRef, proven_at: u64, lock: LtcFinal, proof: Option<Vec<u8>>, nonce: Option<u64> },
+	Delivered { claim: EthUtxoRef, spent_at: u64 },              // spent_at: the block where head[placeholder] is gone
 }
 enum ToLtcStep {
-	BeamOut { anchor: OutPoint, tx: EthTxRef },
-	Unlock { beam: EthFinal, tx: Option<LtcSigned> },
+	BeamOut { anchor: LtcOutPoint, tx_id: [u8; 32], spend_sig: Option<SpendSignature>, nonce: Option<u64> },
+	Unlock { anchor: LtcOutPoint, beam: EthFinal, variants: Vec<LtcSigned> },
 	Delivered { unlock: LtcFinal },
 }
+struct LtcSigned { txid, raw: Option<Vec<u8>>, digests: Vec<(u32, [u8; 32])>, miner_fee, vsize_bound, scroll_inputs: Vec<LtcOutPoint>, signed_at }
 
-struct LtcUtxo { value: Litoshis, owner: LtcKey, state: UtxoState } // keyed by OutPoint
-enum LtcKey { Deposit(RouteId), Treasury }
+struct LtcUtxo { value: Litoshis, state: UtxoState }              // treasury UTXOs only, keyed by LtcOutPoint
 enum UtxoState { Available, Reserved(OrderId), Spent(Txid) }
 
-struct EthTxRef { nonce: u64, purpose: GasTx, max_fee_per_gas: u128, gas_limit: u64, raw: Vec<u8>, signed_at: u64 } // gas wallet nonce ledger entry
-enum GasTx { Order(OrderId), Cancel { attempt: u8 } }
-struct Quote { inputs: FeeInputs, total_cost: Litoshis, fee_floor: Litoshis, min_amount: Litoshis, expires_at: u64 }
+struct EthTxRef { order: OrderId, call: Vec<u8>, gas_limit: u64, variants: Vec<EthVariant>, cancels: Vec<EthVariant> } // keyed by nonce
+struct EthVariant { fees: EthFees, digest: [u8; 32], raw: Option<Vec<u8>>, signed_at: u64 }
+struct Quote { inputs: FeeInputs, pricing: Pricing, expires_at: u64 } // Pricing { total_cost, fee_floor, min_amount }
 struct AuditEntry { seq: u64, time: u64, caller: Principal, event: AuditEvent }
 ```
 
-A step holds only the data that is valid in that step, so an order cannot be both locked and unlocked. A deposit belongs to one order at most. A canister-owned UTXO is reserved by one order at most.
+A step holds only the data that is valid in that step, so an order cannot be both locked and unlocked. A deposit belongs to one order at most, and its record alone says whether it is spent. A treasury UTXO is reserved by one order at most. A `raw: None` variant means the canister recorded the digest and the threshold signature is outstanding (Invariant 10). A retry signs the same digest, and a step's variants never change once recorded.
 
 Each order moves forward only:
 
@@ -123,25 +127,45 @@ The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep
 
 | `MemoryId` | Structure | Content |
 | --- | --- | --- |
-| 0 | `StableCell<Config>` | Pins and init arguments. In the PR #1 stub. |
+| 0 | `StableCell<Config>` | Pins and init arguments |
 | 1 | `StableBTreeMap<RouteId, Route>` | Routes and deposit addresses |
 | 2 | `StableBTreeMap<DepositId, Deposit>` | Deposits |
 | 3 | `StableBTreeMap<OrderId, Order>` | Orders and their steps |
-| 4 | `StableBTreeMap<OutPoint, LtcUtxo>` | Canister-owned Litecoin UTXOs |
+| 4 | `StableBTreeMap<LtcOutPoint, LtcUtxo>` | Treasury UTXOs |
 | 5 | `StableBTreeMap<u64, EthTxRef>` | Gas wallet nonce ledger |
-| 6 | `StableCell<FeeState>` | Current fee inputs, bounds, and fee totals |
+| 6 | `StableCell<FeeState>` | Fee bounds, the last posted fee inputs, and fee totals |
 | 7, 8 | `StableLog<AuditEntry>` | Append-only audit log, index and data |
-| 9 | `StableCell<LightClient>` | Beacon light client store: checkpoint, sync committees, finalized header |
+| 9 | `StableCell<LightClient>` | Beacon light client store: sync committees and the last 256 finalized execution headers. Versioned CBOR, because Helios headers are untagged enums that Candid cannot carry. |
+| 10 | `StableCell<Controls>` | Relayer allow-list, cold address, and the cached gas wallet and treasury keys |
+| 11 | `StableCell<EthState>` | Confirmed gas wallet nonce and its block, and the latest implementation proof |
+| 12 | `StableBTreeMap<DepositAddress, RouteId>` | Deposit address to route |
+| 13 | `StableBTreeMap<(RouteId, DepositId), ()>` | Held deposits per route |
+| 14 | `StableBTreeMap<(Litoshis, LtcOutPoint), ()>` | Available treasury UTXOs by value, for anchor selection |
+| 15 | `StableCell<Litoshis>` | Available treasury balance |
 
-Spell verification (Invariant 7) passes `spell_vk` and `v16_falcon_pubkey` to `charms-client`. At `78edd763` both are `None` in `charms-client/src/pins.rs` until the v16 deploy pins them. They join `Config` as write-once pins, which changes the stored format to `StoredConfig::V2`. The canister keeps reading V1 records, and an upgrade argument sets the two values once on a V1 record. V2 also holds the pinned Charms implementation, the one config value that controllers can change.
+Regions 12 to 15 are indexes. The single write path for each primary record updates its indexes in the same message, so they cannot drift.
+
+Spell verification (Invariant 7) passes `spell_vk` and `v16_falcon_pubkey` to `charms-client`. At `78edd763` both are `None` in `charms-client/src/pins.rs` until the v16 deploy pins them. They are write-once pins in `StoredConfig::V2`, with `zkltc_identity`. The canister still reads V1 records. An install argument or a `post_upgrade` argument sets each pin once, repeating its value changes nothing, and a different value fails the upgrade. Until all three are set, the canister opens no orders. V2 also holds the pinned Charms implementation, the one config value that controllers can change, through the audited `set_implementation`.
 
 ### Fee accounting
 
-Each order records the fee it charged and every network fee the canister authorized for it. `FeeState` keeps the totals. The treasury balance is the sum of available treasury UTXOs.
+Each order records the fee it charged and every network fee the canister authorized for it. `FeeState` keeps the totals. The treasury balance is the sum of available treasury UTXOs, kept as a running total.
+
+Each signing step reserves what later steps need. A step gets a nonce, a replacement, or a new Litecoin variant only if its cost plus the reserve fits the order's remaining fee. The placeholder reserves the lock's miner fee, the dust, and the claim's gas. The lock reserves the claim's gas. The beam-out reserves the unlock's miner fee. Without the reserves, replacements could spend the fee a later step needs and strand the order mid-flow. Gas costs convert at the order's frozen `litoshis_per_eth`. Cancels convert at the current rate and are charged to the treasury.
 
 ### Audit log
 
 The canister appends an entry for each route opened, deposit credited, order opened, signature requested, signature returned, step finalized, fee input accepted, and controller action. The `SignRequested` entry records the message digest before the canister calls the threshold signer. A paginated query exposes the log.
+
+### Canister interface
+
+`canister/zkltc_bridge.did` is the full interface. Methods by caller:
+
+- **Anyone.** `open_route` is an update, so the deposit address it returns is certified by consensus (Invariant 12). The queries `config`, `route`, `routes`, `held`, `order`, `orders`, `fee_state`, `eth_state`, `gas_ledger`, `treasury`, `controls`, and `audit_log` page every collection at 100 entries.
+- **Allow-listed relayers or controllers.** Evidence: `credit_ltc`, `credit_eth`, `prove_eth`, `prove_implementation`, `prove_ltc_final`, `certify_beam_out`, `submit_eth_updates`, `post_fee_inputs`. Signing: `sign_eth`, `sign_lock`, `sign_unlock`, `cancel_eth`. Selection: `open_order`. These spend cycles on certify calls and threshold signatures.
+- **Controllers.** `set_relayers`, `set_fee_bounds`, `set_eth_checkpoint`, `set_implementation`, `set_cold_address`, `withdraw_treasury`, `reset_sign_budget`. Each is audited, and none can change a destination or an order's amounts.
+
+Each update loads state, checks the evidence, and computes the next state before its first await. A per-order guard rejects a second concurrent call for the same order with `Busy`, and ic-cdk releases it when a callback traps. After an await, the method reloads and commits, so a failure leaves the order where its last commit put it.
 
 ## Custody
 
@@ -294,3 +318,7 @@ These are real protocol or security gaps. Each has the default this design uses 
 ## PR #1 scope
 
 PR #1 adds this document, the workspace, and CI. The `bridge` canister stub stores its validated `Config` in stable memory and exposes `config`. The relayer stub serves `GET /health` and does nothing on its cron tick. The UI stub shows the four steps. None of them moves funds.
+
+## PR #2 scope
+
+PR #2 implements the `bridge` canister: both flows, the data model and stable memory above, the beacon light client, threshold ECDSA custody, and the 12 invariants. Mock `finality_litecoin` and `scrolls_ethereum` canisters with the upstream Candid let PocketIC tests drive both directions end to end with real threshold ECDSA. The relayer and the UI stay stubs.
