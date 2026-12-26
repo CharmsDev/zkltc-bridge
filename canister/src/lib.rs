@@ -1,5 +1,13 @@
 //! zkLTC bridge canister: holds the bridge configuration in stable memory and serves it.
 
+pub mod budget;
+pub mod eth;
+pub mod fees;
+pub mod gas;
+pub mod light;
+pub mod ltc;
+pub mod selection;
+
 use std::{borrow::Cow, cell::RefCell, fmt};
 
 use candid::{CandidType, Decode, Deserialize, Encode, Principal};
@@ -235,6 +243,14 @@ fn post_upgrade() {
 #[query]
 fn config() -> InitArgs {
     CONFIG.with_borrow(|cell| InitArgs::from(cell.get().as_ref().expect("config is set at init")))
+}
+
+// A canister has no entropy source. A dependency that asks for randomness gets an error instead
+// of a JS import that would stop the module from installing.
+getrandom::register_custom_getrandom!(no_entropy);
+
+fn no_entropy(_: &mut [u8]) -> Result<(), getrandom::Error> {
+    Err(getrandom::Error::UNSUPPORTED)
 }
 
 ic_cdk::export_candid!();

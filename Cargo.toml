@@ -1,6 +1,7 @@
 [workspace]
-members = ["canister"]
-exclude = ["relayer"]
+members = ["canister", "mocks/finality_litecoin", "mocks/scrolls_ethereum"]
+# pocket-tests is its own workspace so the wasm patches below never reach the PocketIC host build.
+exclude = ["pocket-tests", "relayer"]
 resolver = "3"
 
 [workspace.package]
@@ -13,3 +14,11 @@ lto = true
 opt-level = "s"
 overflow-checks = true
 panic = "abort"
+
+# charms-client reaches wasm-bindgen, JS randomness, and chrono's wasmbind through cml-chain. A
+# canister with those imports does not install. These are the patches charms/scrolls uses.
+[patch.crates-io]
+chrono = { git = "https://github.com/CharmsDev/chrono.git", rev = "5ddbe575dcffd6aa709ff2bf723ce890363c6182" }
+getrandom = { git = "https://github.com/CharmsDev/getrandom.git", rev = "d0f8e8e9358bb53280a183ef181bea9adffb8b12" }
+wasm-bindgen = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+wasm-bindgen-macro = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }

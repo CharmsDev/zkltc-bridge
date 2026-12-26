@@ -1,0 +1,16 @@
+[package]
+name = "mock_scrolls_ethereum"
+description = "Test stand-in for scrolls_ethereum: certifies the beam-outs a test marks final"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+candid = "0.10.42"
+ic-cdk = "0.20.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"
