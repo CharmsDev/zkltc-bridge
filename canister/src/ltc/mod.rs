@@ -9,6 +9,7 @@ mod check;
 pub mod fixtures;
 mod sign;
 mod tx;
+mod withdrawal;
 
 use std::fmt;
 
@@ -21,6 +22,7 @@ pub use sign::{
     P2WPKH_WITNESS_WEIGHT, der_low_s, dust_limit, p2wpkh_sighash, set_p2wpkh_witness, vsize_bound,
 };
 pub use tx::{ScannedOutput, decode_tx, prev_output, scan_outputs};
+pub use withdrawal::build_withdrawal;
 
 /// A transaction the checks accept, and what the canister signs in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +129,7 @@ pub enum LtcError {
     ScrollTxs,
     ScrollInput(usize),
     UnlockAmount,
+    ValueOverflow,
 }
 
 impl fmt::Display for LtcError {
@@ -152,7 +155,7 @@ impl fmt::Display for LtcError {
                 write!(f, "input {index} sequence must be 0xfffffffd or 0xffffffff")
             }
             Self::ScriptSig(index) => write!(f, "input {index} must have an empty scriptSig"),
-            Self::Inputs => f.write_str("inputs are not exactly the order's outpoints"),
+            Self::Inputs => f.write_str("inputs are not exactly the expected outpoints, each once"),
             Self::OutputCount(count) => write!(f, "transaction has {count} outputs"),
             Self::Output(index) => write!(f, "output {index} has the wrong script or value"),
             Self::Dust(index) => write!(f, "output {index} is below the dust limit"),
@@ -173,6 +176,7 @@ impl fmt::Display for LtcError {
             }
             Self::ScrollInput(index) => write!(f, "input {index} does not spend a P2TR output"),
             Self::UnlockAmount => f.write_str("scrolls less the rest scroll do not release gross"),
+            Self::ValueOverflow => f.write_str("input values overflow a litoshi amount"),
         }
     }
 }
