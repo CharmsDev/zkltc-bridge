@@ -1,12 +1,12 @@
 //! Gas wallet nonce rules: the in-flight cap, replacements, and cancels.
 //!
-//! Times are seconds. The integration step keeps the nonce ledger these rules read.
+//! Times are seconds.
 
 use std::fmt;
 
 use candid::{CandidType, Deserialize};
 
-use crate::fees::FeeInputs;
+use crate::fees::{FeeInputs, eth_cost_litoshis};
 
 pub const MAX_IN_FLIGHT: u64 = 4;
 pub const CANCEL_AFTER_SECS: u64 = 1_800;
@@ -108,13 +108,14 @@ pub fn cancel_allowed(first_signed_at: u64, cancels_at: &[u64], now: u64) -> Res
     }
 }
 
-/// Wei a nonce authorizes. Only one variant at a nonce confirms, so it counts the highest once.
-pub fn authorized(gas_limit: u64, variants: &[EthFees]) -> u128 {
+/// Litoshis a nonce authorizes. Only one variant at a nonce confirms, so it counts the highest
+/// once.
+pub fn authorized(gas_limit: u64, variants: &[EthFees], litoshis_per_eth: u64) -> u64 {
     variants
         .iter()
         .map(|fees| fees.max_fee_per_gas)
         .max()
-        .map_or(0, |fee| u128::from(gas_limit).saturating_mul(fee))
+        .map_or(0, |fee| eth_cost_litoshis(gas_limit, fee, litoshis_per_eth))
 }
 
 #[cfg(test)]
@@ -226,10 +227,19 @@ mod tests {
 
     #[test]
     fn a_nonce_authorizes_its_highest_variant_once() {
-        let variants = [fees(100, 1), fees(300, 3), fees(200, 2)];
-        assert_eq!(authorized(21_000, &variants), 21_000 * 300);
-        assert_eq!(authorized(21_000, &[]), 0);
-        assert_eq!(authorized(u64::MAX, &[fees(u128::MAX, 0)]), u128::MAX);
+        // At 1e9 litoshis per ETH, a litoshi buys one gas at 1 gwei.
+        let rate = 1_000_000_000;
+        let variants = [
+            fees(100_000_000_000, 1),
+            fees(300_000_000_000, 3),
+            fees(200_000_000_000, 2),
+        ];
+        assert_eq!(authorized(21_000, &variants, rate), 21_000 * 300);
+        assert_eq!(authorized(21_000, &[], rate), 0);
+        assert_eq!(
+            authorized(u64::MAX, &[fees(u128::MAX, 0)], u64::MAX),
+            u64::MAX
+        );
     }
 
     #[test]
