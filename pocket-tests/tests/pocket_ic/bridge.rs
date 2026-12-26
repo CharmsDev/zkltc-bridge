@@ -1,6 +1,6 @@
 use candid::Principal;
 use harness::{DFX_TEST_KEY, Env};
-use zkltc_bridge::{InitArgs, LitecoinNetwork};
+use zkltc_bridge::config::{InitArgs, LitecoinNetwork};
 
 fn config(env: &Env) -> InitArgs {
     env.query(env.bridge, Principal::anonymous(), "config", ())

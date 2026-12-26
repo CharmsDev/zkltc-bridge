@@ -15,10 +15,10 @@ use candid::{
     CandidType, Deserialize, Principal, decode_one, encode_args, encode_one, utils::ArgumentEncoder,
 };
 use pocket_ic::{
-    LATEST_SERVER_VERSION, PocketIc, PocketIcBuilder, RejectResponse, Time, query_candid_as,
-    update_candid_as,
+    ErrorCode, LATEST_SERVER_VERSION, PocketIc, PocketIcBuilder, RejectResponse, Time,
+    query_candid_as, update_candid_as,
 };
-use zkltc_bridge::{InitArgs, LitecoinNetwork};
+use zkltc_bridge::config::{InitArgs, LitecoinNetwork};
 
 /// The threshold ECDSA key the test bridge signs with.
 pub const DFX_TEST_KEY: &str = "dfx_test_key";
@@ -27,6 +27,8 @@ pub const DFX_TEST_KEY: &str = "dfx_test_key";
 pub const CERTIFY_CYCLES: u128 = 5_000_000_000;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+const INSTALL_RATE_LIMIT_ROUNDS: usize = 20;
 
 /// A canister module: the variable that names its path, and its file name in the root workspace's
 /// wasm release build.
@@ -83,6 +85,9 @@ pub fn test_init_args(finality_litecoin: Principal, scrolls_ethereum: Principal)
         zkltc_vk: hex::decode("1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3")
             .expect("the vk is hex"),
         zkltc_identity: None,
+        spell_vk: None,
+        v16_falcon_pubkey: None,
+        implementation: None,
     }
 }
 
@@ -209,12 +214,23 @@ impl Env {
 
     /// Upgrades the bridge to the same wasm, passing `args` to `post_upgrade`.
     pub fn upgrade_bridge(&self, args: impl ArgumentEncoder) -> Result<(), RejectResponse> {
-        self.pic.upgrade_canister(
-            self.bridge,
-            BRIDGE_WASM.read(),
-            encode_args(args).expect("upgrade args encode"),
-            Some(self.controller),
-        )
+        let arg = encode_args(args).expect("upgrade args encode");
+        // A costly install rate-limits the next one until enough rounds pass. A subnet runs rounds
+        // on its own; PocketIC runs one per tick.
+        for _ in 0..INSTALL_RATE_LIMIT_ROUNDS {
+            match self.pic.upgrade_canister(
+                self.bridge,
+                BRIDGE_WASM.read(),
+                arg.clone(),
+                Some(self.controller),
+            ) {
+                Err(reject) if reject.error_code == ErrorCode::CanisterInstallCodeRateLimited => {
+                    self.pic.tick();
+                }
+                result => return result,
+            }
+        }
+        panic!("the bridge stayed install-rate-limited for {INSTALL_RATE_LIMIT_ROUNDS} rounds")
     }
 
     /// Makes the `finality_litecoin` mock certify `txid` at `block_height` from now on.
