@@ -1,1 +1,952 @@
 //! Fee inputs, their bounds, and the fee an order charges.
+//!
+//! Amounts are litoshis and times are seconds. Intermediate math is `u128` and rounds up. A cost
+//! past `u64::MAX` saturates, which prices an impossible order instead of wrapping to a cheap one.
+
+use std::fmt;
+
+use candid::{CandidType, Deserialize};
+use charms_client::{
+    scrolls::SCROLLS_WITNESS_WEIGHT_UNITS,
+    utxo_tx::{SPELL_COMMITMENT_LEN, SPELL_MARKER},
+};
+
+/// Fee inputs the relayer posts. `ltc_feerate_kvb` is litoshis per 1,000 vB, the Ethereum fees
+/// are wei per gas, and `proving` is the litoshis one order spends on teeVM and cycles.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeInputs {
+    pub ltc_feerate_kvb: u64,
+    pub eth_max_fee_per_gas: u128,
+    pub eth_priority_fee_per_gas: u128,
+    pub litoshis_per_eth: u64,
+    pub proving: u64,
+}
+
+/// Gas limits of the transactions an order sends from the gas wallet.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GasLimits {
+    pub placeholder: u64,
+    pub claim: u64,
+    pub beam_out_base: u64,
+    pub beam_out_per_input: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeBounds {
+    pub min: FeeInputs,
+    pub max: FeeInputs,
+    pub gas: GasLimits,
+    pub max_age_secs: u64,
+    pub quote_ttl_secs: u64,
+}
+
+/// Fee inputs as the relayer posted them, stamped with the canister's time.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Posted {
+    pub inputs: FeeInputs,
+    pub at: u64,
+}
+
+/// The fee rule a route shows for one deposit. An order that opens before `expires_at` uses
+/// `inputs`.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quote {
+    pub inputs: FeeInputs,
+    pub pricing: Pricing,
+    pub expires_at: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    ToEth,
+    ToLtc,
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pricing {
+    pub total_cost: u64,
+    pub fee_floor: u64,
+    pub min_amount: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeeError {
+    InvertedBounds(&'static str),
+    Stale,
+}
+
+impl fmt::Display for FeeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvertedBounds(field) => write!(f, "fee bound {field}: min exceeds max"),
+            Self::Stale => f.write_str("no fee inputs were posted within max_age_secs"),
+        }
+    }
+}
+
+/// Litecoin Core's dust threshold for the P2WPKH output a lock leaves behind its beamed charms.
+pub const BEAM_DUST: u64 = 2_940;
+/// Scroll inputs the fee assumes for an unlock. The unlock check uses the real transaction.
+pub const UNLOCK_FEE_SCROLLS: usize = 2;
+
+const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
+const FLOOR_PER_COST: u64 = 5;
+const FEE_PER_MILLE: u128 = 5;
+/// The amount whose 0.5% fee equals the floor.
+const MIN_AMOUNT_PER_COST: u64 = 1_000;
+
+/// Outpoint, empty `scriptSig`, and sequence.
+const INPUT_BASE_WU: u128 = 4 * (36 + 1 + 4);
+/// Item count, then a signature and a compressed key, each with its length. A low-S DER
+/// signature is at most 71 bytes, plus the sighash byte.
+const P2WPKH_INPUT_WU: u128 = INPUT_BASE_WU + 1 + (1 + 72) + (1 + 33);
+const SCROLL_INPUT_WU: u128 = INPUT_BASE_WU + SCROLLS_WITNESS_WEIGHT_UNITS as u128;
+const P2WPKH_OUTPUT_WU: u128 = output_wu(22);
+/// P2TR, and P2WSH, the longest payout script a route accepts.
+const P2TR_OUTPUT_WU: u128 = output_wu(34);
+/// `OP_RETURN`, then the pushes of the marker and the commitment.
+const COMMITMENT_OUTPUT_WU: u128 = output_wu(1 + 1 + SPELL_MARKER.len() + 1 + SPELL_COMMITMENT_LEN);
+
+pub const P2WPKH_INPUT_VSIZE: u64 = P2WPKH_INPUT_WU.div_ceil(4) as u64;
+
+impl FeeBounds {
+    pub fn check(&self) -> Result<(), FeeError> {
+        let (min, max) = (&self.min, &self.max);
+        ordered("ltc_feerate_kvb", min.ltc_feerate_kvb, max.ltc_feerate_kvb)?;
+        ordered(
+            "eth_max_fee_per_gas",
+            min.eth_max_fee_per_gas,
+            max.eth_max_fee_per_gas,
+        )?;
+        ordered(
+            "eth_priority_fee_per_gas",
+            min.eth_priority_fee_per_gas,
+            max.eth_priority_fee_per_gas,
+        )?;
+        ordered(
+            "litoshis_per_eth",
+            min.litoshis_per_eth,
+            max.litoshis_per_eth,
+        )?;
+        ordered("proving", min.proving, max.proving)
+    }
+}
+
+pub fn clamp(inputs: &FeeInputs, bounds: &FeeBounds) -> FeeInputs {
+    let (min, max) = (&bounds.min, &bounds.max);
+    let eth_max_fee_per_gas = within(
+        inputs.eth_max_fee_per_gas,
+        min.eth_max_fee_per_gas,
+        max.eth_max_fee_per_gas,
+    );
+    FeeInputs {
+        ltc_feerate_kvb: within(
+            inputs.ltc_feerate_kvb,
+            min.ltc_feerate_kvb,
+            max.ltc_feerate_kvb,
+        ),
+        eth_max_fee_per_gas,
+        // EIP-1559 rejects a priority fee above the max fee.
+        eth_priority_fee_per_gas: within(
+            inputs.eth_priority_fee_per_gas,
+            min.eth_priority_fee_per_gas,
+            max.eth_priority_fee_per_gas,
+        )
+        .min(eth_max_fee_per_gas),
+        litoshis_per_eth: within(
+            inputs.litoshis_per_eth,
+            min.litoshis_per_eth,
+            max.litoshis_per_eth,
+        ),
+        proving: within(inputs.proving, min.proving, max.proving),
+    }
+}
+
+/// The clamped posted inputs, unless they are older than `max_age_secs` or were never posted.
+pub fn current(
+    posted: Option<&Posted>,
+    bounds: &FeeBounds,
+    now: u64,
+) -> Result<FeeInputs, FeeError> {
+    match posted {
+        Some(posted) if now.saturating_sub(posted.at) <= bounds.max_age_secs => {
+            Ok(clamp(&posted.inputs, bounds))
+        }
+        _ => Err(FeeError::Stale),
+    }
+}
+
+pub fn quote(
+    direction: Direction,
+    posted: Option<&Posted>,
+    bounds: &FeeBounds,
+    now: u64,
+) -> Result<Quote, FeeError> {
+    let inputs = current(posted, bounds, now)?;
+    Ok(Quote {
+        inputs,
+        pricing: pricing(total_cost(direction, 1, &inputs, &bounds.gas)),
+        expires_at: now.saturating_add(bounds.quote_ttl_secs),
+    })
+}
+
+/// The inputs an order opening at `now` uses: the route's quote until it expires, then the
+/// current inputs.
+pub fn order_inputs(
+    quote: Option<&Quote>,
+    posted: Option<&Posted>,
+    bounds: &FeeBounds,
+    now: u64,
+) -> Result<FeeInputs, FeeError> {
+    match quote {
+        Some(quote) if now < quote.expires_at => Ok(quote.inputs),
+        _ => current(posted, bounds, now),
+    }
+}
+
+/// Upper bound on a lock's virtual size: `n_inputs` deposit inputs, then the dust, scroll,
+/// treasury, and spell commitment outputs.
+pub fn lock_vsize(n_inputs: usize) -> u64 {
+    let n = n_inputs as u128;
+    vbytes(
+        overhead_wu(n, 4)
+            + n * P2WPKH_INPUT_WU
+            + P2WPKH_OUTPUT_WU
+            + P2TR_OUTPUT_WU
+            + P2WPKH_OUTPUT_WU
+            + COMMITMENT_OUTPUT_WU,
+    )
+}
+
+/// Upper bound on an unlock's virtual size: the anchor and `n_scrolls` scroll inputs, then the
+/// payout, treasury, rest scroll, and spell commitment outputs.
+pub fn unlock_vsize(n_scrolls: usize) -> u64 {
+    let n = n_scrolls as u128;
+    vbytes(
+        overhead_wu(n + 1, 4)
+            + P2WPKH_INPUT_WU
+            + n * SCROLL_INPUT_WU
+            + P2TR_OUTPUT_WU
+            + P2WPKH_OUTPUT_WU
+            + P2TR_OUTPUT_WU
+            + COMMITMENT_OUTPUT_WU,
+    )
+}
+
+pub fn ltc_fee(vsize: u64, feerate_kvb: u64) -> u64 {
+    saturate((u128::from(vsize) * u128::from(feerate_kvb)).div_ceil(1_000))
+}
+
+pub fn eth_cost_litoshis(gas: u64, max_fee_per_gas: u128, litoshis_per_eth: u64) -> u64 {
+    // Saturating is exact here: a product past u128::MAX is past u64::MAX litoshis after the
+    // division, and a later zero factor still yields zero.
+    let scaled = u128::from(gas)
+        .saturating_mul(max_fee_per_gas)
+        .saturating_mul(u128::from(litoshis_per_eth));
+    saturate(scaled.div_ceil(WEI_PER_ETH))
+}
+
+pub fn total_cost(
+    direction: Direction,
+    n_inputs: usize,
+    inputs: &FeeInputs,
+    gas: &GasLimits,
+) -> u64 {
+    let (ltc, gas_units) = match direction {
+        Direction::ToEth => (
+            u128::from(ltc_fee(lock_vsize(n_inputs), inputs.ltc_feerate_kvb))
+                + u128::from(BEAM_DUST),
+            gas.placeholder.checked_add(gas.claim),
+        ),
+        Direction::ToLtc => (
+            u128::from(ltc_fee(
+                unlock_vsize(UNLOCK_FEE_SCROLLS),
+                inputs.ltc_feerate_kvb,
+            )),
+            u64::try_from(n_inputs)
+                .ok()
+                .and_then(|n| gas.beam_out_per_input.checked_mul(n))
+                .and_then(|per_input| per_input.checked_add(gas.beam_out_base)),
+        ),
+    };
+    let Some(gas_units) = gas_units else {
+        return u64::MAX;
+    };
+    let eth = eth_cost_litoshis(
+        gas_units,
+        inputs.eth_max_fee_per_gas,
+        inputs.litoshis_per_eth,
+    );
+    saturate(ltc + u128::from(eth) + u128::from(inputs.proving))
+}
+
+pub fn pricing(total_cost: u64) -> Pricing {
+    Pricing {
+        total_cost,
+        fee_floor: total_cost.saturating_mul(FLOOR_PER_COST),
+        min_amount: total_cost.saturating_mul(MIN_AMOUNT_PER_COST),
+    }
+}
+
+/// `max(fee_floor, ceil(amount * 0.5%))`, or `None` below `min_amount` or when the fee would
+/// exceed the amount.
+pub fn fee(amount: u64, p: &Pricing) -> Option<u64> {
+    if amount < p.min_amount {
+        return None;
+    }
+    let share = saturate((u128::from(amount) * FEE_PER_MILLE).div_ceil(1_000));
+    let fee = share.max(p.fee_floor);
+    (fee <= amount).then_some(fee)
+}
+
+fn ordered<T: Ord>(field: &'static str, min: T, max: T) -> Result<(), FeeError> {
+    if min > max {
+        Err(FeeError::InvertedBounds(field))
+    } else {
+        Ok(())
+    }
+}
+
+fn within<T: Ord>(value: T, min: T, max: T) -> T {
+    value.max(min).min(max)
+}
+
+/// Version, locktime, the input and output counts, and the segwit marker and flag.
+fn overhead_wu(inputs: u128, outputs: u128) -> u128 {
+    4 * (4 + 4 + compact_size_len(inputs) + compact_size_len(outputs)) + 2
+}
+
+const fn compact_size_len(n: u128) -> u128 {
+    match n {
+        0..=0xfc => 1,
+        0xfd..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+const fn output_wu(script_len: usize) -> u128 {
+    4 * (8 + 1 + script_len as u128)
+}
+
+fn vbytes(weight: u128) -> u64 {
+    saturate(weight.div_ceil(4))
+}
+
+fn saturate(value: u128) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+    use bitcoin::{
+        Amount, OutPoint, PubkeyHash, ScriptBuf, ScriptHash, Sequence, Transaction, TxIn, TxOut,
+        WPubkeyHash, WScriptHash, Witness,
+        absolute::LockTime,
+        hashes::Hash,
+        secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey, ecdsa::Signature},
+        transaction::Version,
+    };
+    use charms_client::{
+        scrolls::{scrolls_p2tr_script_pubkey, scrolls_witness},
+        utxo_tx::spell_commitment_op_return,
+    };
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const INPUTS: FeeInputs = FeeInputs {
+        ltc_feerate_kvb: 10_000,
+        eth_max_fee_per_gas: 2_000_000_000,
+        eth_priority_fee_per_gas: 100_000_000,
+        litoshis_per_eth: 4_000_000_000,
+        proving: 25_000,
+    };
+
+    const GAS: GasLimits = GasLimits {
+        placeholder: 60_000,
+        claim: 340_000,
+        beam_out_base: 120_000,
+        beam_out_per_input: 25_000,
+    };
+
+    const BOUNDS: FeeBounds = FeeBounds {
+        min: FeeInputs {
+            ltc_feerate_kvb: 1_000,
+            eth_max_fee_per_gas: 100_000_000,
+            eth_priority_fee_per_gas: 1_000_000,
+            litoshis_per_eth: 1_000_000_000,
+            proving: 10_000,
+        },
+        max: FeeInputs {
+            ltc_feerate_kvb: 100_000,
+            eth_max_fee_per_gas: 100_000_000_000,
+            eth_priority_fee_per_gas: 5_000_000_000,
+            litoshis_per_eth: 10_000_000_000,
+            proving: 1_000_000,
+        },
+        gas: GAS,
+        max_age_secs: 600,
+        quote_ttl_secs: 900,
+    };
+
+    #[test]
+    fn reproduces_the_design_example() {
+        let p = pricing(20_000);
+        assert_eq!(
+            p,
+            Pricing {
+                total_cost: 20_000,
+                fee_floor: 100_000,
+                min_amount: 20_000_000,
+            }
+        );
+        assert_eq!(fee(100_000_000, &p), Some(500_000));
+    }
+
+    #[test]
+    fn rejects_amounts_below_the_minimum() {
+        let p = pricing(20_000);
+        assert_eq!(fee(19_999_999, &p), None);
+        assert_eq!(fee(20_000_000, &p), Some(100_000));
+    }
+
+    #[test]
+    fn rounds_the_share_up() {
+        assert_eq!(fee(100_000_001, &pricing(20_000)), Some(500_001));
+    }
+
+    #[test]
+    fn charges_the_floor_when_it_exceeds_the_share() {
+        // A saturated minimum admits u64::MAX, whose 0.5% share is below a floor of u64::MAX / 2.
+        let p = pricing(u64::MAX / 10);
+        assert_eq!(p.min_amount, u64::MAX);
+        assert_eq!(fee(u64::MAX, &p), Some(p.fee_floor));
+        assert!(p.fee_floor > u64::MAX / 200 + 1);
+    }
+
+    #[test]
+    fn refuses_a_fee_above_the_amount() {
+        let p = Pricing {
+            total_cost: 0,
+            fee_floor: 1_001,
+            min_amount: 0,
+        };
+        assert_eq!(fee(1_000, &p), None);
+        assert_eq!(fee(1_001, &p), Some(1_001));
+    }
+
+    #[test]
+    fn prices_a_lock_order() {
+        // 232 vB at 10 lit/vB, the dust, 400,000 gas at 2 gwei and 40 LTC/ETH, and proving.
+        assert_eq!(
+            total_cost(Direction::ToEth, 1, &INPUTS, &GAS),
+            2_320 + 2_940 + 3_200_000 + 25_000
+        );
+        // Two more deposit inputs add 136 vB.
+        assert_eq!(
+            total_cost(Direction::ToEth, 3, &INPUTS, &GAS),
+            3_680 + 2_940 + 3_200_000 + 25_000
+        );
+    }
+
+    #[test]
+    fn prices_an_unlock_order() {
+        // 393 vB at 10 lit/vB, 170,000 gas at 2 gwei and 40 LTC/ETH, and proving.
+        assert_eq!(
+            total_cost(Direction::ToLtc, 2, &INPUTS, &GAS),
+            3_930 + 1_360_000 + 25_000
+        );
+        // Each beam-out input adds 25,000 gas.
+        assert_eq!(
+            total_cost(Direction::ToLtc, 3, &INPUTS, &GAS),
+            3_930 + 1_560_000 + 25_000
+        );
+    }
+
+    #[test]
+    fn rounds_network_fees_up() {
+        assert_eq!(ltc_fee(1, 1), 1);
+        assert_eq!(eth_cost_litoshis(1, 1, 1), 1);
+    }
+
+    #[test]
+    fn prices_overflowing_gas_as_impossible() {
+        let cheap = FeeInputs {
+            ltc_feerate_kvb: 0,
+            eth_max_fee_per_gas: 1,
+            eth_priority_fee_per_gas: 0,
+            litoshis_per_eth: 1,
+            proving: 0,
+        };
+        let placeholder = GasLimits {
+            placeholder: u64::MAX,
+            claim: 1,
+            ..GAS
+        };
+        assert_eq!(
+            total_cost(Direction::ToEth, 1, &cheap, &placeholder),
+            u64::MAX
+        );
+        let per_input = GasLimits {
+            beam_out_per_input: u64::MAX / 2 + 1,
+            ..GAS
+        };
+        assert_eq!(
+            total_cost(Direction::ToLtc, 2, &cheap, &per_input),
+            u64::MAX
+        );
+        assert!(total_cost(Direction::ToLtc, 1, &cheap, &per_input) < u64::MAX);
+    }
+
+    #[test]
+    fn vsize_bounds_saturate() {
+        assert_eq!(lock_vsize(usize::MAX), u64::MAX);
+        assert_eq!(unlock_vsize(usize::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn clamps_each_input_to_its_bounds() {
+        let low = FeeInputs {
+            ltc_feerate_kvb: 0,
+            eth_max_fee_per_gas: 0,
+            eth_priority_fee_per_gas: 0,
+            litoshis_per_eth: 0,
+            proving: 0,
+        };
+        assert_eq!(clamp(&low, &BOUNDS), BOUNDS.min);
+        let high = FeeInputs {
+            ltc_feerate_kvb: u64::MAX,
+            eth_max_fee_per_gas: u128::MAX,
+            eth_priority_fee_per_gas: u128::MAX,
+            litoshis_per_eth: u64::MAX,
+            proving: u64::MAX,
+        };
+        assert_eq!(clamp(&high, &BOUNDS), BOUNDS.max);
+        assert_eq!(clamp(&INPUTS, &BOUNDS), INPUTS);
+    }
+
+    #[test]
+    fn caps_the_priority_fee_at_the_max_fee() {
+        let inputs = FeeInputs {
+            eth_max_fee_per_gas: 200_000_000,
+            eth_priority_fee_per_gas: 3_000_000_000,
+            ..INPUTS
+        };
+        let clamped = clamp(&inputs, &BOUNDS);
+        assert_eq!(clamped.eth_max_fee_per_gas, 200_000_000);
+        assert_eq!(clamped.eth_priority_fee_per_gas, 200_000_000);
+    }
+
+    #[test]
+    fn rejects_inverted_bounds() {
+        assert_eq!(BOUNDS.check(), Ok(()));
+        let max = BOUNDS.max;
+        let cases = [
+            (
+                "ltc_feerate_kvb",
+                FeeInputs {
+                    ltc_feerate_kvb: 0,
+                    ..max
+                },
+            ),
+            (
+                "eth_max_fee_per_gas",
+                FeeInputs {
+                    eth_max_fee_per_gas: 0,
+                    ..max
+                },
+            ),
+            (
+                "eth_priority_fee_per_gas",
+                FeeInputs {
+                    eth_priority_fee_per_gas: 0,
+                    ..max
+                },
+            ),
+            (
+                "litoshis_per_eth",
+                FeeInputs {
+                    litoshis_per_eth: 0,
+                    ..max
+                },
+            ),
+            ("proving", FeeInputs { proving: 0, ..max }),
+        ];
+        for (field, max) in cases {
+            let bounds = FeeBounds { max, ..BOUNDS };
+            assert_eq!(bounds.check(), Err(FeeError::InvertedBounds(field)));
+            // Clamping inverted bounds still returns without a panic.
+            clamp(&INPUTS, &bounds);
+        }
+    }
+
+    #[test]
+    fn stale_inputs_block() {
+        let posted = Posted {
+            inputs: INPUTS,
+            at: 1_000,
+        };
+        assert_eq!(current(Some(&posted), &BOUNDS, 1_600), Ok(INPUTS));
+        assert_eq!(current(Some(&posted), &BOUNDS, 1_601), Err(FeeError::Stale));
+        assert_eq!(current(None, &BOUNDS, 0), Err(FeeError::Stale));
+    }
+
+    #[test]
+    fn current_inputs_are_clamped() {
+        let posted = Posted {
+            inputs: FeeInputs {
+                proving: u64::MAX,
+                ..INPUTS
+            },
+            at: 1_000,
+        };
+        assert_eq!(
+            current(Some(&posted), &BOUNDS, 1_000).map(|i| i.proving),
+            Ok(BOUNDS.max.proving)
+        );
+    }
+
+    #[test]
+    fn a_quote_prices_one_deposit_until_it_expires() {
+        let first = Posted {
+            inputs: INPUTS,
+            at: 1_000,
+        };
+        let q = quote(Direction::ToEth, Some(&first), &BOUNDS, 1_000).unwrap();
+        assert_eq!(
+            q,
+            Quote {
+                inputs: INPUTS,
+                pricing: pricing(2_320 + 2_940 + 3_200_000 + 25_000),
+                expires_at: 1_900,
+            }
+        );
+        let later = Posted {
+            inputs: FeeInputs {
+                ltc_feerate_kvb: 50_000,
+                ..INPUTS
+            },
+            at: 1_500,
+        };
+        assert_eq!(
+            order_inputs(Some(&q), Some(&later), &BOUNDS, 1_899),
+            Ok(INPUTS)
+        );
+        assert_eq!(
+            order_inputs(Some(&q), Some(&later), &BOUNDS, 1_900),
+            Ok(later.inputs)
+        );
+        assert_eq!(
+            order_inputs(None, Some(&later), &BOUNDS, 1_600),
+            Ok(later.inputs)
+        );
+        // An unexpired quote holds even after the posted inputs go stale.
+        assert_eq!(
+            order_inputs(Some(&q), Some(&first), &BOUNDS, 1_899),
+            Ok(INPUTS)
+        );
+        assert_eq!(
+            order_inputs(Some(&q), Some(&first), &BOUNDS, 1_900),
+            Err(FeeError::Stale)
+        );
+    }
+
+    #[test]
+    fn quoting_needs_fresh_inputs() {
+        assert_eq!(
+            quote(Direction::ToLtc, None, &BOUNDS, 1_000),
+            Err(FeeError::Stale)
+        );
+    }
+
+    /// The longest low-S DER signature: `r` has its top bit set, so DER pads it to 33 bytes, and
+    /// `s` is the largest low value, `(n - 1) / 2`, which needs no pad.
+    fn longest_low_s_signature() -> Vec<u8> {
+        let mut compact = [0; 64];
+        compact[0] = 0x80;
+        compact[32..].copy_from_slice(
+            &hex::decode("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0")
+                .unwrap(),
+        );
+        let sig = Signature::from_compact(&compact).unwrap();
+        let mut normalized = sig;
+        normalized.normalize_s();
+        assert_eq!(normalized, sig, "s is already low");
+        let mut der = sig.serialize_der().to_vec();
+        assert_eq!(der.len(), 71);
+        der.push(0x01);
+        der
+    }
+
+    fn secret() -> SecretKey {
+        SecretKey::from_slice(&[7; 32]).unwrap()
+    }
+
+    fn scroll_key() -> XOnlyPublicKey {
+        Keypair::from_secret_key(&Secp256k1::new(), &secret())
+            .x_only_public_key()
+            .0
+    }
+
+    fn deposit_input() -> TxIn {
+        let pubkey = PublicKey::from_secret_key(&Secp256k1::new(), &secret()).serialize();
+        TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::from_slice(&[longest_low_s_signature(), pubkey.to_vec()]),
+        }
+    }
+
+    fn scroll_input() -> TxIn {
+        TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: scrolls_witness(&[0; 64], &scroll_key()),
+        }
+    }
+
+    fn output(script_pubkey: ScriptBuf) -> TxOut {
+        TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey,
+        }
+    }
+
+    fn treasury() -> TxOut {
+        output(ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()))
+    }
+
+    fn scroll() -> TxOut {
+        output(scrolls_p2tr_script_pubkey(&scroll_key()))
+    }
+
+    fn commitment() -> TxOut {
+        TxOut {
+            value: Amount::ZERO,
+            script_pubkey: spell_commitment_op_return(b"spell"),
+        }
+    }
+
+    fn vsize(input: Vec<TxIn>, output: Vec<TxOut>) -> u64 {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input,
+            output,
+        };
+        tx.vsize() as u64
+    }
+
+    fn lock(n_inputs: usize) -> u64 {
+        vsize(
+            vec![deposit_input(); n_inputs],
+            vec![treasury(), scroll(), treasury(), commitment()],
+        )
+    }
+
+    fn unlock(n_scrolls: usize, payout: ScriptBuf, rest: bool) -> u64 {
+        let mut input = vec![deposit_input()];
+        input.extend(vec![scroll_input(); n_scrolls]);
+        let mut outputs = vec![output(payout), treasury()];
+        if rest {
+            outputs.push(scroll());
+        }
+        outputs.push(commitment());
+        vsize(input, outputs)
+    }
+
+    #[test]
+    fn lock_vsize_is_the_largest_signed_lock() {
+        for n in [1, 2, 32, 253] {
+            assert_eq!(lock_vsize(n), lock(n), "{n} inputs");
+        }
+    }
+
+    #[test]
+    fn a_deposit_input_costs_its_vsize() {
+        assert_eq!(P2WPKH_INPUT_VSIZE, 68);
+        assert_eq!(lock(2) - lock(1), P2WPKH_INPUT_VSIZE);
+    }
+
+    #[test]
+    fn unlock_vsize_is_the_largest_signed_unlock() {
+        let p2wsh = ScriptBuf::new_p2wsh(&WScriptHash::all_zeros());
+        for n in [0, 1, 2, 16] {
+            assert_eq!(
+                unlock_vsize(n),
+                unlock(n, p2wsh.clone(), true),
+                "{n} scrolls"
+            );
+        }
+    }
+
+    #[test]
+    fn every_payout_script_fits_the_unlock_bound() {
+        let payouts = [
+            ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()),
+            ScriptBuf::new_p2sh(&ScriptHash::all_zeros()),
+            ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
+            ScriptBuf::new_p2wsh(&WScriptHash::all_zeros()),
+            scrolls_p2tr_script_pubkey(&scroll_key()),
+        ];
+        for payout in payouts {
+            for rest in [false, true] {
+                assert!(
+                    unlock(2, payout.clone(), rest) <= unlock_vsize(2),
+                    "{payout}"
+                );
+            }
+        }
+    }
+
+    fn eth_cost_exact(gas: u64, max_fee_per_gas: u128, litoshis_per_eth: u64) -> u64 {
+        let wei = U256::from(gas) * U256::from(max_fee_per_gas) * U256::from(litoshis_per_eth);
+        wei.div_ceil(U256::from(WEI_PER_ETH)).saturating_to()
+    }
+
+    fn small_or_any_u64() -> impl Strategy<Value = u64> {
+        prop_oneof![0..=10_000_000_000u64, any::<u64>(), Just(u64::MAX)]
+    }
+
+    fn small_or_any_u128() -> impl Strategy<Value = u128> {
+        prop_oneof![0..=1_000_000_000_000u128, any::<u128>(), Just(u128::MAX)]
+    }
+
+    fn fee_inputs() -> impl Strategy<Value = FeeInputs> {
+        (
+            small_or_any_u64(),
+            small_or_any_u128(),
+            small_or_any_u128(),
+            small_or_any_u64(),
+            small_or_any_u64(),
+        )
+            .prop_map(|(ltc, max_fee, priority, rate, proving)| FeeInputs {
+                ltc_feerate_kvb: ltc,
+                eth_max_fee_per_gas: max_fee,
+                eth_priority_fee_per_gas: priority,
+                litoshis_per_eth: rate,
+                proving,
+            })
+    }
+
+    fn gas_limits() -> impl Strategy<Value = GasLimits> {
+        (
+            small_or_any_u64(),
+            small_or_any_u64(),
+            small_or_any_u64(),
+            small_or_any_u64(),
+        )
+            .prop_map(|(placeholder, claim, base, per_input)| GasLimits {
+                placeholder,
+                claim,
+                beam_out_base: base,
+                beam_out_per_input: per_input,
+            })
+    }
+
+    fn direction() -> impl Strategy<Value = Direction> {
+        prop_oneof![Just(Direction::ToEth), Just(Direction::ToLtc)]
+    }
+
+    fn plus(a: &FeeInputs, b: &FeeInputs) -> FeeInputs {
+        FeeInputs {
+            ltc_feerate_kvb: a.ltc_feerate_kvb.saturating_add(b.ltc_feerate_kvb),
+            eth_max_fee_per_gas: a.eth_max_fee_per_gas.saturating_add(b.eth_max_fee_per_gas),
+            eth_priority_fee_per_gas: a
+                .eth_priority_fee_per_gas
+                .saturating_add(b.eth_priority_fee_per_gas),
+            litoshis_per_eth: a.litoshis_per_eth.saturating_add(b.litoshis_per_eth),
+            proving: a.proving.saturating_add(b.proving),
+        }
+    }
+
+    fn plus_gas(a: &GasLimits, b: &GasLimits) -> GasLimits {
+        GasLimits {
+            placeholder: a.placeholder.saturating_add(b.placeholder),
+            claim: a.claim.saturating_add(b.claim),
+            beam_out_base: a.beam_out_base.saturating_add(b.beam_out_base),
+            beam_out_per_input: a.beam_out_per_input.saturating_add(b.beam_out_per_input),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fee_meets_the_floor_and_leaves_the_net(
+            cost in small_or_any_u64(),
+            above_min in small_or_any_u64(),
+        ) {
+            let p = pricing(cost);
+            let amount = p.min_amount.saturating_add(above_min);
+            let fee = fee(amount, &p).expect("an amount at the minimum pays a fee");
+            prop_assert!(fee >= p.fee_floor);
+            prop_assert!(u128::from(fee) * 1_000 >= u128::from(amount) * 5);
+            let net = amount.checked_sub(fee).expect("the fee is within the amount");
+            prop_assert_eq!(net + fee, amount);
+        }
+
+        #[test]
+        fn amounts_below_the_minimum_pay_nothing(
+            cost in small_or_any_u64(),
+            below in 1..=u64::MAX,
+        ) {
+            let p = pricing(cost);
+            prop_assume!(p.min_amount > 0);
+            prop_assert_eq!(fee(p.min_amount.saturating_sub(below), &p), None);
+        }
+
+        #[test]
+        fn fee_is_monotone_in_the_amount(
+            cost in small_or_any_u64(),
+            a in small_or_any_u64(),
+            b in small_or_any_u64(),
+        ) {
+            let p = pricing(cost);
+            let (low, high) = (
+                p.min_amount.saturating_add(a.min(b)),
+                p.min_amount.saturating_add(a.max(b)),
+            );
+            prop_assert!(fee(low, &p) <= fee(high, &p));
+        }
+
+        #[test]
+        fn eth_cost_is_exact(
+            gas in small_or_any_u64(),
+            max_fee in small_or_any_u128(),
+            rate in small_or_any_u64(),
+        ) {
+            prop_assert_eq!(eth_cost_litoshis(gas, max_fee, rate), eth_cost_exact(gas, max_fee, rate));
+        }
+
+        #[test]
+        fn total_cost_never_falls_when_an_input_rises(
+            direction in direction(),
+            n in 0..=64usize,
+            extra_n in 0..=64usize,
+            inputs in fee_inputs(),
+            extra in fee_inputs(),
+            gas in gas_limits(),
+            extra_gas in gas_limits(),
+        ) {
+            let base = total_cost(direction, n, &inputs, &gas);
+            prop_assert!(base >= inputs.proving);
+            prop_assert!(
+                base <= total_cost(direction, n + extra_n, &plus(&inputs, &extra), &plus_gas(&gas, &extra_gas))
+            );
+        }
+
+        #[test]
+        fn clamped_inputs_stay_within_bounds(inputs in fee_inputs()) {
+            let c = clamp(&inputs, &BOUNDS);
+            prop_assert_eq!(c, clamp(&c, &BOUNDS));
+            prop_assert!(c.eth_priority_fee_per_gas <= c.eth_max_fee_per_gas);
+            prop_assert!((BOUNDS.min.ltc_feerate_kvb..=BOUNDS.max.ltc_feerate_kvb).contains(&c.ltc_feerate_kvb));
+            prop_assert!((BOUNDS.min.eth_max_fee_per_gas..=BOUNDS.max.eth_max_fee_per_gas).contains(&c.eth_max_fee_per_gas));
+            prop_assert!((BOUNDS.min.litoshis_per_eth..=BOUNDS.max.litoshis_per_eth).contains(&c.litoshis_per_eth));
+            prop_assert!((BOUNDS.min.proving..=BOUNDS.max.proving).contains(&c.proving));
+        }
+    }
+}
