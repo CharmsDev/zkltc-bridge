@@ -338,7 +338,7 @@ PR #2 implements the `bridge` canister: both flows, the data model and stable me
 
 PR #5 fixes four findings of a pre-mainnet review of the `bridge` canister. The relayer and the UI stay stubs.
 
-- **Cleared nonces keep their gas (Low).** A cleared nonce no longer refunds its gas when a cancel was signed, because a proof cannot show which transaction took the nonce. An order's Ethereum gas stays within its fee (Gas wallet nonces).
+- **Cleared nonces keep their gas (Low).** A cleared nonce no longer refunds its gas when a cancel was signed, because a proof cannot show which transaction took the nonce. An order's Ethereum gas stays within its fee (Gas wallet nonces). The upgrade restores no gas the old code refunded. The refund ran only after a light-client proof that the mainnet gas wallet used a cancelled nonce, and the bridge has not launched on mainnet.
 - **Withdrawal redirects (Info).** The canister records the cold script each treasury withdrawal pays and audits a replacement that pays another one (Signatures).
 - **Claim proof signatures (Medium).** Controllers pin each implementation with its `ETH_VERIFIER_PUBKEY`, and the canister checks a claim proof's BIP-340 signature under it before the claim takes a nonce (Proof support).
 - **Route spam (Medium).** `open_route` derives the deposit address from a cached root key and writes nothing. The first credit stores the route, with the destination the relayer passes (Custody, Relayer).
