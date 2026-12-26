@@ -2,6 +2,7 @@
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
+use candid::{CandidType, Deserialize};
 use charms_client::{ethereum_tx::ETH_V16_PROOF_LEN, verify_spell_proof};
 use charms_data::{TxId, UtxoId};
 
@@ -40,7 +41,7 @@ sol! {
 use ICharms::{App, BeamedOut, Charm, Input, Output, Spell, UtxoRef};
 
 /// `ICharms.UtxoRef`: `tx_id` is the `ethTxId` in keccak byte order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EthUtxoRef {
     pub tx_id: [u8; 32],
     pub index: u32,

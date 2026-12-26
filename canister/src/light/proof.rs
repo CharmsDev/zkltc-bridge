@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{Decodable, Header};
 use alloy_trie::{EMPTY_ROOT_HASH, Nibbles, TrieAccount, nodes::TrieNode, proof::verify_proof};
+use candid::{CandidType, Deserialize};
 
 use super::{LightClient, LightError};
 
 /// `eth_getProof` results for one finalized block.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthProofs {
     pub block_number: u64,
     pub accounts: Vec<AccountProof>,
@@ -15,14 +16,14 @@ pub struct EthProofs {
 }
 
 /// EIP-1186 `accountProof`: RLP trie nodes from the state root along `keccak256(address)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AccountProof {
     pub address: [u8; 20],
     pub proof: Vec<Vec<u8>>,
 }
 
 /// EIP-1186 `storageProof` entry. `slot` is the logical key, before the trie hashes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StorageProof {
     pub address: [u8; 20],
     pub slot: [u8; 32],

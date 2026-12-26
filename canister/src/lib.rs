@@ -11,6 +11,7 @@ pub mod gas;
 pub mod light;
 pub mod ltc;
 pub mod memory;
+pub mod model;
 pub mod selection;
 
 use ic_cdk::{api::msg_caller, init, post_upgrade, query};

@@ -1,0 +1,936 @@
+//! The records the bridge keeps in stable memory.
+//!
+//! Each value is stored as a versioned Candid enum, so a later canister version reads what an
+//! earlier one wrote: a released variant never changes, and a new layout adds a variant. Keys are
+//! fixed byte layouts.
+
+use std::{borrow::Cow, fmt};
+
+use bitcoin::{OutPoint, Txid, hashes::Hash};
+use candid::{CandidType, Decode, Deserialize, Encode, Principal};
+use ic_stable_structures::{Storable, storable::Bound};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    budget::SignBudget,
+    eth::{EthAddress, EthUtxoRef},
+    fees::{FeeBounds, FeeInputs, Posted, Quote},
+    gas::EthFees,
+};
+
+pub type OrderId = u64;
+
+const ETHEREUM_TAG: u8 = 0x01;
+const LITECOIN_TAG: u8 = 0x02;
+
+/// SHA-256 of the destination's chain tag and canonical bytes.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RouteId(pub [u8; 32]);
+
+/// Where a route delivers: an Ethereum address, or a Litecoin `scriptPubKey`.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Ethereum(EthAddress),
+    Litecoin(Vec<u8>),
+}
+
+impl Destination {
+    pub fn route_id(&self) -> RouteId {
+        let (tag, bytes): (u8, &[u8]) = match self {
+            Self::Ethereum(address) => (ETHEREUM_TAG, &address.bytes()),
+            Self::Litecoin(script) => (LITECOIN_TAG, script),
+        };
+        RouteId(
+            Sha256::new()
+                .chain_update([tag])
+                .chain_update(bytes)
+                .finalize()
+                .into(),
+        )
+    }
+}
+
+/// A compressed SEC1 secp256k1 public key.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicKey(#[serde(with = "serde_bytes")] pub [u8; 33]);
+
+/// An `r ‖ s ‖ v` Ethereum signature.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpendSignature(#[serde(with = "serde_bytes")] pub [u8; 65]);
+
+/// The address a route's deposits pay: a P2WPKH `scriptPubKey` for an Ethereum destination, an
+/// Ethereum address for a Litecoin destination.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DepositAddress {
+    Litecoin(Vec<u8>),
+    Ethereum(EthAddress),
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub dest: Destination,
+    pub deposit: DepositAddress,
+    /// The key behind `deposit`.
+    pub deposit_key: PublicKey,
+    pub quote: Option<Quote>,
+}
+
+/// A Litecoin outpoint with its txid in internal byte order.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LtcOutPoint {
+    pub txid: [u8; 32],
+    pub vout: u32,
+}
+
+impl From<OutPoint> for LtcOutPoint {
+    fn from(outpoint: OutPoint) -> Self {
+        Self {
+            txid: outpoint.txid.to_byte_array(),
+            vout: outpoint.vout,
+        }
+    }
+}
+
+impl From<LtcOutPoint> for OutPoint {
+    fn from(outpoint: LtcOutPoint) -> Self {
+        Self {
+            txid: Txid::from_byte_array(outpoint.txid),
+            vout: outpoint.vout,
+        }
+    }
+}
+
+/// `txid:vout` with the txid in the RPC byte order.
+impl fmt::Display for LtcOutPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        OutPoint::from(*self).fmt(f)
+    }
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DepositId {
+    Ltc(LtcOutPoint),
+    Eth(EthUtxoRef),
+}
+
+impl DepositId {
+    /// The creating transaction and output index, in the deposit chain's byte order.
+    pub fn tx_and_index(&self) -> ([u8; 32], u32) {
+        match self {
+            Self::Ltc(outpoint) => (outpoint.txid, outpoint.vout),
+            Self::Eth(utxo) => (utxo.tx_id, utxo.index),
+        }
+    }
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositState {
+    Held,
+    Committed(OrderId),
+    Settled(OrderId),
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Deposit {
+    pub route: RouteId,
+    pub amount: u64,
+    pub state: DepositState,
+}
+
+/// Every network fee the canister authorized for one order, in litoshis.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Authorized {
+    pub ltc_miner: u64,
+    pub dust: u64,
+    pub eth_litoshis: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    pub route: RouteId,
+    pub deposits: Vec<DepositId>,
+    pub gross: u64,
+    pub fee: u64,
+    pub net: u64,
+    pub step: Step,
+    pub signs: SignBudget,
+    pub authorized: Authorized,
+    /// The fee inputs the order opened with.
+    pub inputs: FeeInputs,
+    pub opened_at: u64,
+}
+
+impl Order {
+    /// The part of the fee no network fee is authorized against yet.
+    pub fn fee_remaining(&self) -> u64 {
+        let Authorized {
+            ltc_miner,
+            dust,
+            eth_litoshis,
+        } = self.authorized;
+        self.fee
+            .saturating_sub(ltc_miner)
+            .saturating_sub(dust)
+            .saturating_sub(eth_litoshis)
+    }
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    ToEth(ToEthStep),
+    ToLtc(ToLtcStep),
+}
+
+impl Step {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ToEth(ToEthStep::Placeholder { .. }) => "Placeholder",
+            Self::ToEth(ToEthStep::Lock { .. }) => "Lock",
+            Self::ToEth(ToEthStep::Claim { .. }) => "Claim",
+            Self::ToEth(ToEthStep::Delivered { .. }) => "Delivered",
+            Self::ToLtc(ToLtcStep::BeamOut { .. }) => "BeamOut",
+            Self::ToLtc(ToLtcStep::Unlock { .. }) => "Unlock",
+            Self::ToLtc(ToLtcStep::Delivered { .. }) => "Delivered",
+        }
+    }
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum ToEthStep {
+    Placeholder {
+        salt: [u8; 32],
+        tx_id: [u8; 32],
+        nonce: Option<u64>,
+    },
+    Lock {
+        placeholder: EthUtxoRef,
+        /// The finalized block that proved the placeholder.
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+    },
+    Claim {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        lock: LtcFinal,
+        proof: Option<Vec<u8>>,
+        nonce: Option<u64>,
+    },
+    Delivered {
+        claim: EthUtxoRef,
+        /// The finalized block where the placeholder's head is deleted.
+        spent_at: u64,
+    },
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum ToLtcStep {
+    BeamOut {
+        anchor: LtcOutPoint,
+        tx_id: [u8; 32],
+        spend_sig: Option<SpendSignature>,
+        nonce: Option<u64>,
+    },
+    Unlock {
+        anchor: LtcOutPoint,
+        beam: EthFinal,
+        variants: Vec<LtcSigned>,
+    },
+    Delivered {
+        unlock: LtcFinal,
+    },
+}
+
+/// One signed variant of a Litecoin transaction. `raw` is `None` while the threshold signatures
+/// for `digests` are outstanding.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LtcSigned {
+    pub txid: [u8; 32],
+    pub raw: Option<Vec<u8>>,
+    /// Each signed input's index and BIP-143 digest.
+    pub digests: Vec<(u32, [u8; 32])>,
+    pub miner_fee: u64,
+    pub vsize_bound: u64,
+    pub scroll_inputs: Vec<LtcOutPoint>,
+    pub signed_at: u64,
+}
+
+/// A Litecoin transaction `finality_litecoin` certified final.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LtcFinal {
+    pub txid: [u8; 32],
+    pub block_height: u64,
+    pub signature: Vec<u8>,
+}
+
+/// The `scrolls_ethereum` certificate that a beam-out is final.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EthFinal {
+    pub signature: Vec<u8>,
+}
+
+/// A treasury UTXO.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LtcUtxo {
+    pub value: u64,
+    pub state: UtxoState,
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtxoState {
+    Available,
+    Reserved(OrderId),
+    /// Spent by the transaction with this txid, in internal byte order.
+    Spent([u8; 32]),
+}
+
+/// A gas wallet nonce ledger entry: the order transaction at one nonce and the cancels for it.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EthTxRef {
+    pub order: OrderId,
+    /// The `transact` calldata to the Charms proxy.
+    pub call: Vec<u8>,
+    pub gas_limit: u64,
+    pub variants: Vec<EthVariant>,
+    pub cancels: Vec<EthVariant>,
+}
+
+/// One signed variant at a nonce. `raw` is `None` while its threshold signature is outstanding.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EthVariant {
+    pub fees: EthFees,
+    pub digest: [u8; 32],
+    pub raw: Option<Vec<u8>>,
+    pub signed_at: u64,
+}
+
+/// Running totals of what orders charged and what the canister authorized, in litoshis.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FeeTotals {
+    pub fees: u64,
+    pub ltc_miner: u64,
+    pub dust: u64,
+    pub eth_gas: u64,
+    pub cancel_gas: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeeState {
+    pub bounds: Option<FeeBounds>,
+    pub posted: Option<Posted>,
+    pub totals: FeeTotals,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Controls {
+    pub relayers: Vec<Principal>,
+    /// The treasury withdrawal `scriptPubKey`.
+    pub cold: Option<Vec<u8>>,
+    pub gas_wallet_key: Option<PublicKey>,
+    pub treasury_key: Option<PublicKey>,
+}
+
+/// The proxy's ERC-1967 implementation slot at a finalized block.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImplementationProof {
+    pub block: u64,
+    pub slot: [u8; 32],
+}
+
+impl ImplementationProof {
+    /// The address in the slot, when its upper 12 bytes are zero.
+    pub fn address(&self) -> Option<EthAddress> {
+        let (upper, low) = self.slot.split_at(12);
+        if upper.iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        EthAddress::new(low.try_into().ok()?).ok()
+    }
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EthState {
+    /// The gas wallet's account nonce at `confirmed_block`.
+    pub confirmed_nonce: u64,
+    pub confirmed_block: u64,
+    pub implementation: Option<ImplementationProof>,
+}
+
+macro_rules! versioned {
+    ($($ty:ident => $stored:ident),* $(,)?) => {$(
+        #[derive(CandidType, Deserialize)]
+        enum $stored {
+            V1($ty),
+        }
+
+        impl Storable for $ty {
+            const BOUND: Bound = Bound::Unbounded;
+
+            fn to_bytes(&self) -> Cow<'_, [u8]> {
+                Cow::Owned(self.clone().into_bytes())
+            }
+
+            fn into_bytes(self) -> Vec<u8> {
+                Encode!(&$stored::V1(self)).expect("record encodes as Candid")
+            }
+
+            fn from_bytes(bytes: Cow<[u8]>) -> Self {
+                let $stored::V1(value) = Decode!(&bytes, $stored).expect("stored record decodes");
+                value
+            }
+        }
+    )*};
+}
+
+versioned!(
+    Route => StoredRoute,
+    Deposit => StoredDeposit,
+    Order => StoredOrder,
+    LtcUtxo => StoredLtcUtxo,
+    EthTxRef => StoredEthTxRef,
+    FeeState => StoredFeeState,
+    Controls => StoredControls,
+    EthState => StoredEthState,
+);
+
+fn bytes32(bytes: &[u8]) -> [u8; 32] {
+    bytes.try_into().expect("stored key holds 32 bytes")
+}
+
+fn u32_be(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes.try_into().expect("stored key holds a u32"))
+}
+
+impl Storable for RouteId {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 32,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.0)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        Self(bytes32(&bytes))
+    }
+}
+
+/// `txid ‖ vout`, the vout big-endian.
+impl Storable for LtcOutPoint {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 36,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        [self.txid.as_slice(), &self.vout.to_be_bytes()].concat()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        Self {
+            txid: bytes32(&bytes[..32]),
+            vout: u32_be(&bytes[32..]),
+        }
+    }
+}
+
+/// A chain tag (0 Litecoin, 1 Ethereum), then the creating tx id and the big-endian index.
+impl Storable for DepositId {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 37,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let tag = match self {
+            Self::Ltc(_) => 0,
+            Self::Eth(_) => 1,
+        };
+        let (tx_id, index) = self.tx_and_index();
+        [[tag].as_slice(), &tx_id, &index.to_be_bytes()].concat()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let (tx_id, index) = (bytes32(&bytes[1..33]), u32_be(&bytes[33..]));
+        match bytes[0] {
+            0 => Self::Ltc(LtcOutPoint {
+                txid: tx_id,
+                vout: index,
+            }),
+            1 => Self::Eth(EthUtxoRef { tx_id, index }),
+            tag => panic!("stored deposit id has tag {tag}"),
+        }
+    }
+}
+
+/// A chain tag (0 Litecoin, 1 Ethereum), then the script or address bytes.
+impl Storable for DepositAddress {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 1 + 34,
+        is_fixed_size: false,
+    };
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.clone().into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Litecoin(script) => [[0].as_slice(), &script].concat(),
+            Self::Ethereum(address) => [[1].as_slice(), &address.bytes()].concat(),
+        }
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        match bytes[0] {
+            0 => Self::Litecoin(bytes[1..].to_vec()),
+            1 => Self::Ethereum(
+                bytes[1..]
+                    .try_into()
+                    .ok()
+                    .and_then(|address| EthAddress::new(address).ok())
+                    .expect("stored deposit address is a nonzero Ethereum address"),
+            ),
+            tag => panic!("stored deposit address has tag {tag}"),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod samples {
+    use std::{fmt::Debug, path::Path};
+
+    use super::*;
+    use crate::fees::{GasLimits, Pricing};
+
+    pub fn address(byte: u8) -> EthAddress {
+        EthAddress::new([byte; 20]).unwrap()
+    }
+
+    pub fn inputs() -> FeeInputs {
+        FeeInputs {
+            ltc_feerate_kvb: 10_000,
+            eth_max_fee_per_gas: 30_000_000_000,
+            eth_priority_fee_per_gas: 1_000_000_000,
+            litoshis_per_eth: 4_000_000_000,
+            proving: 50_000,
+        }
+    }
+
+    pub fn quote() -> Quote {
+        Quote {
+            inputs: inputs(),
+            pricing: Pricing {
+                total_cost: 600_000,
+                fee_floor: 3_000_000,
+                min_amount: 600_000_000,
+            },
+            expires_at: 1_800_000_600,
+        }
+    }
+
+    pub fn route() -> Route {
+        Route {
+            dest: Destination::Ethereum(address(0xd1)),
+            deposit: DepositAddress::Litecoin([[0x00, 0x14].as_slice(), &[0xd2; 20]].concat()),
+            deposit_key: PublicKey([0x02; 33]),
+            quote: Some(quote()),
+        }
+    }
+
+    pub fn deposit() -> Deposit {
+        Deposit {
+            route: RouteId([0x11; 32]),
+            amount: 100_000_000,
+            state: DepositState::Committed(7),
+        }
+    }
+
+    pub fn ltc_signed() -> LtcSigned {
+        LtcSigned {
+            txid: [0x21; 32],
+            raw: Some(vec![0x02, 0x00, 0x00, 0x00]),
+            digests: vec![(0, [0x22; 32]), (1, [0x23; 32])],
+            miner_fee: 2_500,
+            vsize_bound: 250,
+            scroll_inputs: vec![LtcOutPoint {
+                txid: [0x24; 32],
+                vout: 1,
+            }],
+            signed_at: 1_800_000_100,
+        }
+    }
+
+    pub fn ltc_final() -> LtcFinal {
+        LtcFinal {
+            txid: [0x21; 32],
+            block_height: 2_800_000,
+            signature: vec![0x31; 64],
+        }
+    }
+
+    pub fn placeholder() -> EthUtxoRef {
+        EthUtxoRef {
+            tx_id: [0x41; 32],
+            index: 0,
+        }
+    }
+
+    pub fn anchor() -> LtcOutPoint {
+        LtcOutPoint {
+            txid: [0x51; 32],
+            vout: 2,
+        }
+    }
+
+    /// One order per step, named for its fixture.
+    pub fn orders() -> Vec<(&'static str, Order)> {
+        let to_eth = |step| Order {
+            route: RouteId([0x11; 32]),
+            deposits: vec![DepositId::Ltc(LtcOutPoint {
+                txid: [0x12; 32],
+                vout: 0,
+            })],
+            gross: 100_000_000,
+            fee: 3_000_000,
+            net: 97_000_000,
+            step: Step::ToEth(step),
+            signs: SignBudget {
+                variants: 1,
+                last_signed_at: 1_800_000_100,
+            },
+            authorized: Authorized {
+                ltc_miner: 2_500,
+                dust: 5_880,
+                eth_litoshis: 400_000,
+            },
+            inputs: inputs(),
+            opened_at: 1_800_000_000,
+        };
+        let to_ltc = |step| Order {
+            deposits: vec![DepositId::Eth(EthUtxoRef {
+                tx_id: [0x13; 32],
+                index: 0,
+            })],
+            step: Step::ToLtc(step),
+            ..to_eth(ToEthStep::Delivered {
+                claim: placeholder(),
+                spent_at: 0,
+            })
+        };
+        vec![
+            (
+                "placeholder",
+                to_eth(ToEthStep::Placeholder {
+                    salt: [0x42; 32],
+                    tx_id: [0x41; 32],
+                    nonce: Some(3),
+                }),
+            ),
+            (
+                "lock",
+                to_eth(ToEthStep::Lock {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    variants: vec![ltc_signed()],
+                }),
+            ),
+            (
+                "claim",
+                to_eth(ToEthStep::Claim {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    lock: ltc_final(),
+                    proof: Some(vec![0x43; 8]),
+                    nonce: Some(4),
+                }),
+            ),
+            (
+                "delivered_eth",
+                to_eth(ToEthStep::Delivered {
+                    claim: EthUtxoRef {
+                        tx_id: [0x44; 32],
+                        index: 0,
+                    },
+                    spent_at: 21_000_100,
+                }),
+            ),
+            (
+                "beam_out",
+                to_ltc(ToLtcStep::BeamOut {
+                    anchor: anchor(),
+                    tx_id: [0x52; 32],
+                    spend_sig: Some(SpendSignature([0x53; 65])),
+                    nonce: Some(5),
+                }),
+            ),
+            (
+                "unlock",
+                to_ltc(ToLtcStep::Unlock {
+                    anchor: anchor(),
+                    beam: EthFinal {
+                        signature: vec![0x54; 64],
+                    },
+                    variants: vec![ltc_signed()],
+                }),
+            ),
+            (
+                "delivered_ltc",
+                to_ltc(ToLtcStep::Delivered {
+                    unlock: ltc_final(),
+                }),
+            ),
+        ]
+    }
+
+    pub fn ltc_utxo() -> LtcUtxo {
+        LtcUtxo {
+            value: 2_940,
+            state: UtxoState::Reserved(9),
+        }
+    }
+
+    pub fn eth_tx_ref() -> EthTxRef {
+        let variant = |fee: u128, raw| EthVariant {
+            fees: EthFees {
+                max_fee_per_gas: fee,
+                max_priority_fee_per_gas: 1_000_000_000,
+            },
+            digest: [fee as u8; 32],
+            raw,
+            signed_at: 1_800_000_000 + fee as u64,
+        };
+        EthTxRef {
+            order: 7,
+            call: vec![0x61; 36],
+            gas_limit: 200_000,
+            variants: vec![variant(30, Some(vec![0x02, 0xf8])), variant(33, None)],
+            cancels: vec![variant(37, Some(vec![0x02, 0xf0]))],
+        }
+    }
+
+    pub fn fee_state() -> FeeState {
+        let mut max = inputs();
+        max.ltc_feerate_kvb = 100_000;
+        FeeState {
+            bounds: Some(FeeBounds {
+                min: inputs(),
+                max,
+                gas: GasLimits {
+                    placeholder: 150_000,
+                    claim: 300_000,
+                    beam_out_base: 250_000,
+                    beam_out_per_input: 40_000,
+                },
+                max_age_secs: 600,
+                quote_ttl_secs: 3_600,
+            }),
+            posted: Some(Posted {
+                inputs: inputs(),
+                at: 1_800_000_000,
+            }),
+            totals: FeeTotals {
+                fees: 3_000_000,
+                ltc_miner: 2_500,
+                dust: 5_880,
+                eth_gas: 400_000,
+                cancel_gas: 21_000,
+            },
+        }
+    }
+
+    pub fn controls() -> Controls {
+        Controls {
+            relayers: vec![Principal::from_slice(&[0x71; 29])],
+            cold: Some([[0x00, 0x14].as_slice(), &[0x72; 20]].concat()),
+            gas_wallet_key: Some(PublicKey([0x03; 33])),
+            treasury_key: Some(PublicKey([0x02; 33])),
+        }
+    }
+
+    pub fn eth_state() -> EthState {
+        EthState {
+            confirmed_nonce: 12,
+            confirmed_block: 21_000_050,
+            implementation: Some(ImplementationProof {
+                block: 21_000_040,
+                slot: [[0; 12].as_slice(), &[0x81; 20]]
+                    .concat()
+                    .try_into()
+                    .unwrap(),
+            }),
+        }
+    }
+
+    /// Checks that `canister/fixtures/{name}.hex` decodes to `sample`. With
+    /// `ZKLTC_WRITE_FIXTURES` set, writes the fixture first when it is missing.
+    pub fn check_fixture<T: Storable + PartialEq + Debug>(name: &str, sample: T) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("fixtures/{name}.hex"));
+        if !path.exists() && std::env::var_os("ZKLTC_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, hex::encode(sample.to_bytes()) + "\n").unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "{}: {err}; ZKLTC_WRITE_FIXTURES=1 writes missing fixtures",
+                path.display()
+            )
+        });
+        let bytes = hex::decode(text.trim()).unwrap();
+        assert_eq!(T::from_bytes(Cow::Owned(bytes)), sample, "{name}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+
+    use super::{samples::*, *};
+
+    fn round_trips<T: Storable + PartialEq + Debug + Clone>(value: T) {
+        assert_eq!(T::from_bytes(value.to_bytes()), value.clone());
+        assert_eq!(T::from_bytes(Cow::Owned(value.clone().into_bytes())), value);
+    }
+
+    #[test]
+    fn reads_v1_records() {
+        check_fixture("route_v1", route());
+        check_fixture("deposit_v1", deposit());
+        for (name, order) in orders() {
+            check_fixture(&format!("order_v1_{name}"), order);
+        }
+        check_fixture("ltc_utxo_v1", ltc_utxo());
+        check_fixture("eth_tx_ref_v1", eth_tx_ref());
+        check_fixture("fee_state_v1", fee_state());
+        check_fixture("controls_v1", controls());
+        check_fixture("eth_state_v1", eth_state());
+    }
+
+    #[test]
+    fn records_round_trip() {
+        round_trips(route());
+        round_trips(Route {
+            dest: Destination::Litecoin(vec![0x51, 0x20, 0x01]),
+            deposit: DepositAddress::Ethereum(address(0xd3)),
+            quote: None,
+            ..route()
+        });
+        round_trips(deposit());
+        for (_, order) in orders() {
+            round_trips(order);
+        }
+        round_trips(ltc_utxo());
+        round_trips(eth_tx_ref());
+        round_trips(fee_state());
+        round_trips(FeeState::default());
+        round_trips(controls());
+        round_trips(Controls::default());
+        round_trips(eth_state());
+        round_trips(EthState::default());
+    }
+
+    #[test]
+    fn key_layouts_are_fixed() {
+        let outpoint = LtcOutPoint {
+            txid: [0xaa; 32],
+            vout: 0x0102_0304,
+        };
+        assert_eq!(
+            outpoint.into_bytes(),
+            [[0xaa; 32].as_slice(), &[1, 2, 3, 4]].concat()
+        );
+        assert_eq!(
+            DepositId::Ltc(outpoint).into_bytes(),
+            [[0].as_slice(), &[0xaa; 32], &[1, 2, 3, 4]].concat()
+        );
+        let utxo = EthUtxoRef {
+            tx_id: [0xbb; 32],
+            index: 5,
+        };
+        assert_eq!(
+            DepositId::Eth(utxo).into_bytes(),
+            [[1].as_slice(), &[0xbb; 32], &[0, 0, 0, 5]].concat()
+        );
+        assert_eq!(
+            DepositAddress::Ethereum(address(0xcc)).into_bytes(),
+            [[1].as_slice(), &[0xcc; 20]].concat()
+        );
+        assert_eq!(
+            DepositAddress::Litecoin(vec![0x00, 0x14]).into_bytes(),
+            [0, 0x00, 0x14]
+        );
+        round_trips(outpoint);
+        round_trips(DepositId::Ltc(outpoint));
+        round_trips(DepositId::Eth(utxo));
+        round_trips(DepositAddress::Ethereum(address(0xcc)));
+        round_trips(DepositAddress::Litecoin(vec![0x00, 0x14, 0xdd]));
+        round_trips(RouteId([0xee; 32]));
+    }
+
+    #[test]
+    fn route_ids_separate_the_chains() {
+        let bytes = [0x11; 20];
+        let ethereum = Destination::Ethereum(EthAddress::new(bytes).unwrap()).route_id();
+        let litecoin = Destination::Litecoin(bytes.to_vec()).route_id();
+        assert_ne!(ethereum, litecoin);
+        let expected: [u8; 32] = Sha256::new()
+            .chain_update([0x01])
+            .chain_update(bytes)
+            .finalize()
+            .into();
+        assert_eq!(ethereum, RouteId(expected));
+    }
+
+    #[test]
+    fn outpoints_convert_in_internal_byte_order() {
+        let mut txid = [0; 32];
+        txid[0] = 0xab;
+        let outpoint = LtcOutPoint { txid, vout: 1 };
+        let bitcoin = OutPoint::from(outpoint);
+        assert_eq!(bitcoin.txid.to_byte_array(), txid);
+        assert_eq!(LtcOutPoint::from(bitcoin), outpoint);
+        assert!(outpoint.to_string().ends_with("ab:1"));
+    }
+
+    #[test]
+    fn fee_remaining_subtracts_every_authorized_fee() {
+        let (_, order) = orders().remove(0);
+        assert_eq!(order.fee_remaining(), 3_000_000 - 2_500 - 5_880 - 400_000);
+        let over = Order {
+            authorized: Authorized {
+                eth_litoshis: 4_000_000,
+                ..order.authorized
+            },
+            ..order
+        };
+        assert_eq!(over.fee_remaining(), 0);
+    }
+
+    #[test]
+    fn implementation_address_needs_zero_upper_bytes() {
+        let proof = eth_state().implementation.unwrap();
+        assert_eq!(proof.address(), Some(address(0x81)));
+        let mut dirty = proof;
+        dirty.slot[0] = 1;
+        assert_eq!(dirty.address(), None);
+        assert_eq!(
+            ImplementationProof {
+                block: 1,
+                slot: [0; 32]
+            }
+            .address(),
+            None
+        );
+    }
+}

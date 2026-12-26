@@ -1,7 +1,12 @@
 use std::fmt;
 
 use alloy_primitives::Address;
+use candid::{
+    CandidType,
+    types::{Serializer, Type, TypeInner},
+};
 use k256::ecdsa::VerifyingKey;
+use serde::{Deserialize, Deserializer, de::Error as _};
 
 use super::EthError;
 
@@ -24,6 +29,24 @@ impl EthAddress {
 
     pub(super) fn alloy(self) -> Address {
         Address::from(self.0)
+    }
+}
+
+/// The 20 address bytes as a `blob`.
+impl CandidType for EthAddress {
+    fn _ty() -> Type {
+        TypeInner::Vec(TypeInner::Nat8.into()).into()
+    }
+
+    fn idl_serialize<S: Serializer>(&self, serializer: S) -> Result<(), S::Error> {
+        serializer.serialize_blob(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for EthAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes: [u8; 20] = serde_bytes::deserialize(deserializer)?;
+        Self::new(bytes).map_err(|_| D::Error::custom("zero Ethereum address"))
     }
 }
 
@@ -57,7 +80,9 @@ pub fn address_of(pubkey_sec1: &[u8]) -> Result<EthAddress, EthError> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::hex;
+    use candid::{Decode, Encode};
     use k256::ecdsa::SigningKey;
+    use serde_bytes::ByteBuf;
 
     use super::*;
 
@@ -127,6 +152,18 @@ mod tests {
         assert_eq!(address_of(point.as_bytes()).unwrap(), expected);
         let compressed = key.verifying_key().to_encoded_point(true);
         assert_eq!(address_of(compressed.as_bytes()).unwrap(), expected);
+    }
+
+    #[test]
+    fn candid_is_the_address_bytes_and_rejects_zero() {
+        let address = EthAddress::new(PROXY).unwrap();
+        let bytes = Encode!(&address).unwrap();
+        assert_eq!(bytes, Encode!(&ByteBuf::from(PROXY)).unwrap());
+        assert_eq!(Decode!(&bytes, EthAddress).unwrap(), address);
+        let zero = Encode!(&ByteBuf::from([0; 20])).unwrap();
+        assert!(Decode!(&zero, EthAddress).is_err());
+        let short = Encode!(&ByteBuf::from([1; 19])).unwrap();
+        assert!(Decode!(&short, EthAddress).is_err());
     }
 
     #[test]
