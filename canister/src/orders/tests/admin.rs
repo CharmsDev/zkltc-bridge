@@ -454,6 +454,7 @@ fn a_withdrawal_signs_in_batches_and_spends_nothing_until_every_input_signs() {
     for index in 0..12 {
         ltc_fx::verify_p2wpkh_input(&tx, index, &pay(100_000, &treasury_script())).unwrap();
     }
+    assert_eq!(b.host.unannounced.borrow().len(), 0);
 }
 
 #[test]

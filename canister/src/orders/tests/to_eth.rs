@@ -1496,6 +1496,7 @@ fn a_lock_keeps_each_batch_of_signatures_and_a_retry_signs_only_the_rest() {
     assert_eq!(sign_lock(&b, id, &tx, &spell).unwrap(), lock);
     assert_eq!(b.signed_digests().len(), before + 14);
     assert_eq!(b.order(id).signs.variants, 1);
+    assert_eq!(b.host.unannounced.borrow().len(), 0);
 }
 
 #[test]
