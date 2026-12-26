@@ -71,17 +71,17 @@ function orderView(id: bigint, route: Uint8Array, step: Step = steps.placeholder
   };
 }
 
-function routeView(quote: RouteView["route"]["quote"]): RouteView {
+function routeView(quote: RouteView["quote"]): RouteView {
   return {
     id: ROUTE,
     destination: ETH,
     deposit_address: "rltc1qdeposit",
     route: {
       dest: { Ethereum: bytes(20) },
-      quote,
       deposit: { Litecoin: bytes(22) },
       deposit_key: bytes(33),
     },
+    quote,
   };
 }
 
@@ -96,6 +96,7 @@ const config: InitArgs = {
   scrolls_ethereum: Principal.anonymous(),
   litecoin_network: { Regtest: null },
   implementation: [],
+  eth_verifier_pubkey: [],
   charms_proxy: "0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0",
   zkltc_identity: [bytes(32)],
   v16_falcon_pubkey: [bytes(1793)],
