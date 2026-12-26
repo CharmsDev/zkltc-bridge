@@ -82,7 +82,7 @@ const ROOT_CHAIN_CODE: [u8; 32] = [0xc4; 32];
 fn threshold_key(path: &DerivationPath) -> (PrivateKey, [u8; 32]) {
     PrivateKey::deserialize_sec1(&ROOT_SECRET)
         .expect("a secp256k1 secret key")
-        .derive_subkey_with_chain_code(&path.reference(), &ROOT_CHAIN_CODE)
+        .derive_subkey_with_chain_code(&path.to_ic_secp256k1(), &ROOT_CHAIN_CODE)
 }
 
 pub fn secret(path: &DerivationPath) -> [u8; 32] {
