@@ -39,6 +39,10 @@ pub enum Region {
     DepositScripts = 12,
     /// `StableBTreeMap<(RouteId, DepositId), ()>`: held deposits per route
     HeldDeposits = 13,
+    /// `StableBTreeMap<(u64, LtcOutPoint), ()>`: available treasury UTXOs by value
+    AvailableUtxos = 14,
+    /// `StableCell<u64>`: the sum of every available treasury UTXO
+    TreasuryBalance = 15,
 }
 
 thread_local! {
@@ -72,6 +76,8 @@ mod tests {
             (Region::EthState, 11),
             (Region::DepositScripts, 12),
             (Region::HeldDeposits, 13),
+            (Region::AvailableUtxos, 14),
+            (Region::TreasuryBalance, 15),
         ];
         for (region, id) in table {
             assert_eq!(region as u8, id, "{region:?}");

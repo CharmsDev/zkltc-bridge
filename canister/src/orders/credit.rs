@@ -307,7 +307,7 @@ fn open_next(
             if Guard::is_held(Lock::Treasury) {
                 return Ok(None);
             }
-            let Some((anchor, mut utxo)) = smallest_anchor() else {
+            let Some((anchor, mut utxo)) = state::smallest_available(BEAM_DUST) else {
                 return Ok(None);
             };
             let amounts: Vec<(EthUtxoRef, u64)> = held
@@ -371,12 +371,4 @@ pub fn salt(id: OrderId) -> [u8; 32] {
         .chain_update(id.to_be_bytes())
         .finalize()
         .into()
-}
-
-/// The smallest available treasury UTXO that can carry a beam.
-fn smallest_anchor() -> Option<(LtcOutPoint, LtcUtxo)> {
-    state::treasury()
-        .into_iter()
-        .filter(|(_, utxo)| utxo.state == UtxoState::Available && utxo.value >= BEAM_DUST)
-        .min_by_key(|(outpoint, utxo)| (utxo.value, *outpoint))
 }

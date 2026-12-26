@@ -15,7 +15,7 @@ use crate::{
     ltc,
     model::{
         Controls, Deposit, DepositAddress, DepositId, Destination, EthState, EthTxRef, FeeState,
-        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId, UtxoState,
+        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId,
     },
     orders::{self as engine, Credited, Error, Host, SignedEth},
     state,
@@ -402,19 +402,13 @@ fn gas_ledger(start: u64, limit: u64) -> Vec<GasEntry> {
 
 #[query]
 fn treasury(start: Option<LtcOutPoint>, limit: u64) -> TreasuryView {
-    let all = state::treasury();
-    let balance = all
-        .iter()
-        .filter(|(_, utxo)| utxo.state == UtxoState::Available)
-        .map(|(_, utxo)| utxo.value)
-        .fold(0u64, u64::saturating_add);
-    let utxos = all
-        .into_iter()
-        .filter(|(outpoint, _)| start.is_none_or(|start| *outpoint >= start))
-        .take(limit.min(state::PAGE_LIMIT) as usize)
-        .map(|(outpoint, utxo)| TreasuryEntry { outpoint, utxo })
-        .collect();
-    TreasuryView { balance, utxos }
+    TreasuryView {
+        balance: state::treasury_balance(),
+        utxos: state::treasury(start, limit)
+            .into_iter()
+            .map(|(outpoint, utxo)| TreasuryEntry { outpoint, utxo })
+            .collect(),
+    }
 }
 
 #[query]
@@ -446,6 +440,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::model::UtxoState;
 
     #[test]
     fn icp_yaml_init_args_install() {
@@ -488,6 +483,35 @@ mod tests {
             env.get_method(&actor, "route").unwrap().modes,
             [FuncMode::Query]
         );
+    }
+
+    #[test]
+    fn treasury_pages_from_start_with_the_available_balance() {
+        let outpoint = |byte| LtcOutPoint {
+            txid: [byte; 32],
+            vout: 0,
+        };
+        let utxos = [
+            (1, 10_000, UtxoState::Available),
+            (2, 20_000, UtxoState::Reserved(0)),
+            (3, 30_000, UtxoState::Spent([7; 32])),
+            (4, 40_000, UtxoState::Available),
+        ]
+        .map(|(byte, value, state)| TreasuryEntry {
+            outpoint: outpoint(byte),
+            utxo: LtcUtxo { value, state },
+        });
+        for entry in &utxos {
+            state::put_treasury_utxo(entry.outpoint, entry.utxo.clone());
+        }
+        assert_eq!(
+            treasury(Some(outpoint(2)), 2),
+            TreasuryView {
+                balance: 50_000,
+                utxos: utxos[1..3].to_vec(),
+            }
+        );
+        assert_eq!(treasury(None, 100).utxos, utxos);
     }
 
     // A `fixtures` build also exports its test hooks, which the committed interface leaves out.

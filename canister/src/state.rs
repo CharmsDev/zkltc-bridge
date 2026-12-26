@@ -10,7 +10,7 @@ use crate::{
     memory::{self, Memory, Region},
     model::{
         Controls, Deposit, DepositAddress, DepositId, DepositState, EthState, EthTxRef, FeeState,
-        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId,
+        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId, UtxoState,
     },
 };
 
@@ -32,7 +32,14 @@ thread_local! {
     static ETH_STATE: Cell<EthState> = cell(Region::EthState, EthState::default());
     static DEPOSIT_ROUTES: Map<DepositAddress, RouteId> = map(Region::DepositScripts);
     static HELD: Map<(RouteId, DepositId), ()> = map(Region::HeldDeposits);
+    static AVAILABLE: Map<(u64, LtcOutPoint), ()> = map(Region::AvailableUtxos);
+    static BALANCE: Cell<u64> = cell(Region::TreasuryBalance, 0);
 }
+
+const FIRST_OUTPOINT: LtcOutPoint = LtcOutPoint {
+    txid: [0; 32],
+    vout: 0,
+};
 
 fn map<K: Storable + Ord + Clone, V: Storable>(region: Region) -> Map<K, V> {
     RefCell::new(StableBTreeMap::init(memory::get(region)))
@@ -92,12 +99,8 @@ pub fn put_deposit(id: DepositId, deposit: Deposit) {
 
 /// The route's `Held` deposits in `DepositId` order.
 pub fn held(route: &RouteId) -> Vec<(DepositId, u64)> {
-    let first = DepositId::Ltc(LtcOutPoint {
-        txid: [0; 32],
-        vout: 0,
-    });
     let ids: Vec<DepositId> = HELD.with_borrow(|held| {
-        held.keys_range((*route, first)..)
+        held.keys_range((*route, DepositId::Ltc(FIRST_OUTPOINT))..)
             .take_while(|(owner, _)| owner == route)
             .map(|(_, id)| id)
             .collect()
@@ -128,13 +131,45 @@ pub fn treasury_utxo(outpoint: &LtcOutPoint) -> Option<LtcUtxo> {
     TREASURY.with_borrow(|utxos| utxos.get(outpoint))
 }
 
+/// Stores `utxo` and keeps the available index and balance in step with its state.
 pub fn put_treasury_utxo(outpoint: LtcOutPoint, utxo: LtcUtxo) {
-    TREASURY.with_borrow_mut(|utxos| utxos.insert(outpoint, utxo));
+    let available = |utxo: &LtcUtxo| utxo.state == UtxoState::Available;
+    let old = TREASURY.with_borrow_mut(|utxos| utxos.insert(outpoint, utxo.clone()));
+    let mut balance = treasury_balance();
+    AVAILABLE.with_borrow_mut(|index| {
+        if let Some(old) = old.filter(available) {
+            index.remove(&(old.value, outpoint));
+            balance -= old.value;
+        }
+        if available(&utxo) {
+            index.insert((utxo.value, outpoint), ());
+            balance += utxo.value;
+        }
+    });
+    BALANCE.with_borrow_mut(|cell| cell.set(balance));
 }
 
-/// Every treasury UTXO in outpoint order, spent ones included.
-pub fn treasury() -> Vec<(LtcOutPoint, LtcUtxo)> {
-    TREASURY.with_borrow(|utxos| utxos.iter().map(|e| e.into_pair()).collect())
+/// Treasury UTXOs from `start` on in outpoint order, spent ones included.
+pub fn treasury(start: Option<LtcOutPoint>, limit: u64) -> Vec<(LtcOutPoint, LtcUtxo)> {
+    TREASURY.with_borrow(|utxos| page(utxos, start, limit))
+}
+
+/// The sum of every available treasury UTXO.
+pub fn treasury_balance() -> u64 {
+    BALANCE.with_borrow(|cell| *cell.get())
+}
+
+/// The smallest available treasury UTXO worth at least `min`, the lower outpoint breaking ties.
+pub fn smallest_available(min: u64) -> Option<(LtcOutPoint, LtcUtxo)> {
+    let (value, outpoint) =
+        AVAILABLE.with_borrow(|index| index.keys_range((min, FIRST_OUTPOINT)..).next())?;
+    Some((
+        outpoint,
+        LtcUtxo {
+            value,
+            state: UtxoState::Available,
+        },
+    ))
 }
 
 pub fn gas_entry(nonce: u64) -> Option<EthTxRef> {
@@ -229,6 +264,7 @@ mod tests {
     use super::*;
     use crate::{
         eth::EthUtxoRef,
+        fees::BEAM_DUST,
         light::{
             LightError,
             fixtures::{FULU_START_SLOT, block, bootstrap, time_of},
@@ -372,6 +408,92 @@ mod tests {
         assert_eq!(orders(0, u64::MAX).len() as u64, PAGE_LIMIT);
         assert_eq!(orders(PAGE_LIMIT, u64::MAX).len(), 1);
         assert_eq!(orders(0, 3).len(), 3);
+    }
+
+    fn treasury_outpoint(byte: u8, vout: u32) -> LtcOutPoint {
+        LtcOutPoint {
+            txid: [byte; 32],
+            vout,
+        }
+    }
+
+    #[test]
+    fn available_index_and_balance_match_the_treasury() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2_000 {
+            let outpoint = treasury_outpoint((next() % 6) as u8, (next() % 4) as u32);
+            let value = match next() % 3 {
+                0 => BEAM_DUST - 2 + next() % 4,
+                1 => 10_000,
+                _ => next() % 1_000_000,
+            };
+            let state = match next() % 4 {
+                0 | 1 => UtxoState::Available,
+                2 => UtxoState::Reserved(next()),
+                _ => UtxoState::Spent([next() as u8; 32]),
+            };
+            put_treasury_utxo(outpoint, LtcUtxo { value, state });
+
+            let mut walk: Vec<(u64, LtcOutPoint)> = TREASURY.with_borrow(|utxos| {
+                utxos
+                    .iter()
+                    .map(|e| e.into_pair())
+                    .filter(|(_, utxo)| utxo.state == UtxoState::Available)
+                    .map(|(outpoint, utxo)| (utxo.value, outpoint))
+                    .collect()
+            });
+            walk.sort();
+            let index: Vec<(u64, LtcOutPoint)> =
+                AVAILABLE.with_borrow(|index| index.keys().collect());
+            assert_eq!(index, walk);
+            assert_eq!(
+                treasury_balance(),
+                walk.iter().map(|(value, _)| value).sum::<u64>()
+            );
+            let anchor =
+                walk.iter()
+                    .find(|(value, _)| *value >= BEAM_DUST)
+                    .map(|&(value, outpoint)| {
+                        (
+                            outpoint,
+                            LtcUtxo {
+                                value,
+                                state: UtxoState::Available,
+                            },
+                        )
+                    });
+            assert_eq!(smallest_available(BEAM_DUST), anchor);
+        }
+    }
+
+    #[test]
+    fn the_anchor_is_the_smallest_available_utxo_that_carries_a_beam() {
+        let put = |byte, value, state| {
+            put_treasury_utxo(treasury_outpoint(byte, 0), LtcUtxo { value, state });
+        };
+        put(1, 2_939, UtxoState::Available);
+        put(2, 2_940, UtxoState::Reserved(0));
+        put(4, 2_940, UtxoState::Available);
+        put(3, 2_940, UtxoState::Available);
+        put(5, 2_941, UtxoState::Available);
+        let anchor = |byte| {
+            Some((
+                treasury_outpoint(byte, 0),
+                LtcUtxo {
+                    value: 2_940,
+                    state: UtxoState::Available,
+                },
+            ))
+        };
+        assert_eq!(smallest_available(BEAM_DUST), anchor(3));
+        put(3, 2_940, UtxoState::Spent([9; 32]));
+        assert_eq!(smallest_available(BEAM_DUST), anchor(4));
     }
 
     #[test]
