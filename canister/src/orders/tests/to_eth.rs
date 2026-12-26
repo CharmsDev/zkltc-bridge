@@ -462,6 +462,41 @@ fn placeholder_nonce_clears_only_once_another_transaction_took_it() {
     );
 }
 
+#[test]
+fn steps_advance_only_on_proofs_of_the_pinned_implementation() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    let (tx_id, _) = placeholder_tx(&b.order(id));
+    let utxo = EthUtxoRef { tx_id, index: 0 };
+    b.chain.set_head(&utxo, Some(placeholder_head(tx_id)));
+    b.chain.set_gas_nonce(1);
+    b.chain.finalize();
+    assert!(matches!(
+        block_on(engine::prove_eth(
+            &b.host,
+            id,
+            b.chain.bare_proofs(&head_slots(&utxo))
+        )),
+        Err(Error::Paused(_))
+    ));
+    b.chain.set_implementation([0xc2; 20]);
+    b.chain.finalize();
+    assert!(matches!(prove(&b, id, &utxo), Err(Error::Paused(_))));
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Placeholder { .. })
+    ));
+    assert_eq!(state::eth_state().confirmed_nonce, 0);
+
+    b.chain.set_implementation(implementation().bytes());
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &utxo).unwrap().step,
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
+}
+
 /// Signs the placeholder, cancels it when `cancel`, and lets its nonce pass without the
 /// placeholder. Returns the order's authorized gas and the gas total before and after the nonce
 /// clears.
@@ -676,10 +711,16 @@ fn locks_pause_without_a_fresh_proof_of_the_pinned_implementation() {
 
     b.prove_implementation();
     b.chain.block += engine::IMPLEMENTATION_MAX_AGE_BLOCKS;
+    b.chain.extend();
+    assert!(matches!(
+        sign_lock(&b, id, &tx, &spell),
+        Err(Error::Paused(why)) if why.contains("stale")
+    ));
+    b.prove_implementation();
     b.chain.finalize();
     assert!(matches!(
         sign_lock(&b, id, &tx, &spell),
-        Err(Error::Paused(_))
+        Err(Error::Paused(why)) if why.contains("retained")
     ));
 
     let mut other = [0; 32];
@@ -697,8 +738,20 @@ fn locks_pause_without_a_fresh_proof_of_the_pinned_implementation() {
     b.chain.set_word(IMPLEMENTATION_SLOT, pinned);
     b.prove_implementation();
     b.chain.block += engine::IMPLEMENTATION_MAX_AGE_BLOCKS - 1;
-    b.chain.finalize();
-    sign_lock(&b, id, &tx, &spell).unwrap();
+    b.chain.extend();
+    let signed = sign_lock(&b, id, &tx, &spell).unwrap();
+
+    let proof = state::eth_state().implementation.unwrap();
+    let proven_at = state::light(|client| client.finalized(proof.block).unwrap().timestamp);
+    b.host
+        .now
+        .set(proven_at + engine::IMPLEMENTATION_MAX_AGE_SECS);
+    assert_eq!(sign_lock(&b, id, &tx, &spell).unwrap(), signed);
+    b.advance(1);
+    assert!(matches!(
+        sign_lock(&b, id, &tx, &spell),
+        Err(Error::Paused(why)) if why.contains("stale")
+    ));
 }
 
 #[test]
@@ -975,6 +1028,7 @@ fn lock_variants_raise_the_rate_within_the_budget() {
         let (tx, spell) = lock(fee);
         sign_lock(&b, id, &tx, &spell).unwrap();
         b.post(600, fee_inputs());
+        b.prove_implementation();
     }
     assert_eq!(b.order(id).signs.variants, 8);
     let (ninth, spell) = lock(2_800);
@@ -1183,6 +1237,7 @@ fn a_nonce_its_step_no_longer_holds_takes_no_cancel() {
     b.chain.finalize();
     let storage: Vec<([u8; 20], [u8; 32])> = head_slots(&utxo)
         .into_iter()
+        .chain([IMPLEMENTATION_SLOT])
         .map(|slot| (proxy().bytes(), slot))
         .collect();
     let without_the_gas_wallet = b

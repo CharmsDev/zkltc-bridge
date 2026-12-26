@@ -224,7 +224,7 @@ pub async fn sign_lock(
         Step::ToEth(ToEthStep::Lock { variants, .. }) => variants.clone(),
         _ => return Err(wrong_step(&order)),
     };
-    require_fresh_implementation()?;
+    require_fresh_implementation(host.now())?;
     let mut tx = ltc::decode_tx(&tx).map_err(rejected)?;
     let txid = tx.compute_txid().to_byte_array();
     let digests = match recorded.iter().find(|variant| variant.txid == txid) {

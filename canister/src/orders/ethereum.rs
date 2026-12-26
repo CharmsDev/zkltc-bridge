@@ -2,9 +2,9 @@ use candid::{CandidType, Deserialize};
 
 use super::{
     Error, Guard, Host, Lock, Wallet, audit, chain, charge, claim_cost, current_inputs,
-    deposit_path, gas_wallet_address, load_order, load_route, lock_cost, pins, rejected,
-    require_fresh_implementation, require_relayer, sign_digest, step_advanced, token, unlock_cost,
-    waiting, wallet_key, wrong_step,
+    deposit_path, gas_wallet_address, load_order, load_route, lock_cost, pins, prove_pinned,
+    rejected, require_fresh_implementation, require_relayer, sign_digest, step_advanced, token,
+    unlock_cost, waiting, wallet_key, wrong_step,
 };
 use crate::{
     audit::AuditEvent,
@@ -96,7 +96,12 @@ fn beam_out_spell(order: &Order, anchor_hash: [u8; 32]) -> Result<eth::EthSpell,
 }
 
 /// The calldata and gas limit of the order's current Ethereum step.
-fn order_call(order: &Order, route: &Route, gas_wallet: EthAddress) -> Result<OrderCall, Error> {
+fn order_call(
+    order: &Order,
+    route: &Route,
+    gas_wallet: EthAddress,
+    now: u64,
+) -> Result<OrderCall, Error> {
     let gas = state::fee_state()
         .bounds
         .ok_or_else(|| Error::Waiting("fee bounds are unset".to_string()))?
@@ -135,7 +140,7 @@ fn order_call(order: &Order, route: &Route, gas_wallet: EthAddress) -> Result<Or
             nonce,
             ..
         }) => {
-            require_fresh_implementation()?;
+            require_fresh_implementation(now)?;
             let SpendSignature(signature) = spend_sig
                 .ok_or_else(|| Error::Waiting("the Spend signature is outstanding".to_string()))?;
             let per_input = gas
@@ -176,8 +181,8 @@ pub async fn sign_eth(
     if let Some(proof) = proof {
         store_claim_proof(id, &mut order, &route, proof)?;
     }
-    let call = order_call(&order, &route, gas_wallet)?;
     let now = host.now();
+    let call = order_call(&order, &route, gas_wallet, now)?;
     let (nonce, plan) = match call.nonce {
         None => assign(id, &mut order, call, now)?,
         Some(nonce) => (nonce, resume(id, &mut order, &call, nonce, now)?),
@@ -204,7 +209,7 @@ async fn sign_spend(host: &impl Host, id: OrderId, route: &Route) -> Result<(), 
     else {
         return Ok(());
     };
-    require_fresh_implementation()?;
+    require_fresh_implementation(host.now())?;
     let (chain_id, proxy) = chain();
     let digest = eth::spend_digest(chain_id, proxy, &tx_id);
     let signature = sign_digest(host, Some(id), &deposit_path(&route.dest), digest).await?;
@@ -585,7 +590,7 @@ pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Resu
     require_relayer(host)?;
     let _guard = Guard::acquire(Lock::Order(id))?;
     let gas_wallet = gas_wallet_address(&wallet_key(host, Wallet::Gas).await?)?;
-    let proven = state::light(|client| light::prove(client, &proofs)).map_err(rejected)?;
+    let proven = prove_pinned(&proofs)?;
     observe_gas_nonce(host, &proven, gas_wallet);
     let mut order = load_order(id)?;
     let route = load_route(&order.route)?;

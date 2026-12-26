@@ -39,10 +39,11 @@ use crate::{
     ecdsa::DerivationPath,
     eth::{self, EthAddress, ZkltcToken},
     fees::{self, Direction, FeeInputs},
+    light::{self, EthProofs, ProvenState},
     ltc::{self, SpellPins, ZkltcApps},
     model::{
-        Authorized, Controls, Destination, FeeState, LtcOutPoint, Order, OrderId, PublicKey, Route,
-        RouteId,
+        Authorized, Controls, Destination, FeeState, ImplementationProof, LtcOutPoint, Order,
+        OrderId, PublicKey, Route, RouteId,
     },
     state,
 };
@@ -50,6 +51,8 @@ use crate::{
 /// How far behind the light client's newest block an implementation proof may be for locks and
 /// beam-outs to sign.
 pub const IMPLEMENTATION_MAX_AGE_BLOCKS: u64 = 96;
+/// How long before now the implementation proof's block may be, at one block per 12-second slot.
+pub const IMPLEMENTATION_MAX_AGE_SECS: u64 = IMPLEMENTATION_MAX_AGE_BLOCKS * 12;
 /// The most scroll inputs an unlock may spend.
 pub const MAX_SCROLL_INPUTS: usize = 16;
 
@@ -324,9 +327,11 @@ async fn sign_digest(
     Ok(signature)
 }
 
-/// Locks and beam-outs sign only while a proof at most `IMPLEMENTATION_MAX_AGE_BLOCKS` behind the
-/// light client's newest block shows the proxy running the pinned implementation.
-fn require_fresh_implementation() -> Result<(), Error> {
+/// Locks and beam-outs sign only while a proof shows the proxy running the pinned implementation
+/// at a retained finalized block at most `IMPLEMENTATION_MAX_AGE_BLOCKS` behind the light client's
+/// newest block and at most `IMPLEMENTATION_MAX_AGE_SECS` before `now`. A stalled light client
+/// then pauses them instead of keeping an old proof fresh.
+fn require_fresh_implementation(now: u64) -> Result<(), Error> {
     let paused = |why: &str| Err(Error::Paused(why.to_string()));
     let Some(pin) = config::read(|config| config.implementation) else {
         return paused("no implementation is pinned");
@@ -334,14 +339,44 @@ fn require_fresh_implementation() -> Result<(), Error> {
     let Some(proof) = state::eth_state().implementation else {
         return paused("no implementation proof");
     };
-    let Some(latest) = state::light(|client| client.latest().map(|exec| exec.block_number)) else {
+    let Some((latest, proven_at)) = state::light(|client| {
+        let latest = client.latest()?.block_number;
+        Some((
+            latest,
+            client.finalized(proof.block).map(|exec| exec.timestamp),
+        ))
+    }) else {
         return paused("the light client has no finalized block");
     };
-    if latest.saturating_sub(proof.block) > IMPLEMENTATION_MAX_AGE_BLOCKS {
+    let Some(proven_at) = proven_at else {
+        return paused("the implementation proof's block is no longer retained");
+    };
+    if latest.saturating_sub(proof.block) > IMPLEMENTATION_MAX_AGE_BLOCKS
+        || now.saturating_sub(proven_at) > IMPLEMENTATION_MAX_AGE_SECS
+    {
         return paused("the implementation proof is stale");
     }
     if proof.address() != Some(pin) {
         return paused("the proxy runs another implementation");
     }
     Ok(())
+}
+
+/// Checks `proofs` against the light client. They must also show the proxy running the pinned
+/// implementation, so every storage word they prove reads under the layout the canister knows.
+fn prove_pinned(proofs: &EthProofs) -> Result<ProvenState, Error> {
+    let paused = |why: &str| Err(Error::Paused(why.to_string()));
+    let proven = state::light(|client| light::prove(client, proofs)).map_err(rejected)?;
+    let Some(pin) = config::read(|config| config.implementation) else {
+        return paused("no implementation is pinned");
+    };
+    let (_, proxy) = chain();
+    let Some(&slot) = proven.slots.get(&(proxy.bytes(), eth::IMPLEMENTATION_SLOT)) else {
+        return paused("the proof lacks the implementation slot");
+    };
+    let block = proven.block_number;
+    if (ImplementationProof { block, slot }).address() != Some(pin) {
+        return paused("the proxy runs another implementation");
+    }
+    Ok(proven)
 }

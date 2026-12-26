@@ -211,8 +211,19 @@ impl Chain {
             .nonce = nonce;
     }
 
-    /// Proofs at the newest block of the proxy and gas wallet accounts and the proxy's `slots`.
+    /// Proofs at the newest block of the proxy and gas wallet accounts and the proxy's `slots`
+    /// and implementation slot.
     pub fn proofs(&self, slots: &[[u8; 32]]) -> EthProofs {
+        let mut slots = slots.to_vec();
+        if !slots.contains(&eth::IMPLEMENTATION_SLOT) {
+            slots.push(eth::IMPLEMENTATION_SLOT);
+        }
+        self.bare_proofs(&slots)
+    }
+
+    /// Proofs at the newest block of the proxy and gas wallet accounts and the proxy's `slots`
+    /// alone.
+    pub fn bare_proofs(&self, slots: &[[u8; 32]]) -> EthProofs {
         let storage: Vec<([u8; 20], [u8; 32])> = slots
             .iter()
             .map(|slot| (self.proxy.bytes(), *slot))
@@ -393,10 +404,12 @@ impl Bridge {
     }
 
     /// Finalizes the chain's state as the next block through a finality update, moving time on
-    /// when the update's signature slot is still ahead.
+    /// when the update's signature slot is still ahead. The block's slot keeps up with the clock,
+    /// so its timestamp is recent.
     pub fn finalize(&mut self) -> u64 {
+        let by_clock = (self.env.now_secs() - light_fx::time_of(0)) / 12;
         let exec = light_fx::block(
-            self.chain.latest.slot + 1,
+            (self.chain.latest.slot + 1).max(by_clock.saturating_sub(2)),
             self.chain.latest.block_number + 1,
             self.chain.state.root(),
         );

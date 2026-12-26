@@ -3,6 +3,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::{Pin, pin},
+    rc::Rc,
     task::{Context, Poll, Waker},
 };
 
@@ -22,7 +23,7 @@ use crate::{
     fees::{FeeBounds, FeeInputs, GasLimits},
     light::{
         EthProofs,
-        fixtures::{self as light_fx, Account, FULU_START_SLOT, State},
+        fixtures::{self as light_fx, Account, Attestation, FULU_START_SLOT, State},
     },
     ltc::{self, fixtures as ltc_fx},
     model::{
@@ -91,7 +92,7 @@ pub fn public_key(path: &DerivationPath) -> [u8; 33] {
 }
 
 pub struct FakeHost {
-    pub now: Cell<u64>,
+    pub now: Rc<Cell<u64>>,
     pub caller: Cell<Principal>,
     pub ltc_final: Cell<bool>,
     pub beam_final: Cell<bool>,
@@ -279,10 +280,11 @@ pub const IMPLEMENTATION_SLOT: [u8; 32] = eth::IMPLEMENTATION_SLOT;
 pub struct Chain {
     pub state: State,
     pub block: u64,
+    now: Rc<Cell<u64>>,
 }
 
 impl Chain {
-    fn new() -> Self {
+    fn new(now: Rc<Cell<u64>>) -> Self {
         let mut word = [0; 32];
         word[12..].copy_from_slice(&implementation().bytes());
         let mut state = State::default();
@@ -300,14 +302,21 @@ impl Chain {
         Self {
             state,
             block: FIRST_BLOCK,
+            now,
         }
     }
 
-    /// Finalizes the current state as the next block and returns its number.
+    fn slot_by_clock(&self) -> u64 {
+        CHECKPOINT_SLOT + (self.now.get() - light_fx::time_of(CHECKPOINT_SLOT)) / 12
+    }
+
+    /// Finalizes the current state as the next block from a new checkpoint, which drops every
+    /// earlier header, and returns its number. The block's slot keeps up with the host's clock,
+    /// one slot per block at the least.
     pub fn finalize(&mut self) -> u64 {
         self.block += 1;
         let exec = light_fx::block(
-            CHECKPOINT_SLOT + self.block - FIRST_BLOCK,
+            (CHECKPOINT_SLOT + self.block - FIRST_BLOCK).max(self.slot_by_clock()),
             self.block,
             self.state.root(),
         );
@@ -316,6 +325,26 @@ impl Chain {
             client.set_checkpoint(&ssz, root, light_fx::time_of(exec.slot))
         })
         .expect("fixture bootstraps verify");
+        self.block
+    }
+
+    /// Finalizes the current state as the next block with a finality update, which keeps the
+    /// earlier headers, and returns its number. The clock moves to the update's signature slot if
+    /// it is behind.
+    pub fn extend(&mut self) -> u64 {
+        let latest = state::light(|client| *client.latest().expect("a finalized block"));
+        self.block += 1;
+        let slot = (latest.slot + 1).max(self.slot_by_clock().saturating_sub(2));
+        let exec = light_fx::block(slot, self.block, self.state.root());
+        let attestation = Attestation::after(&exec);
+        self.now.set(
+            self.now
+                .get()
+                .max(light_fx::time_of(attestation.signature_slot)),
+        );
+        let finality = light_fx::finality_update(&exec, attestation);
+        state::update_light(|client| client.submit(&[], &finality, self.now.get()))
+            .expect("fixture finality updates verify");
         self.block
     }
 
@@ -330,6 +359,13 @@ impl Chain {
 
     pub fn set_word(&mut self, slot: [u8; 32], word: [u8; 32]) {
         self.proxy_storage().insert(slot, word);
+    }
+
+    /// Points the proxy at `implementation`.
+    pub fn set_implementation(&mut self, implementation: [u8; 20]) {
+        let mut word = [0; 32];
+        word[12..].copy_from_slice(&implementation);
+        self.set_word(IMPLEMENTATION_SLOT, word);
     }
 
     pub fn set_head(&mut self, utxo: &EthUtxoRef, head: Option<Head>) {
@@ -347,8 +383,18 @@ impl Chain {
             .nonce = nonce;
     }
 
-    /// Proofs at the newest block of the gas wallet account and the proxy's `slots`.
+    /// Proofs at the newest block of the gas wallet account and the proxy's `slots` and
+    /// implementation slot.
     pub fn proofs(&self, slots: &[[u8; 32]]) -> EthProofs {
+        let mut slots = slots.to_vec();
+        if !slots.contains(&IMPLEMENTATION_SLOT) {
+            slots.push(IMPLEMENTATION_SLOT);
+        }
+        self.bare_proofs(&slots)
+    }
+
+    /// Proofs at the newest block of the gas wallet account and the proxy's `slots` alone.
+    pub fn bare_proofs(&self, slots: &[[u8; 32]]) -> EthProofs {
         let storage: Vec<([u8; 20], [u8; 32])> =
             slots.iter().map(|slot| (proxy().bytes(), *slot)).collect();
         self.state.proofs(
@@ -429,7 +475,7 @@ impl Bridge {
     pub fn with_args(args: InitArgs) -> Self {
         config::install(Config::try_from(args).expect("test init args are valid"));
         let host = FakeHost {
-            now: Cell::new(light_fx::time_of(CHECKPOINT_SLOT)),
+            now: Rc::new(Cell::new(light_fx::time_of(CHECKPOINT_SLOT))),
             caller: Cell::new(controller()),
             ltc_final: Cell::new(true),
             beam_final: Cell::new(true),
@@ -444,7 +490,7 @@ impl Bridge {
         engine::set_fee_bounds(&host, bounds()).expect("valid bounds");
         host.caller.set(relayer());
         engine::post_fee_inputs(&host, fee_inputs()).expect("relayer");
-        let mut chain = Chain::new();
+        let mut chain = Chain::new(Rc::clone(&host.now));
         chain.finalize();
         Self { host, chain }
     }

@@ -4,14 +4,14 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Error, Guard, Host, Lock, Wallet, audit, beam_dest_hash, chain, direction, gas_wallet_address,
-    load_route, pins, rejected, require_relayer, token, treasury_script, wallet_key,
+    load_route, pins, prove_pinned, rejected, require_relayer, token, treasury_script, wallet_key,
 };
 use crate::{
     audit::AuditEvent,
     calls::FinalityProof,
     eth::{self, EthAddress, EthUtxoRef, Kind},
     fees::{self, BEAM_DUST, Direction, SCROLL_DUST},
-    light::{self, EthProofs},
+    light::EthProofs,
     ltc,
     model::{
         Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order,
@@ -179,7 +179,7 @@ pub fn credit_eth(
     }
     let token = token()?;
     let (_, proxy) = chain();
-    let proven = state::light(|client| light::prove(client, &proofs)).map_err(rejected)?;
+    let proven = prove_pinned(&proofs)?;
     let words = eth::head_slots(&eth::utxo_key(&utxo.tx_id, utxo.index)).map(|slot| {
         proven
             .slots

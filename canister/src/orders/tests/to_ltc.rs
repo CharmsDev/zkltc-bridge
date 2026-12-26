@@ -372,6 +372,31 @@ fn eth_deposits_are_plain_zkltc_that_a_proof_shows_a_deposit_address_owns() {
 }
 
 #[test]
+fn eth_deposits_credit_only_from_proofs_of_the_pinned_implementation() {
+    let mut b = Bridge::new();
+    let route = route_to_payout(&b);
+    let utxo = EthUtxoRef {
+        tx_id: [0xe1; 32],
+        index: 0,
+    };
+    b.chain
+        .set_head(&utxo, Some(plain_head(deposit_owner(&route), &utxo, GROSS)));
+    b.chain.finalize();
+    assert!(matches!(
+        engine::credit_eth(&b.host, utxo, b.chain.bare_proofs(&head_slots(&utxo))),
+        Err(Error::Paused(_))
+    ));
+    b.chain.set_implementation([0xc2; 20]);
+    b.chain.finalize();
+    assert!(matches!(credit(&b, &utxo), Err(Error::Paused(_))));
+    assert_eq!(state::deposit(&DepositId::Eth(utxo)), None);
+
+    b.chain.set_implementation(implementation().bytes());
+    b.chain.finalize();
+    assert_eq!(credit(&b, &utxo).unwrap().deposits, [DepositId::Eth(utxo)]);
+}
+
+#[test]
 fn beam_outs_wait_for_an_anchor_that_can_carry_the_beam() {
     let mut b = Bridge::new();
     let route = route_to_payout(&b);

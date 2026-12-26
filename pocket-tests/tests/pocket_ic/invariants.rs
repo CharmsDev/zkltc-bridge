@@ -15,10 +15,14 @@ use zkltc_bridge::{
     api::{DestinationArg, GasEntry, HeldDeposit, OrderView, RouteView, SignatureFault},
     calls::CertifyProofs,
     config::{InitArgs, UpgradeArgs},
-    eth::{self, EthAddress},
+    eth::{self, EthAddress, EthUtxoRef},
     fees::FeeInputs,
-    ltc::{LockRules, UnlockRules, fixtures as ltc_fx},
-    model::{DepositId, EthState, LtcOutPoint, Order, OrderId, PublicKey, Step, ToEthStep},
+    light::EthProofs,
+    ltc::{self, LockRules, UnlockRules, fixtures as ltc_fx},
+    model::{
+        DepositAddress, DepositId, EthState, LtcOutPoint, Order, OrderId, PublicKey, Step,
+        ToEthStep,
+    },
     orders::{Credited, Error, SignedEth},
 };
 
@@ -116,6 +120,81 @@ fn deposits_credit_only_once_certified_final() {
             ..Credited::default()
         }
     );
+}
+
+/// Proofs of heads and gas nonces count only when they also show the proxy running the pinned
+/// implementation, whose storage layout the bridge decodes.
+#[test]
+fn ethereum_state_is_read_only_under_the_pinned_implementation() {
+    let mut b = Bridge::start();
+    let to_eth = ToEth::open(&b, 0xd1, &[60_000_000]);
+    to_eth.sign_placeholder(&b);
+    let (placeholder, _) = to_eth.placeholder(&b);
+    let route = b.open_route(DestinationArg::Litecoin(
+        ltc::address_of(&relay::payout_script(), ltc::Network::Regtest)
+            .expect("the payout script has an address"),
+    ));
+    let DepositAddress::Ethereum(owner) = route.route.deposit else {
+        panic!("a Litecoin route takes Ethereum deposits");
+    };
+    let deposit = EthUtxoRef {
+        tx_id: [0xe1; 32],
+        index: 0,
+    };
+    let word = |address: [u8; 20]| {
+        let mut word = [0; 32];
+        word[12..].copy_from_slice(&address);
+        word
+    };
+    let prove = |b: &Bridge, proofs: EthProofs| -> Result<Order, Error> {
+        b.call("prove_eth", (to_eth.id, proofs))
+    };
+    let credit = |b: &Bridge, proofs: EthProofs| -> Result<Credited, Error> {
+        b.call("credit_eth", (deposit, proofs))
+    };
+
+    b.chain.set_word(eth::IMPLEMENTATION_SLOT, word([0xc2; 20]));
+    assert!(matches!(
+        ToLtc::credit(&mut b, owner, &deposit, 100_000_000),
+        Err(Error::Paused(_))
+    ));
+    assert!(matches!(
+        prove(&b, b.chain.proofs(&head_slots(&placeholder))),
+        Err(Error::Paused(_))
+    ));
+
+    b.chain.set_word(
+        eth::IMPLEMENTATION_SLOT,
+        word(relay::implementation().bytes()),
+    );
+    b.finalize();
+    assert!(matches!(
+        credit(&b, b.chain.bare_proofs(&head_slots(&deposit))),
+        Err(Error::Paused(_))
+    ));
+    assert!(matches!(
+        prove(&b, b.chain.bare_proofs(&head_slots(&placeholder))),
+        Err(Error::Paused(_))
+    ));
+    assert_eq!(
+        b.query::<Vec<HeldDeposit>>("held", (route.id, None::<HeldDeposit>, 100u64)),
+        vec![]
+    );
+    assert!(matches!(
+        to_eth.order(&b).step,
+        Step::ToEth(ToEthStep::Placeholder { .. })
+    ));
+
+    assert_eq!(
+        credit(&b, b.chain.proofs(&head_slots(&deposit)))
+            .expect("the deposit credits")
+            .deposits,
+        [DepositId::Eth(deposit)]
+    );
+    assert!(matches!(
+        to_eth.land_placeholder(&mut b).step,
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
 }
 
 /// Invariant 3: scroll amounts come from the transactions that created the scrolls. A relayer
