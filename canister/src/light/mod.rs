@@ -1,6 +1,8 @@
 //! Beacon light client and Merkle Patricia proofs against its finalized execution state roots.
 
 mod client;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures;
 mod proof;
 
 use std::fmt;
