@@ -135,8 +135,8 @@ pub fn reset_sign_budget(host: &impl Host, id: OrderId) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sweeps available treasury UTXOs to the cold address and returns the signed transaction. While
-/// it signs, no order reserves an anchor.
+/// Sweeps available treasury UTXOs to the cold address and returns the signed transaction, which
+/// the audit entry also holds. While it signs, no order reserves an anchor.
 pub async fn withdraw_treasury(
     host: &impl Host,
     outpoints: Vec<LtcOutPoint>,
@@ -187,13 +187,15 @@ pub async fn withdraw_treasury(
             state::put_treasury_utxo(*outpoint, utxo);
         }
     }
+    let raw = consensus::serialize(&tx);
     controller_action(
         host,
         format!(
-            "withdraw_treasury {} spends {} outputs",
+            "withdraw_treasury {} spends {} outputs, tx {}",
             tx.compute_txid(),
-            outpoints.len()
+            outpoints.len(),
+            hex::encode(&raw)
         ),
     );
-    Ok(consensus::serialize(&tx))
+    Ok(raw)
 }

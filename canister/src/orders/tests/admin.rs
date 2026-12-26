@@ -379,11 +379,14 @@ fn withdrawal_sweeps_available_treasury_utxos_to_the_cold_address() {
             UtxoState::Spent(txid)
         );
     }
+    let detail = controller_actions().pop().unwrap();
+    let recorded = hex::decode(detail.rsplit(' ').next().unwrap()).unwrap();
+    assert_eq!(deserialize::<Transaction>(&recorded).unwrap(), tx);
     assert!(matches!(withdraw(&b, &outpoints), Err(Error::Rejected(_))));
 }
 
 #[test]
-fn withdrawal_spends_only_available_utxos_to_a_set_cold_address() {
+fn withdrawal_spends_only_distinct_available_utxos_to_a_set_cold_address() {
     let b = Bridge::new();
     let funding = payment(0xa0, &treasury_script(), &[300_000]);
     b.credit_ltc(&funding).unwrap();
@@ -401,8 +404,14 @@ fn withdrawal_spends_only_available_utxos_to_a_set_cold_address() {
         },
     );
     let unknown = outpoint(&payment(0xa2, &treasury_script(), &[10_000]), 0);
-    for outpoints in [[available, reserved], [available, unknown]] {
-        assert!(matches!(withdraw(&b, &outpoints), Err(Error::Rejected(_))));
+    let refused: [&[LtcOutPoint]; 4] = [
+        &[available, reserved],
+        &[available, unknown],
+        &[available, available],
+        &[],
+    ];
+    for outpoints in refused {
+        assert!(matches!(withdraw(&b, outpoints), Err(Error::Rejected(_))));
     }
     assert_eq!(b.signed_digests().len(), 0);
     assert_eq!(
