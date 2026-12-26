@@ -19,7 +19,7 @@ pub enum Region {
     Deposits = 2,
     /// `StableBTreeMap<OrderId, Order>`
     Orders = 3,
-    /// `StableBTreeMap<OutPoint, LtcUtxo>`
+    /// `StableBTreeMap<LtcOutPoint, LtcUtxo>`, the treasury's UTXOs
     LtcUtxos = 4,
     /// `StableBTreeMap<u64, EthTxRef>`, the gas wallet nonce ledger
     GasLedger = 5,
@@ -35,7 +35,7 @@ pub enum Region {
     Controls = 10,
     /// `StableCell<EthState>`: confirmed gas nonce and its block, the latest implementation proof
     EthState = 11,
-    /// `StableBTreeMap<Blob, RouteId>`: deposit script or address to route
+    /// `StableBTreeMap<DepositAddress, RouteId>`: deposit script or address to route
     DepositScripts = 12,
     /// `StableBTreeMap<(RouteId, DepositId), ()>`: held deposits per route
     HeldDeposits = 13,

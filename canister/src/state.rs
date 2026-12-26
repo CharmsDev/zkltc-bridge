@@ -1,0 +1,390 @@
+//! The bridge's stable collections, one per `memory::Region`, and small accessors over them.
+
+use std::{borrow::Cow, cell::RefCell};
+
+use ic_stable_structures::{StableBTreeMap, StableCell, Storable, storable::Bound};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    light::LightClient,
+    memory::{self, Memory, Region},
+    model::{
+        Controls, Deposit, DepositAddress, DepositId, DepositState, EthState, EthTxRef, FeeState,
+        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId,
+    },
+};
+
+/// The most entries one paginated query returns.
+pub const PAGE_LIMIT: u64 = 100;
+
+type Map<K, V> = RefCell<StableBTreeMap<K, V, Memory>>;
+type Cell<T> = RefCell<StableCell<T, Memory>>;
+
+thread_local! {
+    static ROUTES: Map<RouteId, Route> = map(Region::Routes);
+    static DEPOSITS: Map<DepositId, Deposit> = map(Region::Deposits);
+    static ORDERS: Map<OrderId, Order> = map(Region::Orders);
+    static TREASURY: Map<LtcOutPoint, LtcUtxo> = map(Region::LtcUtxos);
+    static GAS_LEDGER: Map<u64, EthTxRef> = map(Region::GasLedger);
+    static FEE_STATE: Cell<FeeState> = cell(Region::FeeState, FeeState::default());
+    static LIGHT: Cell<LightClient> = cell(Region::LightClient, LightClient::new());
+    static CONTROLS: Cell<Controls> = cell(Region::Controls, Controls::default());
+    static ETH_STATE: Cell<EthState> = cell(Region::EthState, EthState::default());
+    static DEPOSIT_ROUTES: Map<DepositAddress, RouteId> = map(Region::DepositScripts);
+    static HELD: Map<(RouteId, DepositId), ()> = map(Region::HeldDeposits);
+}
+
+fn map<K: Storable + Ord + Clone, V: Storable>(region: Region) -> Map<K, V> {
+    RefCell::new(StableBTreeMap::init(memory::get(region)))
+}
+
+fn cell<T: Storable>(region: Region, default: T) -> Cell<T> {
+    RefCell::new(StableCell::init(memory::get(region), default))
+}
+
+/// Up to `min(limit, PAGE_LIMIT)` entries from `start` on, in key order.
+fn page<K: Storable + Ord + Clone, V: Storable>(
+    map: &StableBTreeMap<K, V, Memory>,
+    start: Option<K>,
+    limit: u64,
+) -> Vec<(K, V)> {
+    let take = limit.min(PAGE_LIMIT) as usize;
+    match start {
+        Some(start) => map
+            .range(start..)
+            .take(take)
+            .map(|e| e.into_pair())
+            .collect(),
+        None => map.iter().take(take).map(|e| e.into_pair()).collect(),
+    }
+}
+
+pub fn route(id: &RouteId) -> Option<Route> {
+    ROUTES.with_borrow(|routes| routes.get(id))
+}
+
+/// Stores `route` and maps its deposit address to it.
+pub fn put_route(id: RouteId, route: Route) {
+    DEPOSIT_ROUTES.with_borrow_mut(|index| index.insert(route.deposit.clone(), id));
+    ROUTES.with_borrow_mut(|routes| routes.insert(id, route));
+}
+
+pub fn routes(start: Option<RouteId>, limit: u64) -> Vec<(RouteId, Route)> {
+    ROUTES.with_borrow(|routes| page(routes, start, limit))
+}
+
+pub fn route_paid_by(deposit: &DepositAddress) -> Option<RouteId> {
+    DEPOSIT_ROUTES.with_borrow(|index| index.get(deposit))
+}
+
+pub fn deposit(id: &DepositId) -> Option<Deposit> {
+    DEPOSITS.with_borrow(|deposits| deposits.get(id))
+}
+
+/// Stores `deposit` and keeps the held index in step with its state.
+pub fn put_deposit(id: DepositId, deposit: Deposit) {
+    HELD.with_borrow_mut(|held| match deposit.state {
+        DepositState::Held => held.insert((deposit.route, id), ()),
+        DepositState::Committed(_) | DepositState::Settled(_) => held.remove(&(deposit.route, id)),
+    });
+    DEPOSITS.with_borrow_mut(|deposits| deposits.insert(id, deposit));
+}
+
+/// The route's `Held` deposits in `DepositId` order.
+pub fn held(route: &RouteId) -> Vec<(DepositId, u64)> {
+    let first = DepositId::Ltc(LtcOutPoint {
+        txid: [0; 32],
+        vout: 0,
+    });
+    let ids: Vec<DepositId> = HELD.with_borrow(|held| {
+        held.keys_range((*route, first)..)
+            .take_while(|(owner, _)| owner == route)
+            .map(|(_, id)| id)
+            .collect()
+    });
+    ids.into_iter()
+        .filter_map(|id| deposit(&id).map(|deposit| (id, deposit.amount)))
+        .collect()
+}
+
+pub fn order(id: OrderId) -> Option<Order> {
+    ORDERS.with_borrow(|orders| orders.get(&id))
+}
+
+pub fn put_order(id: OrderId, order: Order) {
+    ORDERS.with_borrow_mut(|orders| orders.insert(id, order));
+}
+
+/// The id the next order takes: one past the newest order's.
+pub fn next_order_id() -> OrderId {
+    ORDERS.with_borrow(|orders| orders.last_key_value().map_or(0, |(id, _)| id + 1))
+}
+
+pub fn orders(start: OrderId, limit: u64) -> Vec<(OrderId, Order)> {
+    ORDERS.with_borrow(|orders| page(orders, Some(start), limit))
+}
+
+pub fn treasury_utxo(outpoint: &LtcOutPoint) -> Option<LtcUtxo> {
+    TREASURY.with_borrow(|utxos| utxos.get(outpoint))
+}
+
+pub fn put_treasury_utxo(outpoint: LtcOutPoint, utxo: LtcUtxo) {
+    TREASURY.with_borrow_mut(|utxos| utxos.insert(outpoint, utxo));
+}
+
+/// Every treasury UTXO in outpoint order, spent ones included.
+pub fn treasury() -> Vec<(LtcOutPoint, LtcUtxo)> {
+    TREASURY.with_borrow(|utxos| utxos.iter().map(|e| e.into_pair()).collect())
+}
+
+pub fn gas_entry(nonce: u64) -> Option<EthTxRef> {
+    GAS_LEDGER.with_borrow(|ledger| ledger.get(&nonce))
+}
+
+pub fn put_gas_entry(nonce: u64, entry: EthTxRef) {
+    GAS_LEDGER.with_borrow_mut(|ledger| ledger.insert(nonce, entry));
+}
+
+/// The highest nonce the canister has assigned.
+pub fn highest_nonce() -> Option<u64> {
+    GAS_LEDGER.with_borrow(|ledger| ledger.last_key_value().map(|(nonce, _)| nonce))
+}
+
+pub fn gas_ledger(start: u64, limit: u64) -> Vec<(u64, EthTxRef)> {
+    GAS_LEDGER.with_borrow(|ledger| page(ledger, Some(start), limit))
+}
+
+pub fn fee_state() -> FeeState {
+    FEE_STATE.with_borrow(|cell| cell.get().clone())
+}
+
+pub fn set_fee_state(state: FeeState) {
+    FEE_STATE.with_borrow_mut(|cell| cell.set(state));
+}
+
+pub fn controls() -> Controls {
+    CONTROLS.with_borrow(|cell| cell.get().clone())
+}
+
+pub fn set_controls(controls: Controls) {
+    CONTROLS.with_borrow_mut(|cell| cell.set(controls));
+}
+
+pub fn eth_state() -> EthState {
+    ETH_STATE.with_borrow(|cell| *cell.get())
+}
+
+pub fn set_eth_state(state: EthState) {
+    ETH_STATE.with_borrow_mut(|cell| cell.set(state));
+}
+
+pub fn light<R>(f: impl FnOnce(&LightClient) -> R) -> R {
+    LIGHT.with_borrow(|cell| f(cell.get()))
+}
+
+/// Runs `f` on a copy of the light client and stores the copy only when `f` succeeds.
+pub fn update_light<R, E>(f: impl FnOnce(&mut LightClient) -> Result<R, E>) -> Result<R, E> {
+    LIGHT.with_borrow_mut(|cell| {
+        let mut client = cell.get().clone();
+        let result = f(&mut client)?;
+        cell.set(client);
+        Ok(result)
+    })
+}
+
+/// Stable-memory encoding of the light client. Helios headers deserialize as untagged enums, so
+/// the record is CBOR rather than Candid. A released variant never changes.
+#[derive(Serialize)]
+enum StoredLightRef<'a> {
+    V1(&'a LightClient),
+}
+
+#[derive(Deserialize)]
+enum StoredLight {
+    V1(LightClient),
+}
+
+impl Storable for LightClient {
+    const BOUND: Bound = Bound::Unbounded;
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(
+            charms_data::util::write(&StoredLightRef::V1(self)).expect("light client encodes"),
+        )
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let StoredLight::V1(client) =
+            charms_data::util::read_exact(&bytes).expect("stored light client decodes");
+        client
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        eth::EthUtxoRef,
+        light::{
+            LightError,
+            fixtures::{FULU_START_SLOT, block, bootstrap, time_of},
+        },
+        model::samples,
+    };
+
+    fn ltc(byte: u8) -> DepositId {
+        DepositId::Ltc(LtcOutPoint {
+            txid: [byte; 32],
+            vout: 0,
+        })
+    }
+
+    fn checkpointed() -> LightClient {
+        let checkpoint = block(FULU_START_SLOT + 64, 1_000, [0x5a; 32]);
+        let (ssz, root) = bootstrap(&checkpoint);
+        let mut client = LightClient::new();
+        client
+            .set_checkpoint(&ssz, root, time_of(checkpoint.slot))
+            .unwrap();
+        client
+    }
+
+    #[test]
+    fn reads_v1_light_client_records() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/light_client_v1.hex");
+        let sample = checkpointed();
+        if !std::path::Path::new(path).exists()
+            && std::env::var_os("ZKLTC_WRITE_FIXTURES").is_some()
+        {
+            std::fs::write(path, hex::encode(sample.to_bytes()) + "\n").unwrap();
+        }
+        let bytes = hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let client = LightClient::from_bytes(Cow::Owned(bytes.clone()));
+        assert_eq!(client.latest(), sample.latest());
+        assert_eq!(client.update_period(), sample.update_period());
+        assert_eq!(client.to_bytes(), bytes);
+    }
+
+    #[test]
+    fn light_client_survives_the_cell() {
+        let client = checkpointed();
+        update_light(|stored| {
+            *stored = client.clone();
+            Ok::<_, LightError>(())
+        })
+        .unwrap();
+        assert_eq!(
+            light(|stored| stored.latest().copied()),
+            client.latest().copied()
+        );
+    }
+
+    #[test]
+    fn a_failed_light_update_stores_nothing() {
+        let result = update_light(|client| {
+            *client = checkpointed();
+            Err::<(), _>(LightError::NoCheckpoint)
+        });
+        assert_eq!(result, Err(LightError::NoCheckpoint));
+        assert_eq!(light(|client| client.latest().copied()), None);
+    }
+
+    #[test]
+    fn held_index_follows_deposit_state() {
+        let route = RouteId([1; 32]);
+        let other = RouteId([2; 32]);
+        let held = |amount| Deposit {
+            route,
+            amount,
+            state: DepositState::Held,
+        };
+        put_deposit(ltc(3), held(30));
+        put_deposit(ltc(1), held(10));
+        put_deposit(
+            DepositId::Eth(EthUtxoRef {
+                tx_id: [0; 32],
+                index: 0,
+            }),
+            held(5),
+        );
+        put_deposit(
+            ltc(2),
+            Deposit {
+                route: other,
+                ..held(20)
+            },
+        );
+        assert_eq!(
+            super::held(&route),
+            [
+                (ltc(1), 10),
+                (ltc(3), 30),
+                (
+                    DepositId::Eth(EthUtxoRef {
+                        tx_id: [0; 32],
+                        index: 0
+                    }),
+                    5
+                )
+            ]
+        );
+        put_deposit(
+            ltc(3),
+            Deposit {
+                state: DepositState::Committed(0),
+                ..held(30)
+            },
+        );
+        assert_eq!(super::held(&route).len(), 2);
+        assert_eq!(super::held(&other), [(ltc(2), 20)]);
+        assert_eq!(
+            deposit(&ltc(3)).map(|deposit| deposit.state),
+            Some(DepositState::Committed(0))
+        );
+    }
+
+    #[test]
+    fn order_ids_follow_the_newest_order() {
+        assert_eq!(next_order_id(), 0);
+        let (_, order) = samples::orders().remove(0);
+        put_order(0, order.clone());
+        put_order(1, order.clone());
+        assert_eq!(next_order_id(), 2);
+        assert_eq!(
+            orders(1, 10)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+    }
+
+    #[test]
+    fn pages_hold_at_most_page_limit_entries() {
+        let (_, order) = samples::orders().remove(0);
+        for id in 0..=PAGE_LIMIT {
+            put_order(id, order.clone());
+        }
+        assert_eq!(orders(0, u64::MAX).len() as u64, PAGE_LIMIT);
+        assert_eq!(orders(PAGE_LIMIT, u64::MAX).len(), 1);
+        assert_eq!(orders(0, 3).len(), 3);
+    }
+
+    #[test]
+    fn routes_index_their_deposit_address() {
+        let route = samples::route();
+        let id = route.dest.route_id();
+        put_route(id, route.clone());
+        assert_eq!(super::route(&id), Some(route.clone()));
+        assert_eq!(route_paid_by(&route.deposit), Some(id));
+        assert_eq!(
+            route_paid_by(&DepositAddress::Litecoin(vec![0x00, 0x14])),
+            None
+        );
+        assert_eq!(routes(None, 10), [(id, route)]);
+    }
+}

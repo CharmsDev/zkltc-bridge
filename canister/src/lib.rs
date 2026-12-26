@@ -13,6 +13,7 @@ pub mod ltc;
 pub mod memory;
 pub mod model;
 pub mod selection;
+pub mod state;
 
 use ic_cdk::{api::msg_caller, init, post_upgrade, query};
 
