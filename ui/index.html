@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>zkLTC Bridge</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <h1>zkLTC Bridge</h1>
+      <p class="notice" role="status">The bridge is not live yet.</p>
+
+      <form id="bridge">
+        <fieldset class="direction">
+          <legend>Direction</legend>
+          <label><input type="radio" name="direction" value="ltc-to-zkltc" checked /> LTC → zkLTC</label>
+          <label><input type="radio" name="direction" value="zkltc-to-ltc" /> zkLTC → LTC</label>
+        </fieldset>
+
+        <label id="destination-label" for="destination"></label>
+        <input id="destination" name="destination" type="text" autocomplete="off" spellcheck="false" />
+      </form>
+
+      <h2>How it works</h2>
+      <ol class="steps">
+        <li>Choose direction and destination</li>
+        <li>Get a quote and deposit address</li>
+        <li>Send LTC or zkLTC to the deposit address</li>
+        <li>Track status until delivery</li>
+      </ol>
+    </main>
+  </body>
+</html>

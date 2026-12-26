@@ -1,0 +1,47 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+main {
+  max-width: 32rem;
+  margin: 3rem auto;
+  padding: 0 1.25rem;
+}
+
+.notice {
+  padding: 0.75rem 1rem;
+  border-left: 4px solid #d97706;
+  background: color-mix(in srgb, #d97706 12%, transparent);
+}
+
+form {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.direction {
+  display: flex;
+  gap: 1.5rem;
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 0.5rem;
+}
+
+#destination-label {
+  font-weight: 600;
+}
+
+#destination {
+  padding: 0.6rem 0.75rem;
+  font: inherit;
+  font-family: ui-monospace, monospace;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 0.5rem;
+}
+
+.steps li {
+  margin-bottom: 0.25rem;
+}
