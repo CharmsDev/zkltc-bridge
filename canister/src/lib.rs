@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod budget;
+pub mod calls;
 pub mod config;
 pub mod eth;
 pub mod fees;
