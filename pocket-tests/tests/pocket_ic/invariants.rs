@@ -46,6 +46,7 @@ fn order_at_claim(b: &mut Bridge) -> ToEth {
 fn order_at_unlock(b: &mut Bridge) -> ToLtc {
     let flow = ToLtc::open(b, 0xe1, 100_000_000, 10_000);
     flow.sign_beam_out(b);
+    flow.land_beam_out(b);
     flow.certify(b).expect("the beam-out is final");
     flow
 }

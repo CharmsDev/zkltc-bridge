@@ -126,6 +126,7 @@ fn upgrades_mid_flow_keep_every_query_and_both_orders_still_deliver() {
     upgrade_keeps_every_query(&b);
 
     to_eth.finalize_lock(&b, &lock).expect("the lock is final");
+    to_ltc.land_beam_out(&mut b);
     to_ltc.certify(&b).expect("the beam-out is final");
     upgrade_keeps_every_query(&b);
 

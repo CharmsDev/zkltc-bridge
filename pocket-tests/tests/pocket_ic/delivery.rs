@@ -171,6 +171,8 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
 
     let beam_out = flow.sign_beam_out(&mut b);
     assert_eq!(beam_out.nonce, 0);
+    assert!(matches!(flow.certify(&b), Err(engine::Error::Waiting(_))));
+    flow.land_beam_out(&mut b);
     let order = flow.certify(&b).expect("the beam-out is final");
     assert!(
         matches!(

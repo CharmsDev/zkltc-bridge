@@ -444,6 +444,9 @@ pub async fn prove_ltc_final(
 }
 
 /// Moves a beam-out to Unlock once `scrolls_ethereum` certifies its Ethereum transaction final.
+/// Anyone can execute the beam-out with its Spend signature, so the step waits until the gas
+/// wallet's nonce for it confirms: the step keeps the nonce until then, and the relayer can
+/// replace it.
 pub async fn certify_beam_out(
     host: &impl Host,
     id: OrderId,
@@ -452,9 +455,16 @@ pub async fn certify_beam_out(
     require_relayer(host)?;
     let _guard = Guard::acquire(Lock::Order(id))?;
     let order = load_order(id)?;
-    let Step::ToLtc(ToLtcStep::BeamOut { tx_id, .. }) = order.step else {
+    let Step::ToLtc(ToLtcStep::BeamOut { tx_id, nonce, .. }) = order.step else {
         return Err(wrong_step(&order));
     };
+    if let Some(nonce) = nonce
+        && nonce >= state::eth_state().confirmed_nonce
+    {
+        return Err(Error::Waiting(format!(
+            "the beam-out's gas wallet nonce {nonce} is not confirmed"
+        )));
+    }
     let signature = host.certify_beam_out(&tx_id, proofs.as_ref()).await?;
     let mut order = load_order(id)?;
     let Step::ToLtc(ToLtcStep::BeamOut { anchor, .. }) = order.step else {

@@ -359,6 +359,25 @@ impl ToLtc {
     }
 
     /// Marks the beam-out final in the mock and certifies it.
+    /// Lands the signed beam-out in the next block, which sets its source and passes its nonce,
+    /// and proves it.
+    pub fn land_beam_out(&self, b: &mut Bridge) -> Order {
+        let Step::ToLtc(ToLtcStep::BeamOut {
+            tx_id,
+            nonce: Some(nonce),
+            ..
+        }) = self.order(b).step
+        else {
+            panic!("the beam-out is not signed");
+        };
+        let source = eth::beam_source_slot(&tx_id);
+        b.chain.set_word(source, [0x5c; 32]);
+        b.chain.set_gas_nonce(nonce + 1);
+        b.finalize();
+        b.call::<Result<Order, Error>>("prove_eth", (self.id, b.chain.proofs(&[source])))
+            .expect("the beam-out proves")
+    }
+
     pub fn certify(&self, b: &Bridge) -> Result<Order, Error> {
         let (tx_id, _) = self.beam_out(b);
         b.env.mark_eth_final(tx_id);

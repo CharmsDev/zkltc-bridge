@@ -100,10 +100,24 @@ fn order_at_beam_out(b: &mut Bridge) -> (Route, EthUtxoRef, LtcOutPoint, OrderId
     (route, utxo, anchor, credited.orders[0])
 }
 
+/// Lands the signed beam-out in the next block, which sets its source and passes its nonce, and
+/// proves it.
+fn land_beam_out(b: &mut Bridge, id: OrderId) -> Order {
+    let (_, tx_id, _, nonce) = beam_out(&b.order(id));
+    let source = eth::beam_source_slot(&tx_id);
+    b.chain.set_word(source, [0x5c; 32]);
+    b.chain
+        .set_gas_nonce(nonce.expect("the beam-out is signed") + 1);
+    b.chain.finalize();
+    block_on(engine::prove_eth(&b.host, id, b.chain.proofs(&[source])))
+        .expect("the beam-out proves")
+}
+
 fn order_at_unlock(b: &mut Bridge) -> (LtcOutPoint, OrderId) {
     let (_, _, anchor, id) = order_at_beam_out(b);
     b.prove_implementation();
     sign(b, id).expect("the beam-out signs");
+    land_beam_out(b, id);
     certify(b, id).expect("the beam-out is final");
     (anchor, id)
 }
@@ -213,6 +227,7 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
         }
     );
 
+    land_beam_out(&mut b, id);
     let order = certify(&b, id).unwrap();
     assert_eq!(b.host.beam_certified.borrow()[..], [tx_id]);
     assert_eq!(
@@ -554,6 +569,7 @@ fn unlock_waits_for_the_certified_beam_out() {
     ));
     b.prove_implementation();
     sign(&b, id).unwrap();
+    land_beam_out(&mut b, id);
     b.host.beam_final.set(false);
     assert!(matches!(certify(&b, id), Err(Error::Call(_))));
     assert!(matches!(
@@ -561,6 +577,34 @@ fn unlock_waits_for_the_certified_beam_out() {
         Step::ToLtc(ToLtcStep::BeamOut { .. })
     ));
     b.host.beam_final.set(true);
+    assert!(matches!(
+        certify(&b, id).unwrap().step,
+        Step::ToLtc(ToLtcStep::Unlock { .. })
+    ));
+}
+
+#[test]
+fn a_beam_out_keeps_its_nonce_until_the_nonce_confirms() {
+    let mut b = Bridge::new();
+    let (_, _, _, id) = order_at_beam_out(&mut b);
+    b.prove_implementation();
+    let first = sign(&b, id).unwrap();
+    assert!(matches!(certify(&b, id), Err(Error::Waiting(_))));
+    assert_eq!(b.host.beam_certified.borrow().len(), 0);
+    assert_eq!(beam_out(&b.order(id)).3, Some(first.nonce));
+
+    b.post(
+        600,
+        FeeInputs {
+            eth_max_fee_per_gas: 2 * fee_inputs().eth_max_fee_per_gas,
+            eth_priority_fee_per_gas: 2 * fee_inputs().eth_priority_fee_per_gas,
+            ..fee_inputs()
+        },
+    );
+    let replacement = sign(&b, id).unwrap();
+    assert_eq!(replacement.nonce, first.nonce);
+    assert_ne!(replacement.raw, first.raw);
+    land_beam_out(&mut b, id);
     assert!(matches!(
         certify(&b, id).unwrap().step,
         Step::ToLtc(ToLtcStep::Unlock { .. })
