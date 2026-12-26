@@ -260,6 +260,22 @@ mod tests {
     }
 
     #[test]
+    fn scan_ignores_a_marker_outside_op_return() {
+        let witness_v1_marker = [&[0x51, 0x04][..], SPELL_MARKER].concat();
+        let tx = fixtures::payment(
+            1,
+            vec![
+                output(10_000, 1),
+                TxOut {
+                    value: Amount::from_sat(3_300),
+                    script_pubkey: ScriptBuf::from_bytes(witness_v1_marker),
+                },
+            ],
+        );
+        assert_eq!(charmed(&scan_outputs(&tx, None, None).unwrap()), [0u32; 0]);
+    }
+
+    #[test]
     fn scan_marks_exactly_the_outputs_a_verified_spell_charms() {
         let (tx, spell) = charmed_payment();
         let scan = scan_outputs(&tx, Some(&spell), Some(&fixtures::pins())).unwrap();
