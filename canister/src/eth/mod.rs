@@ -3,6 +3,7 @@
 mod address;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
+mod sign;
 mod spell;
 mod storage;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod vectors;
 use std::fmt;
 
 pub use address::{EthAddress, address_of, parse_address};
+pub use sign::{Eip1559, RecoverableSig, recoverable, spend_digest, spend_signature, tx_hash};
 pub use spell::{
     CLAIM_PROOF_LEN, EthSpell, EthUtxoRef, ICharms, SPELL_VERSION, beam_out_spell,
     check_claim_proof, claim_spell, placeholder_anchor, placeholder_spell, transact_calldata,
@@ -31,6 +33,8 @@ pub enum EthError {
     ProofLength(usize),
     ProofVk,
     ProofInvalid,
+    Signature,
+    SignatureKey,
 }
 
 impl fmt::Display for EthError {
@@ -47,6 +51,8 @@ impl fmt::Display for EthError {
             }
             Self::ProofVk => f.write_str("claim proof names another spell vk"),
             Self::ProofInvalid => f.write_str("claim proof does not verify"),
+            Self::Signature => f.write_str("not a secp256k1 r and s"),
+            Self::SignatureKey => f.write_str("signature does not recover the expected key"),
         }
     }
 }
