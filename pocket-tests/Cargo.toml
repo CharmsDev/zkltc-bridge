@@ -1,0 +1,22 @@
+[package]
+name = "zkltc-bridge-pocket-tests"
+description = "PocketIC integration tests for the zkLTC bridge canister"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101.0"
+publish = false
+
+# Standalone workspace so the root `[patch.crates-io]` wasm stubs never reach the PocketIC host build.
+[workspace]
+
+[lib]
+name = "harness"
+
+[dependencies]
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+candid = "0.10.42"
+hex = "0.4.3"
+pocket-ic = "16.1.0"
+wat = "1.264.0"
+zkltc_bridge = { path = "../canister", features = ["fixtures"] }
+
