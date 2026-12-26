@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['main']
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  canister:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --release --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target wasm32-unknown-unknown
+
+  relayer:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relayer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache-workspaces: relayer
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --release --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo test --locked
+      - run: cargo install --locked --version '=0.10.0' worker-build
+      - run: worker-build --release
+      - run: npx --yes wrangler@4.177.0 deploy --dry-run --outdir "$RUNNER_TEMP/relayer-bundle"
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+  icp:
+    runs-on: ubuntu-latest
+    env:
+      DO_NOT_TRACK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install icp-cli 1.11.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSfLO https://github.com/dfinity/icp-cli/releases/download/v1.11.0/icp-cli-x86_64-unknown-linux-gnu.tar.xz
+          echo "ff5cbb5c082dec57941d1d4d5765c7c67cc6ed5241ed843980d1ee167e866000  icp-cli-x86_64-unknown-linux-gnu.tar.xz" | sha256sum -c -
+          tar -xJf icp-cli-x86_64-unknown-linux-gnu.tar.xz
+          install -D -m 755 icp-cli-x86_64-unknown-linux-gnu/icp "$HOME/.local/bin/icp"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install ic-wasm 1.0.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://github.com/dfinity/ic-wasm/releases/download/1.0.0
+          curl -sSfLO "$base/ic-wasm-x86_64-unknown-linux-gnu.tar.xz"
+          curl -sSfLO "$base/ic-wasm-x86_64-unknown-linux-gnu.tar.xz.sha256"
+          sha256sum -c ic-wasm-x86_64-unknown-linux-gnu.tar.xz.sha256
+          tar -xJf ic-wasm-x86_64-unknown-linux-gnu.tar.xz
+          install -D -m 755 ic-wasm-x86_64-unknown-linux-gnu/ic-wasm "$HOME/.local/bin/ic-wasm"
+
+      - run: icp build
+      - run: icp network start -d
+      - run: icp deploy --yes
+
+      - name: Upgrade the bridge and check its config survives
+        run: |
+          expected='charms_proxy = "0x7f7ab9224782de7a20e89e6fc0de52ff6b48d8f0"'
+          cat > "$RUNNER_TEMP/ic.did" <<'EOF'
+          service : {
+            canister_info : (record { canister_id : principal; num_requested_changes : opt nat64 }) -> (record { total_num_changes : nat64 });
+          }
+          EOF
+          changes() {
+            icp canister call aaaaa-aa canister_info \
+              "(record { canister_id = principal \"$(icp canister status bridge --id-only)\"; num_requested_changes = null })" \
+              --candid "$RUNNER_TEMP/ic.did" \
+              --proxy "$(icp network status --json | jq -r .proxy_canister_principal)" |
+              sed -n 's/.*total_num_changes = \([0-9_]*\) : nat64.*/\1/p' | tr -d _
+          }
+          icp canister call bridge config '()' --query | grep -F "$expected"
+          before=$(changes)
+          icp deploy --yes --mode upgrade bridge
+          after=$(changes)
+          echo "canister changes: $before before upgrade, $after after"
+          test "$after" -eq "$((before + 1))"
+          icp canister call bridge config '()' --query | grep -F "$expected"
+
+      - name: Check the ui canister serves the page
+        run: curl -sSf "http://$(icp canister status ui --id-only).localhost:8000/" | grep -F "zkLTC Bridge"
+
+      - if: always()
+        run: icp network stop
