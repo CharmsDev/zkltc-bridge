@@ -1,10 +1,15 @@
 //! Ethereum addresses, Charms spells and storage, and the transactions the gas wallet signs.
 
 mod address;
+mod storage;
 
 use std::fmt;
 
 pub use address::{EthAddress, address_of, parse_address};
+pub use storage::{
+    Head, IMPLEMENTATION_SLOT, Kind, TAG_T, ZkltcToken, app_key, beam_source_slot, decode_head,
+    encode_head, head_slots, utxo_key,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EthError {
@@ -12,6 +17,7 @@ pub enum EthError {
     AddressChecksum,
     ZeroAddress,
     PublicKey,
+    MalformedHead,
 }
 
 impl fmt::Display for EthError {
@@ -21,6 +27,7 @@ impl fmt::Display for EthError {
             Self::AddressChecksum => f.write_str("mixed-case address fails its EIP-55 checksum"),
             Self::ZeroAddress => f.write_str("the zero address is not allowed"),
             Self::PublicKey => f.write_str("not a SEC1 secp256k1 public key"),
+            Self::MalformedHead => f.write_str("head record does not match the Charms layout"),
         }
     }
 }
