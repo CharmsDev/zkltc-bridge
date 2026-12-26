@@ -26,6 +26,35 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release --target wasm32-unknown-unknown
 
+  pocket-ic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache-workspaces: |
+            .
+            pocket-tests
+
+      - name: Install PocketIC server 16.1.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSfLO https://github.com/dfinity/pocketic/releases/download/16.1.0/pocket-ic-x86_64-linux.gz
+          echo "131219d90dcf9bf6f3ed8ee02d8f55504ea24a6db382f5680675b7bd6b7ed3bf  pocket-ic-x86_64-linux.gz" | sha256sum -c -
+          gunzip pocket-ic-x86_64-linux.gz
+          install -D -m 755 pocket-ic-x86_64-linux pocketic/pocket-ic
+
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p zkltc_bridge -p mock_finality_litecoin -p mock_scrolls_ethereum
+      - run: cargo fmt --check --manifest-path pocket-tests/Cargo.toml
+      - run: cargo clippy --locked --all-targets --manifest-path pocket-tests/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path pocket-tests/Cargo.toml
+        env:
+          POCKET_IC_BIN: ${{ runner.temp }}/pocketic/pocket-ic
+          ZKLTC_BRIDGE_WASM: ${{ github.workspace }}/target/wasm32-unknown-unknown/release/zkltc_bridge.wasm
+          MOCK_FINALITY_LITECOIN_WASM: ${{ github.workspace }}/target/wasm32-unknown-unknown/release/mock_finality_litecoin.wasm
+          MOCK_SCROLLS_ETHEREUM_WASM: ${{ github.workspace }}/target/wasm32-unknown-unknown/release/mock_scrolls_ethereum.wasm
+
   relayer:
     runs-on: ubuntu-latest
     defaults:
