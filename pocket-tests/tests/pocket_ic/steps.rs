@@ -305,7 +305,7 @@ impl ToLtc {
         };
         b.chain.set_head(utxo, Some(head));
         b.finalize();
-        b.call("credit_eth", (*utxo, b.chain.proofs(&head_slots(utxo))))
+        b.credit_eth(utxo, owner, b.chain.proofs(&head_slots(utxo)))
     }
 
     pub fn order(&self, b: &Bridge) -> Order {

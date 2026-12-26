@@ -59,11 +59,14 @@ type CertifyProofs = record {
   account_proof : vec blob;
   finality : blob;
 };
-type Controls = record {
+type ControlsView = record {
+  // Derived from `root_key`.
   treasury_key : opt blob;
+  root_key : opt RootKey;
   relayers : vec principal;
   // The treasury withdrawal `scriptPubKey`.
   cold : opt blob;
+  // Derived from `root_key`.
   gas_wallet_key : opt blob;
 };
 // What a credit call recorded: new deposits, new treasury UTXOs, and the orders it opened.
@@ -249,8 +252,8 @@ type Pricing = record {
   min_amount : nat64;
   total_cost : nat64;
 };
-// The fee rule a route shows for one deposit. An order that opens before `expires_at` uses
-// `inputs`.
+// The fee rule a route shows for one deposit at the current fee inputs. It binds nothing: an
+// order prices with the inputs current when it opens. `expires_at` is when to ask again.
 type Quote = record {
   pricing : Pricing;
   inputs : FeeInputs;
@@ -265,9 +268,11 @@ type Result_5 = variant { Ok; Err : Error };
 type Result_6 = variant { Ok : EthState; Err : Error };
 type Result_7 = variant { Ok : nat64; Err : Error };
 type Result_8 = variant { Ok : blob; Err : Error };
+// The canister's threshold key at the empty derivation path and its chain code, as
+// `ecdsa_public_key` returns them. Every key the canister uses derives from it.
+type RootKey = record { public_key : blob; chain_code : blob };
 type Route = record {
   dest : Destination;
-  quote : opt Quote;
   deposit : Destination;
   // The key behind `deposit`.
   deposit_key : blob;
@@ -277,6 +282,8 @@ type RouteView = record {
   destination : text;
   deposit_address : text;
   route : Route;
+  // One deposit's fee at the current inputs, while they are fresh.
+  quote : opt Quote;
 };
 // A step starts with the default budget, and a controller reset restores it.
 type SignBudget = record { last_signed_at : nat64; variants : nat8 };
@@ -342,9 +349,9 @@ service : (InitArgs) -> {
   cancel_eth : (nat64) -> (Result);
   certify_beam_out : (nat64, opt CertifyProofs) -> (Result_1);
   config : () -> (InitArgs) query;
-  controls : () -> (Controls) query;
-  credit_eth : (EthUtxoRef, EthProofs) -> (Result_2);
-  credit_ltc : (FinalityProof, opt blob) -> (Result_2);
+  controls : () -> (ControlsView) query;
+  credit_eth : (EthUtxoRef, EthProofs, opt text) -> (Result_2);
+  credit_ltc : (FinalityProof, opt blob, vec text) -> (Result_2);
   eth_state : () -> (EthStateView) query;
   fee_state : () -> (FeeState) query;
   gas_ledger : (nat64, nat64) -> (vec GasEntry) query;

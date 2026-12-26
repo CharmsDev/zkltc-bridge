@@ -376,6 +376,7 @@ fn only_charmless_outputs_to_a_deposit_address_credit() {
         &b.host,
         finality_proof(&tx),
         Some(spell),
+        b.destinations(&tx),
     ))
     .unwrap();
     assert_eq!(credited.deposits, [DepositId::Ltc(outpoint(&tx, 2))]);

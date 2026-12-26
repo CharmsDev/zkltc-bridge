@@ -20,7 +20,7 @@ use zkltc_bridge::{
     light::EthProofs,
     ltc::{self, LockRules, UnlockRules, fixtures as ltc_fx},
     model::{
-        DepositAddress, DepositId, EthState, LtcOutPoint, Order, OrderId, PublicKey, Step,
+        DepositAddress, DepositId, EthState, LtcOutPoint, Order, OrderId, PublicKey, RouteId, Step,
         ToEthStep,
     },
     orders::{Credited, Error, SignedEth},
@@ -150,7 +150,7 @@ fn ethereum_state_is_read_only_under_the_pinned_implementation() {
         b.call("prove_eth", (to_eth.id, proofs))
     };
     let credit = |b: &Bridge, proofs: EthProofs| -> Result<Credited, Error> {
-        b.call("credit_eth", (deposit, proofs))
+        b.credit_eth(&deposit, owner, proofs)
     };
 
     b.chain.set_word(eth::IMPLEMENTATION_SLOT, word([0xc2; 20]));
@@ -485,13 +485,21 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
         &b,
         s,
         "credit_ltc",
-        (finality_proof(&unpaid), None::<Vec<u8>>),
+        (
+            finality_proof(&unpaid),
+            None::<Vec<u8>>,
+            vec![relay::user().to_string()],
+        ),
     );
     unauthorized::<Credited>(
         &b,
         s,
         "credit_eth",
-        (to_ltc.deposit, b.chain.proofs(&head_slots(&to_ltc.deposit))),
+        (
+            to_ltc.deposit,
+            b.chain.proofs(&head_slots(&to_ltc.deposit)),
+            b.hint(&to_ltc.route.route.deposit),
+        ),
     );
     unauthorized::<Vec<OrderId>>(&b, s, "open_order", (to_eth.route.id,));
     for id in [to_eth.id, to_ltc.id] {
@@ -566,10 +574,14 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
         "rejected calls spent {spent} cycles"
     );
 
+    let routes: Vec<RouteView> = b.query("routes", (None::<RouteId>, 100u64));
+    let logged = b.audit_log();
     let dest = EthAddress::new([0x99; 20]).expect("nonzero").to_string();
     let route = b.open_route(DestinationArg::Ethereum(dest));
+    assert_eq!(b.query::<Option<RouteView>>("route", (route.id,)), None);
     assert_eq!(
-        b.query::<Option<RouteView>>("route", (route.id,)),
-        Some(route)
+        b.query::<Vec<RouteView>>("routes", (None::<RouteId>, 100u64)),
+        routes
     );
+    assert_eq!(b.audit_log(), logged);
 }

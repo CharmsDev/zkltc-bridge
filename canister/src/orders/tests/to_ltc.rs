@@ -47,7 +47,7 @@ fn plain_head(owner: EthAddress, utxo: &EthUtxoRef, amount: u64) -> Head {
 }
 
 fn credit(b: &Bridge, utxo: &EthUtxoRef) -> Result<Credited, Error> {
-    engine::credit_eth(&b.host, *utxo, b.chain.proofs(&head_slots(utxo)))
+    b.credit_eth(utxo, b.chain.proofs(&head_slots(utxo)))
 }
 
 /// Finalizes `head` for `[seed; 32]:0` and credits it.
@@ -358,17 +358,50 @@ fn eth_deposits_are_plain_zkltc_that_a_proof_shows_a_deposit_address_owns() {
     b.chain
         .set_head(&other, Some(plain_head(owner, &other, GROSS)));
     assert!(matches!(
-        engine::credit_eth(&b.host, other, unfinalized),
+        b.credit_eth(&other, unfinalized),
         Err(Error::Rejected(_))
     ));
     assert!(matches!(
-        engine::credit_eth(&b.host, other, b.chain.proofs(&[])),
+        b.credit_eth(&other, b.chain.proofs(&[])),
         Err(Error::Rejected(_))
     ));
     assert_eq!(state::deposit(&DepositId::Eth(other)), None);
 
     assert_eq!(state::deposit(&DepositId::Eth(utxo)).unwrap().amount, GROSS);
     assert_eq!(credit(&b, &utxo).unwrap(), Credited::default());
+}
+
+#[test]
+fn an_eth_deposit_credits_only_with_its_owners_destination() {
+    let mut b = Bridge::new();
+    let route = route_to_payout(&b);
+    let utxo = EthUtxoRef {
+        tx_id: [0xe1; 32],
+        index: 0,
+    };
+    b.chain
+        .set_head(&utxo, Some(plain_head(deposit_owner(&route), &utxo, GROSS)));
+    b.chain.finalize();
+    let credit = |destination| {
+        block_on(engine::credit_eth(
+            &b.host,
+            utxo,
+            b.chain.proofs(&head_slots(&utxo)),
+            destination,
+        ))
+    };
+    assert!(matches!(credit(None), Err(Error::Rejected(_))));
+    assert!(matches!(
+        credit(Some(treasury_script())),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(state::route(&route.dest.route_id()), None);
+
+    assert_eq!(
+        credit(Some(payout_script())).unwrap().deposits,
+        [DepositId::Eth(utxo)]
+    );
+    assert_eq!(state::route(&route.dest.route_id()), Some(route));
 }
 
 #[test]
@@ -383,7 +416,7 @@ fn eth_deposits_credit_only_from_proofs_of_the_pinned_implementation() {
         .set_head(&utxo, Some(plain_head(deposit_owner(&route), &utxo, GROSS)));
     b.chain.finalize();
     assert!(matches!(
-        engine::credit_eth(&b.host, utxo, b.chain.bare_proofs(&head_slots(&utxo))),
+        b.credit_eth(&utxo, b.chain.bare_proofs(&head_slots(&utxo))),
         Err(Error::Paused(_))
     ));
     b.chain.set_implementation([0xc2; 20]);
