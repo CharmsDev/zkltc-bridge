@@ -1,12 +1,16 @@
-// The bridge configuration in Candid form: the install argument and the `config` reply.
+// The bridge configuration in Candid form: the install argument and the `config` reply. Fields
+// added after the first release are `opt`, so install arguments written before them still decode.
 type InitArgs = record {
   ecdsa_key_name : text;
   scrolls_ethereum : principal;
+  implementation : opt text;
   litecoin_network : LitecoinNetwork;
   charms_proxy : text;
   zkltc_identity : opt blob;
   finality_litecoin : principal;
+  spell_vk : opt blob;
   ethereum_chain_id : nat64;
+  v16_falcon_pubkey : opt blob;
   zkltc_vk : blob;
 };
 type LitecoinNetwork = variant { Mainnet; Regtest; Testnet };

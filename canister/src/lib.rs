@@ -12,19 +12,21 @@ pub mod selection;
 
 use ic_cdk::{init, post_upgrade, query};
 
-use crate::config::{Config, InitArgs};
+use crate::config::{Config, InitArgs, UpgradeArgs};
 
 #[init]
 fn init(args: InitArgs) {
     let config = Config::try_from(args)
         .unwrap_or_else(|err| ic_cdk::trap(format!("invalid init args: {err}")));
-    config::set(config);
+    config::install(config);
 }
 
 #[post_upgrade]
-fn post_upgrade() {
-    // Decode the stored config now so an unreadable one rolls the upgrade back.
-    config();
+fn post_upgrade(args: Option<UpgradeArgs>) {
+    // Runs even without args: it decodes the stored config, so an unreadable one rolls the
+    // upgrade back.
+    config::upgrade(args.unwrap_or_default())
+        .unwrap_or_else(|err| ic_cdk::trap(format!("invalid upgrade args: {err}")));
 }
 
 #[query]
@@ -46,9 +48,40 @@ ic_cdk::export_candid!();
 mod tests {
     use std::path::Path;
 
-    use candid_parser::utils::{CandidSource, service_equal};
+    use candid::Decode;
+    use candid_parser::{
+        parse_idl_args,
+        utils::{CandidSource, instantiate_candid, service_equal},
+    };
 
     use super::*;
+
+    #[test]
+    fn icp_yaml_init_args_install() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (init_types, (env, _)) =
+            instantiate_candid(CandidSource::File(&manifest_dir.join("zkltc_bridge.did"))).unwrap();
+        let icp_yaml = std::fs::read_to_string(manifest_dir.join("../icp.yaml")).unwrap();
+        let blocks: Vec<&str> = icp_yaml
+            .match_indices("(record {")
+            .map(|(start, _)| &icp_yaml[start..start + icp_yaml[start..].find("})").unwrap() + 2])
+            .collect();
+        assert_eq!(
+            blocks.len(),
+            2,
+            "init args for the local and ic environments"
+        );
+        for text in blocks {
+            let bytes = parse_idl_args(text)
+                .unwrap()
+                .annotate_types(true, &env, &init_types)
+                .unwrap()
+                .to_bytes_with_types(&env, &init_types)
+                .unwrap();
+            let args = Decode!(&bytes, InitArgs).unwrap();
+            Config::try_from(args).unwrap_or_else(|err| panic!("{err}:\n{text}"));
+        }
+    }
 
     #[test]
     fn committed_candid_matches_interface() {
