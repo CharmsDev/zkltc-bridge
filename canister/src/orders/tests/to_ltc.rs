@@ -1,5 +1,5 @@
 use bitcoin::{
-    Amount, OutPoint, Transaction, Txid,
+    Amount, OutPoint, Sequence, Transaction, Txid,
     consensus::{deserialize, serialize},
     hashes::Hash,
 };
@@ -527,6 +527,24 @@ fn unlock_pays_only_the_route_destination() {
         Err(Error::Rejected(_))
     ));
     assert_eq!(b.signed_digests().len(), signed);
+}
+
+#[test]
+fn unlock_inputs_must_signal_replacement() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_unlock(&mut b);
+    let rules = unlock_rules(&b, id, UNLOCK_FEERATE);
+    let (scroll_txs, scrolls) = scrolls(0xa1, &[60_000_000, 50_000_000]);
+    let (mut tx, spell) = ltc_fx::unlock_tx(&rules, &scrolls, ltc_fx::UNLOCK_MINER_FEE);
+    tx.input[2].sequence = Sequence::MAX;
+    let signed = b.signed_digests().len();
+    assert!(matches!(
+        sign_unlock(&b, id, &tx, &spell, &scroll_txs),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(b.signed_digests().len(), signed);
+    tx.input[2].sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
+    sign_unlock(&b, id, &tx, &spell, &scroll_txs).unwrap();
 }
 
 #[test]

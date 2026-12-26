@@ -186,7 +186,7 @@ The canister controllers can upgrade the code, so they can do anything the code 
 
 The canister computes every digest it signs. It never signs a digest that the relayer supplies.
 
-- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`.
+- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
 - Ethereum: the EIP-1559 signing hash and the EIP-712 `Spend(txId)` digest. It normalizes `s` to low-S and picks the recovery id `v` that recovers the address of the cached public key. The proxy checks `Spend` with OpenZeppelin 5.7.0 `SignatureChecker`, whose `ECDSA` accepts only 65-byte `(r, s, v)` signatures with low `s`.
 - Re-signing is bounded. One order step signs at most 8 variants, at least 10 minutes apart. Each new variant must change its scroll inputs or raise its fee rate. Past the cap, the step waits until a controller resets its count, and the audit log records the reset. Cancels have their own bound.
 

@@ -308,10 +308,7 @@ fn check_header(tx: &Transaction) -> Result<(), LtcError> {
         return Err(LtcError::LockTime);
     }
     for (index, input) in tx.input.iter().enumerate() {
-        if !matches!(
-            input.sequence,
-            Sequence::ENABLE_RBF_NO_LOCKTIME | Sequence::MAX
-        ) {
+        if input.sequence != Sequence::ENABLE_RBF_NO_LOCKTIME {
             return Err(LtcError::Sequence(index));
         }
         if !input.script_sig.is_empty() {
@@ -493,11 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_final_sequences() {
-        assert!(lock_with(|_, tx, _| tx.input[1].sequence = Sequence::MAX).is_ok());
-    }
-
-    #[test]
     fn rejects_another_version() {
         assert_eq!(
             lock_with(|_, tx, _| tx.version = Version::ONE),
@@ -515,7 +507,11 @@ mod tests {
 
     #[test]
     fn rejects_other_sequences() {
-        for sequence in [Sequence::ENABLE_LOCKTIME_NO_RBF, Sequence::ZERO] {
+        for sequence in [
+            Sequence::MAX,
+            Sequence::ENABLE_LOCKTIME_NO_RBF,
+            Sequence::ZERO,
+        ] {
             assert_eq!(
                 lock_with(|_, tx, _| tx.input[1].sequence = sequence),
                 Err(LtcError::Sequence(1))

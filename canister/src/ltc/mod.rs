@@ -152,9 +152,7 @@ impl fmt::Display for LtcError {
             Self::Spell(err) => write!(f, "spell does not verify: {err}"),
             Self::TxVersion => f.write_str("transaction version must be 2"),
             Self::LockTime => f.write_str("transaction locktime must be 0"),
-            Self::Sequence(index) => {
-                write!(f, "input {index} sequence must be 0xfffffffd or 0xffffffff")
-            }
+            Self::Sequence(index) => write!(f, "input {index} sequence must be 0xfffffffd"),
             Self::ScriptSig(index) => write!(f, "input {index} must have an empty scriptSig"),
             Self::Inputs => f.write_str("inputs are not exactly the expected outpoints, each once"),
             Self::OutputCount(count) => write!(f, "transaction has {count} outputs"),

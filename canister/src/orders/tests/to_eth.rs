@@ -595,6 +595,21 @@ fn lock_spell_must_verify_and_beam_to_the_placeholder() {
 }
 
 #[test]
+fn lock_inputs_must_signal_replacement() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);
+    let (mut tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    tx.input[1].sequence = Sequence::MAX;
+    assert!(matches!(
+        sign_lock(&b, id, &tx, &spell),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(b.signed_digests().len(), 1);
+    tx.input[1].sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
+    sign_lock(&b, id, &tx, &spell).unwrap();
+}
+
+#[test]
 fn locks_pause_without_a_fresh_proof_of_the_pinned_implementation() {
     let mut b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000, 45_000_000]);
@@ -859,8 +874,9 @@ fn lock_variants_raise_the_rate_within_the_budget() {
         sign_lock(&b, id, &lower, &spell),
         Err(Error::Rejected(_))
     ));
-    let (mut same, spell) = lock(2_000);
-    same.input[0].sequence = Sequence::MAX;
+    let (mut same, _) = lock(2_000);
+    same.output[1].script_pubkey = ltc_fx::scroll_script(0x5d);
+    let spell = ltc_fx::seal(&mut same, &ltc_fx::lock_spell(&rules));
     assert!(matches!(
         sign_lock(&b, id, &same, &spell),
         Err(Error::Rejected(why)) if why.contains("raise the fee rate")
