@@ -121,13 +121,16 @@ jobs:
               --proxy "$(icp network status --json | jq -r .proxy_canister_principal)" |
               sed -n 's/.*total_num_changes = \([0-9_]*\) : nat64.*/\1/p' | tr -d _
           }
-          icp canister call bridge config '()' --query | grep -F "$expected"
+          config_before=$(icp canister call bridge config '()' --query)
+          echo "$config_before" | grep -F "$expected"
           before=$(changes)
           icp deploy --yes --mode upgrade bridge
           after=$(changes)
           echo "canister changes: $before before upgrade, $after after"
           test "$after" -eq "$((before + 1))"
-          icp canister call bridge config '()' --query | grep -F "$expected"
+          config_after=$(icp canister call bridge config '()' --query)
+          echo "$config_after"
+          test "$config_after" = "$config_before"
 
       - name: Check the ui canister serves the page
         run: curl -sSf "http://$(icp canister status ui --id-only).localhost:8000/" | grep -F "zkLTC Bridge"
