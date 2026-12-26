@@ -132,8 +132,8 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     );
 }
 
+/// The key's signing queue holds 20 requests, and a lock signs `SIGN_BATCH` inputs at a time.
 #[test]
-#[ignore = "sign_lock requests every input's signature at once, and the key's queue holds 20"]
 fn an_order_of_32_deposits_locks() {
     let mut b = Bridge::start();
     let flow = ToEth::open(&b, 0xd1, &[30_000_000; MAX_ORDER_DEPOSITS]);

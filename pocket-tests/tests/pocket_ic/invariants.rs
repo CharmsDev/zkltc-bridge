@@ -363,9 +363,14 @@ fn a_lost_or_failed_signature_retries_the_recorded_digest() {
             value: Amount::from_sat(*value),
             script_pubkey: script.clone(),
         };
+        let input = variant.inputs[index];
         assert_eq!(
-            variant.digests[index],
-            (index as u32, ltc_fx::bip143_sighash(&lock, index, &prevout))
+            (input.index, input.digest, input.signature),
+            (
+                index as u32,
+                ltc_fx::bip143_sighash(&lock, index, &prevout),
+                None
+            )
         );
         verify::p2wpkh_input(&lock, index, *value, &flow.route.route.deposit_key);
     }

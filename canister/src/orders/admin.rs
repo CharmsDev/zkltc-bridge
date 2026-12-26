@@ -1,10 +1,9 @@
 use bitcoin::{OutPoint, Script, consensus, hashes::Hash};
 use candid::Principal;
-use futures::future::join_all;
 
 use super::{
     Error, Guard, Host, Lock, Wallet, audit, current_inputs, load_order, rejected,
-    require_controller, require_relayer, sign_digest, treasury_script, wallet_key,
+    require_controller, require_relayer, sign_batches, treasury_script, wallet_key,
 };
 use crate::{
     audit::AuditEvent,
@@ -165,16 +164,15 @@ pub async fn withdraw_treasury(
         feerate,
     )
     .map_err(rejected)?;
-    let path = DerivationPath::treasury();
-    let signatures = join_all(
-        variant
-            .signed_inputs
-            .iter()
-            .map(|input| sign_digest(host, None, &path, input.sighash)),
-    )
-    .await;
+    let digests: Vec<[u8; 32]> = variant
+        .signed_inputs
+        .iter()
+        .map(|input| input.sighash)
+        .collect();
+    let signatures =
+        sign_batches(host, None, &DerivationPath::treasury(), &digests, |_| {}).await?;
     for (input, signature) in variant.signed_inputs.iter().zip(signatures) {
-        ltc::set_p2wpkh_witness(&mut tx, input.index, &signature?, &key.0).map_err(rejected)?;
+        ltc::set_p2wpkh_witness(&mut tx, input.index, &signature, &key.0).map_err(rejected)?;
     }
     outpoints
         .iter()

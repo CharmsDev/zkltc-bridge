@@ -1,3 +1,5 @@
+use std::pin::pin;
+
 use bitcoin::{
     Amount, OutPoint, Sequence, Transaction, Txid,
     consensus::{deserialize, serialize},
@@ -1404,6 +1406,59 @@ fn an_interrupted_lock_signs_its_recorded_digests_again() {
     for (index, (_, value, script)) in rules.deposits.iter().enumerate() {
         ltc_fx::verify_p2wpkh_input(&lock, index, &pay(*value, script)).unwrap();
     }
+    assert_eq!(b.order(id).signs.variants, 1);
+}
+
+#[test]
+fn a_lock_requests_at_most_one_batch_of_signatures_at_once() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[10_000_000; 12]);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 9_800);
+    let before = b.signed_digests().len();
+    b.host.pause_signer.set(true);
+    let mut first = pin!(engine::sign_lock(&b.host, id, serialize(&tx), spell));
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert_eq!(b.signed_digests().len() - before, engine::SIGN_BATCH);
+}
+
+#[test]
+fn a_lock_keeps_each_batch_of_signatures_and_a_retry_signs_only_the_rest() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[10_000_000; 12]);
+    let rules = lock_rules(&b, id, LOCK_FEERATE);
+    let (tx, spell) = ltc_fx::lock_tx(&rules, 9_800);
+    let before = b.signed_digests().len();
+    b.host.signatures_left.set(Some(10));
+    assert!(matches!(
+        sign_lock(&b, id, &tx, &spell),
+        Err(Error::Call(_))
+    ));
+    assert_eq!(b.signed_digests().len(), before + 12);
+    let Step::ToEth(ToEthStep::Lock { variants, .. }) = b.order(id).step else {
+        panic!("the order is at {}", b.order(id).step.name());
+    };
+    let [variant] = &variants[..] else {
+        panic!("one lock variant: {variants:?}");
+    };
+    let kept: Vec<bool> = variant
+        .inputs
+        .iter()
+        .map(|input| input.signature.is_some())
+        .collect();
+    assert_eq!(kept, [[true; 10].as_slice(), &[false; 2]].concat());
+    assert_eq!(variant.raw, None);
+
+    b.host.signatures_left.set(None);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    assert_eq!(
+        b.signed_digests()[before + 12..],
+        [variant.inputs[10].digest, variant.inputs[11].digest]
+    );
+    for (index, (_, value, script)) in rules.deposits.iter().enumerate() {
+        ltc_fx::verify_p2wpkh_input(&lock, index, &pay(*value, script)).unwrap();
+    }
+    assert_eq!(sign_lock(&b, id, &tx, &spell).unwrap(), lock);
+    assert_eq!(b.signed_digests().len(), before + 14);
     assert_eq!(b.order(id).signs.variants, 1);
 }
 

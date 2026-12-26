@@ -9,7 +9,7 @@ use zkltc_bridge::{
         fixtures::{self as light_fx, Attestation, FULU_START_SLOT, SLOTS_PER_PERIOD},
     },
     model::LtcOutPoint,
-    orders::Error,
+    orders::{Error, SIGN_BATCH},
 };
 
 use crate::{
@@ -25,9 +25,6 @@ const ORDERS: usize = 100;
 const TREASURY_OUTPUTS_PER_TX: usize = 1_000;
 const DUST_OUTPUTS: usize = 1_000;
 const LOCK_MINER_FEE: u64 = 2_500;
-/// The most `sign_with_ecdsa` requests a key's queue holds once its pre-signatures run out, in
-/// PocketIC and for mainnet's `key_1`. A lock signs every input at once, so it can have no more.
-const SIGNING_QUEUE: usize = 20;
 
 fn report(what: &str, instructions: u64, limit: u64) {
     eprintln!(
@@ -121,7 +118,7 @@ fn heavy_calls_stay_under_half_their_instruction_limits() {
             .all(|view| view.deposits.len() == ORDER_DEPOSITS)
     );
 
-    for (seed, inputs) in [(0x40, SIGNING_QUEUE / 2), (0x41, SIGNING_QUEUE)] {
+    for (seed, inputs) in [(0x40, SIGN_BATCH), (0x41, ORDER_DEPOSITS)] {
         let flow = ToEth::open(&b, seed, &vec![30_000_000; inputs]);
         flow.sign_placeholder(&b);
         report_update(&b, "sign_eth for the placeholder");

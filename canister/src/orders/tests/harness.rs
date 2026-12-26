@@ -98,6 +98,8 @@ pub struct FakeHost {
     pub beam_final: Cell<bool>,
     pub signer_up: Cell<bool>,
     pub pause_signer: Cell<bool>,
+    /// When set, how many more signatures the signer returns before it fails every request.
+    pub signatures_left: Cell<Option<usize>>,
     /// Every digest the signer was asked for, with its key.
     pub signed: RefCell<Vec<(DerivationPath, [u8; 32])>>,
     /// Digests the signer was asked for before `SignRequested` was the newest audit entry.
@@ -143,6 +145,11 @@ impl Host for FakeHost {
         }
         if !self.signer_up.get() {
             return Err(CallError::Call("the signer is down".to_string()));
+        }
+        match self.signatures_left.get() {
+            Some(0) => return Err(CallError::Call("the signing queue is full".to_string())),
+            Some(left) => self.signatures_left.set(Some(left - 1)),
+            None => {}
         }
         Ok(ltc_fx::sign(&secret(path), digest))
     }
@@ -481,6 +488,7 @@ impl Bridge {
             beam_final: Cell::new(true),
             signer_up: Cell::new(true),
             pause_signer: Cell::new(false),
+            signatures_left: Cell::new(None),
             signed: RefCell::default(),
             unannounced: RefCell::default(),
             certified: RefCell::default(),

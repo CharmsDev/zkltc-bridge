@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
 
 use bitcoin::{OutPoint, ScriptBuf, Transaction, consensus, hashes::Hash};
-use futures::future::join_all;
 
 use super::{
     Error, Guard, Host, Lock, MAX_SCROLL_INPUTS, Wallet, apps, audit, charge, claim_cost,
     current_inputs, deposit_path, load_order, load_route, pins, rejected,
-    require_fresh_implementation, require_relayer, sign_digest, step_advanced, token,
+    require_fresh_implementation, require_relayer, sign_batches, step_advanced, token,
     treasury_script, waiting, wallet_key, wrong_step,
 };
 use crate::{
@@ -16,9 +15,9 @@ use crate::{
     fees::BEAM_DUST,
     ltc::{self, LockRules, LtcVariant, UnlockRules, ZkltcApps},
     model::{
-        DepositAddress, DepositId, DepositState, Destination, EthFinal, LtcFinal, LtcOutPoint,
-        LtcSigned, LtcUtxo, Order, OrderId, PublicKey, Route, Step, ToEthStep, ToLtcStep,
-        UtxoState,
+        DepositAddress, DepositId, DepositState, Destination, EthFinal, LtcFinal, LtcInputSig,
+        LtcOutPoint, LtcSignature, LtcSigned, LtcUtxo, Order, OrderId, PublicKey, Route, Step,
+        ToEthStep, ToLtcStep, UtxoState,
     },
     state,
 };
@@ -138,16 +137,19 @@ fn record_variant(
     variant: &LtcVariant,
     dust: u64,
     now: u64,
-) -> Vec<(u32, [u8; 32])> {
-    let digests: Vec<(u32, [u8; 32])> = variant
-        .signed_inputs
-        .iter()
-        .map(|input| (input.index as u32, input.sighash))
-        .collect();
+) {
     let signed = LtcSigned {
         txid,
         raw: None,
-        digests: digests.clone(),
+        inputs: variant
+            .signed_inputs
+            .iter()
+            .map(|input| LtcInputSig {
+                index: input.index as u32,
+                digest: input.sighash,
+                signature: None,
+            })
+            .collect(),
         miner_fee: variant.miner_fee,
         vsize_bound: variant.vsize_bound,
         scroll_inputs: variant
@@ -169,31 +171,61 @@ fn record_variant(
     charge(&mut fee_state, &before, &order.authorized);
     state::set_fee_state(fee_state);
     state::put_order(id, order.clone());
-    digests
 }
 
-/// Signs every digest with the key at `path` and puts each signature in its input's witness.
-async fn sign_inputs(
+/// The inputs of the step's recorded variant `txid`.
+fn recorded_inputs(id: OrderId, txid: [u8; 32]) -> Result<Vec<LtcInputSig>, Error> {
+    variants(&load_order(id)?.step)
+        .and_then(|variants| variants.iter().find(|variant| variant.txid == txid))
+        .map(|variant| variant.inputs.clone())
+        .ok_or_else(|| Error::NotFound(format!("variant {}", hex::encode(txid))))
+}
+
+/// Signs the inputs of the recorded variant `txid` that have no signature yet, keeping each
+/// batch's signatures as it returns, so a retry signs only what is still missing. Once every
+/// input has a signature, puts each in its witness and records the variant's `raw`.
+async fn sign_variant(
     host: &impl Host,
     id: OrderId,
+    txid: [u8; 32],
     tx: &mut Transaction,
-    digests: &[(u32, [u8; 32])],
     path: &DerivationPath,
     key: &PublicKey,
 ) -> Result<Vec<u8>, Error> {
-    let signatures = join_all(
-        digests
-            .iter()
-            .map(|(_, digest)| sign_digest(host, Some(id), path, *digest)),
-    )
-    .await;
-    for ((index, _), signature) in digests.iter().zip(signatures) {
-        ltc::set_p2wpkh_witness(tx, *index as usize, &signature?, &key.0).map_err(rejected)?;
+    let missing: Vec<[u8; 32]> = recorded_inputs(id, txid)?
+        .iter()
+        .filter(|input| input.signature.is_none())
+        .map(|input| input.digest)
+        .collect();
+    sign_batches(host, Some(id), path, &missing, |returned| {
+        keep_signatures(id, txid, returned)
+    })
+    .await?;
+    for input in recorded_inputs(id, txid)? {
+        let LtcSignature(signature) = input
+            .signature
+            .ok_or_else(|| Error::NotFound(format!("the signature of input {}", input.index)))?;
+        ltc::set_p2wpkh_witness(tx, input.index as usize, &signature, &key.0).map_err(rejected)?;
     }
-    Ok(consensus::serialize(tx))
+    let raw = consensus::serialize(tx);
+    update_variant(id, txid, |variant| variant.raw = Some(raw.clone()));
+    Ok(raw)
 }
 
-fn commit_raw(id: OrderId, txid: [u8; 32], raw: &[u8]) {
+fn keep_signatures(id: OrderId, txid: [u8; 32], returned: &[([u8; 32], [u8; 64])]) {
+    update_variant(id, txid, |variant| {
+        for input in &mut variant.inputs {
+            if let Some((_, signature)) =
+                returned.iter().find(|(digest, _)| *digest == input.digest)
+            {
+                input.signature = Some(LtcSignature(*signature));
+            }
+        }
+    });
+}
+
+/// Reloads the order and applies `update` to its recorded variant `txid`.
+fn update_variant(id: OrderId, txid: [u8; 32], update: impl FnOnce(&mut LtcSigned)) {
     let Some(mut order) = state::order(id) else {
         return;
     };
@@ -202,13 +234,13 @@ fn commit_raw(id: OrderId, txid: [u8; 32], raw: &[u8]) {
     else {
         return;
     };
-    variant.raw = Some(raw.to_vec());
+    update(variant);
     state::put_order(id, order);
 }
 
 /// Signs the lock `tx` with its off-chain `spell`. A transaction the step already recorded signs
-/// its recorded digests again; a new one must pass `check_lock`, raise the fee rate, and fit the
-/// sign budget.
+/// the recorded inputs that still lack a signature; a new one must pass `check_lock`, raise the
+/// fee rate, and fit the sign budget.
 pub async fn sign_lock(
     host: &impl Host,
     id: OrderId,
@@ -227,9 +259,9 @@ pub async fn sign_lock(
     require_fresh_implementation(host.now())?;
     let mut tx = ltc::decode_tx(&tx).map_err(rejected)?;
     let txid = tx.compute_txid().to_byte_array();
-    let digests = match recorded.iter().find(|variant| variant.txid == txid) {
+    match recorded.iter().find(|variant| variant.txid == txid) {
         Some(LtcSigned { raw: Some(raw), .. }) => return Ok(raw.clone()),
-        Some(variant) => variant.digests.clone(),
+        Some(_) => {}
         None => {
             let now = host.now();
             let fee_state = state::fee_state();
@@ -253,13 +285,11 @@ pub async fn sign_lock(
                 ));
             }
             order.signs.admit(now).map_err(waiting)?;
-            record_variant(id, &mut order, txid, &variant, rules.dust, now)
+            record_variant(id, &mut order, txid, &variant, rules.dust, now);
         }
-    };
+    }
     let path = deposit_path(&route.dest);
-    let raw = sign_inputs(host, id, &mut tx, &digests, &path, &route.deposit_key).await?;
-    commit_raw(id, txid, &raw);
-    Ok(raw)
+    sign_variant(host, id, txid, &mut tx, &path, &route.deposit_key).await
 }
 
 /// Signs the unlock `tx` with its off-chain `spell` and the transactions that created its scroll
@@ -285,9 +315,9 @@ pub async fn sign_unlock(
     };
     let mut tx = ltc::decode_tx(&tx).map_err(rejected)?;
     let txid = tx.compute_txid().to_byte_array();
-    let digests = match recorded.iter().find(|variant| variant.txid == txid) {
+    match recorded.iter().find(|variant| variant.txid == txid) {
         Some(LtcSigned { raw: Some(raw), .. }) => return Ok(raw.clone()),
-        Some(variant) => variant.digests.clone(),
+        Some(_) => {}
         None => {
             let now = host.now();
             let anchor_value = state::treasury_utxo(&anchor)
@@ -325,20 +355,18 @@ pub async fn sign_unlock(
             }
             order.signs.admit(now).map_err(waiting)?;
             let dust = order.authorized.dust;
-            record_variant(id, &mut order, txid, &variant, dust, now)
+            record_variant(id, &mut order, txid, &variant, dust, now);
         }
-    };
-    let raw = sign_inputs(
+    }
+    sign_variant(
         host,
         id,
+        txid,
         &mut tx,
-        &digests,
         &DerivationPath::treasury(),
         &treasury,
     )
-    .await?;
-    commit_raw(id, txid, &raw);
-    Ok(raw)
+    .await
 }
 
 /// Credits output `vout` of a final transaction to the treasury when it pays the treasury and is

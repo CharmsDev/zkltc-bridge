@@ -194,19 +194,21 @@ type InitArgs = record {
 };
 // A Litecoin transaction `finality_litecoin` certified final.
 type LtcFinal = record { signature : blob; txid : blob; block_height : nat64 };
+// An input the canister signs: its index, its BIP-143 digest, and the threshold signature over
+// that digest once the signer returns it.
+type LtcInputSig = record { signature : opt blob; digest : blob; index : nat32 };
 // A Litecoin outpoint with its txid in internal byte order.
 type LtcOutPoint = record { txid : blob; vout : nat32 };
-// One signed variant of a Litecoin transaction. `raw` is `None` while the threshold signatures
-// for `digests` are outstanding.
+// One signed variant of a Litecoin transaction. `raw` is `None` until every input in `inputs`
+// has its threshold signature.
 type LtcSigned = record {
   raw : opt blob;
   txid : blob;
   signed_at : nat64;
+  inputs : vec LtcInputSig;
   miner_fee : nat64;
   vsize_bound : nat64;
   scroll_inputs : vec LtcOutPoint;
-  // Each signed input's index and BIP-143 digest.
-  digests : vec record { nat32; blob };
 };
 // A treasury UTXO.
 type LtcUtxo = record { value : nat64; state : UtxoState };

@@ -422,6 +422,41 @@ fn withdrawal_sweeps_available_treasury_utxos_to_the_cold_address() {
 }
 
 #[test]
+fn a_withdrawal_signs_in_batches_and_spends_nothing_until_every_input_signs() {
+    let b = Bridge::new();
+    let funding = payment(0xa0, &treasury_script(), &[100_000; 12]);
+    b.credit_ltc(&funding).unwrap();
+    b.as_controller(|host| engine::set_cold_address(host, cold_address().1))
+        .unwrap();
+    let outpoints: Vec<LtcOutPoint> = (0..12).map(|vout| outpoint(&funding, vout)).collect();
+
+    b.host.pause_signer.set(true);
+    b.host.caller.set(controller());
+    let mut paused = Box::pin(engine::withdraw_treasury(&b.host, outpoints.clone()));
+    assert!(poll_once(paused.as_mut()).is_pending());
+    drop(paused);
+    b.host.caller.set(relayer());
+    b.host.pause_signer.set(false);
+    assert_eq!(b.signed_digests().len(), engine::SIGN_BATCH);
+
+    b.host.signatures_left.set(Some(10));
+    assert!(matches!(withdraw(&b, &outpoints), Err(Error::Call(_))));
+    for outpoint in &outpoints {
+        assert_eq!(
+            state::treasury_utxo(outpoint).unwrap().state,
+            UtxoState::Available
+        );
+    }
+
+    b.host.signatures_left.set(None);
+    let tx: Transaction = deserialize(&withdraw(&b, &outpoints).unwrap()).unwrap();
+    assert_eq!(b.signed_digests().len(), engine::SIGN_BATCH + 12 + 12);
+    for index in 0..12 {
+        ltc_fx::verify_p2wpkh_input(&tx, index, &pay(100_000, &treasury_script())).unwrap();
+    }
+}
+
+#[test]
 fn withdrawal_spends_only_distinct_available_utxos_to_a_set_cold_address() {
     let b = Bridge::new();
     let funding = payment(0xa0, &treasury_script(), &[300_000]);

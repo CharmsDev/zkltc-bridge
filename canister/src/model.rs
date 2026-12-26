@@ -240,19 +240,31 @@ pub enum ToLtcStep {
     },
 }
 
-/// One signed variant of a Litecoin transaction. `raw` is `None` while the threshold signatures
-/// for `digests` are outstanding.
+/// One signed variant of a Litecoin transaction. `raw` is `None` until every input in `inputs`
+/// has its threshold signature.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LtcSigned {
     pub txid: [u8; 32],
     pub raw: Option<Vec<u8>>,
-    /// Each signed input's index and BIP-143 digest.
-    pub digests: Vec<(u32, [u8; 32])>,
+    pub inputs: Vec<LtcInputSig>,
     pub miner_fee: u64,
     pub vsize_bound: u64,
     pub scroll_inputs: Vec<LtcOutPoint>,
     pub signed_at: u64,
 }
+
+/// An input the canister signs: its index, its BIP-143 digest, and the threshold signature over
+/// that digest once the signer returns it.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LtcInputSig {
+    pub index: u32,
+    pub digest: [u8; 32],
+    pub signature: Option<LtcSignature>,
+}
+
+/// A compact `r ‖ s` secp256k1 signature.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LtcSignature(#[serde(with = "serde_bytes")] pub [u8; 64]);
 
 /// A Litecoin transaction `finality_litecoin` certified final.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -562,7 +574,18 @@ pub(crate) mod samples {
         LtcSigned {
             txid: [0x21; 32],
             raw: Some(vec![0x02, 0x00, 0x00, 0x00]),
-            digests: vec![(0, [0x22; 32]), (1, [0x23; 32])],
+            inputs: vec![
+                LtcInputSig {
+                    index: 0,
+                    digest: [0x22; 32],
+                    signature: Some(LtcSignature([0x25; 64])),
+                },
+                LtcInputSig {
+                    index: 1,
+                    digest: [0x23; 32],
+                    signature: Some(LtcSignature([0x26; 64])),
+                },
+            ],
             miner_fee: 2_500,
             vsize_bound: 250,
             scroll_inputs: vec![LtcOutPoint {

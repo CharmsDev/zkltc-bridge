@@ -20,6 +20,7 @@ use bitcoin::{Script, ScriptBuf};
 use candid::{CandidType, Deserialize, Principal};
 use charms_client::utxo_id_hash;
 use charms_data::{TxId, UtxoId};
+use futures::future::join_all;
 
 pub use admin::{
     post_fee_inputs, reset_sign_budget, set_cold_address, set_eth_checkpoint, set_fee_bounds,
@@ -55,6 +56,9 @@ pub const IMPLEMENTATION_MAX_AGE_BLOCKS: u64 = 96;
 pub const IMPLEMENTATION_MAX_AGE_SECS: u64 = IMPLEMENTATION_MAX_AGE_BLOCKS * 12;
 /// The most scroll inputs an unlock may spend.
 pub const MAX_SCROLL_INPUTS: usize = 16;
+/// The most threshold signatures a call requests at once. A key's signing queue holds 20
+/// requests, shared by every canister on the signing subnet.
+pub const SIGN_BATCH: usize = 8;
 
 /// What an endpoint needs from the Internet Computer.
 pub trait Host {
@@ -325,6 +329,37 @@ async fn sign_digest(
     let signature = host.sign(path, &digest).await?;
     audit(host, AuditEvent::SignReturned { order, digest });
     Ok(signature)
+}
+
+/// Signs `digests` with the key at `path`, `SIGN_BATCH` at a time and in order. After each batch
+/// returns, `keep` gets the digests it signed with their signatures, then the first error in the
+/// batch ends the call.
+async fn sign_batches(
+    host: &impl Host,
+    order: Option<OrderId>,
+    path: &DerivationPath,
+    digests: &[[u8; 32]],
+    mut keep: impl FnMut(&[([u8; 32], [u8; 64])]),
+) -> Result<Vec<[u8; 64]>, Error> {
+    let mut signatures = Vec::with_capacity(digests.len());
+    for batch in digests.chunks(SIGN_BATCH) {
+        let results = join_all(
+            batch
+                .iter()
+                .map(|digest| sign_digest(host, order, path, *digest)),
+        )
+        .await;
+        let returned: Vec<([u8; 32], [u8; 64])> = batch
+            .iter()
+            .zip(&results)
+            .filter_map(|(digest, result)| result.as_ref().ok().map(|sig| (*digest, *sig)))
+            .collect();
+        keep(&returned);
+        for result in results {
+            signatures.push(result?);
+        }
+    }
+    Ok(signatures)
 }
 
 /// Locks and beam-outs sign only while a proof shows the proxy running the pinned implementation

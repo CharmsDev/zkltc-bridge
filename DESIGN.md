@@ -99,7 +99,8 @@ enum ToLtcStep {
 	Unlock { anchor: LtcOutPoint, beam: EthFinal, variants: Vec<LtcSigned> },
 	Delivered { unlock: LtcFinal },
 }
-struct LtcSigned { txid, raw: Option<Vec<u8>>, digests: Vec<(u32, [u8; 32])>, miner_fee, vsize_bound, scroll_inputs: Vec<LtcOutPoint>, signed_at }
+struct LtcSigned { txid, raw: Option<Vec<u8>>, inputs: Vec<LtcInputSig>, miner_fee, vsize_bound, scroll_inputs: Vec<LtcOutPoint>, signed_at }
+struct LtcInputSig { index: u32, digest: [u8; 32], signature: Option<[u8; 64]> }
 
 struct LtcUtxo { value: Litoshis, state: UtxoState }              // treasury UTXOs only, keyed by LtcOutPoint
 enum UtxoState { Available, Reserved(OrderId), Spent(Txid) }
@@ -110,7 +111,7 @@ struct Quote { inputs: FeeInputs, pricing: Pricing, expires_at: u64 } // Pricing
 struct AuditEntry { seq: u64, time: u64, caller: Principal, event: AuditEvent }
 ```
 
-A step holds only the data that is valid in that step, so an order cannot be both locked and unlocked. A deposit belongs to one order at most, and its record alone says whether it is spent. A treasury UTXO is reserved by one order at most. A `raw: None` variant means the canister recorded the digest and the threshold signature is outstanding (Invariant 10). A retry signs the same digest, and a step's variants never change once recorded.
+A step holds only the data that is valid in that step, so an order cannot be both locked and unlocked. A deposit belongs to one order at most, and its record alone says whether it is spent. A treasury UTXO is reserved by one order at most. A `raw: None` variant means the canister recorded its digests and some threshold signatures are outstanding (Invariant 10). Each input keeps its signature once the signer returns it, and `raw` is set once every input has one. A retry signs only the inputs still missing a signature, over the same digests. Apart from those signatures and `raw`, a step's variants never change once recorded.
 
 Each order moves forward only:
 
@@ -186,7 +187,7 @@ The canister controllers can upgrade the code, so they can do anything the code 
 
 The canister computes every digest it signs. It never signs a digest that the relayer supplies.
 
-- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
+- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. It requests at most 8 signatures at once, batch after batch, since the key's signing queue holds 20 requests for every canister on the signing subnet. A withdrawal keeps no partial signatures: nothing is marked spent until every input is signed, and a controller retries with the same or fewer outpoints. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
 - Ethereum: the EIP-1559 signing hash and the EIP-712 `Spend(txId)` digest. It normalizes `s` to low-S and picks the recovery id `v` that recovers the address of the cached public key. The proxy checks `Spend` with OpenZeppelin 5.7.0 `SignatureChecker`, whose `ECDSA` accepts only 65-byte `(r, s, v)` signatures with low `s`.
 - Re-signing is bounded. One order step signs at most 8 variants, at least 10 minutes apart. Each new variant must change its set of scroll inputs or raise its fee rate. A variant whose set matches any earlier variant's must raise its rate above all of them, since any of them can be the one a mempool holds. Past the cap, the step waits until a controller resets its count, and the audit log records the reset. Cancels have their own bound.
 
