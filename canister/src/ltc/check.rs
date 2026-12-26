@@ -45,7 +45,7 @@ pub struct LockRules {
 ///
 /// The transaction spends exactly the deposits and pays, in order, `dust` to the treasury (the
 /// zkLTC beams from it), `net` to a scroll, the rest of the fee less the miner fee to the
-/// treasury, and the spell commitment.
+/// treasury, and the spell commitment. Neither `net` nor the rest is dust.
 pub fn check_lock(
     rules: &LockRules,
     tx: &Transaction,
@@ -72,6 +72,9 @@ pub fn check_lock(
     }
     if !scroll.script_pubkey.is_p2tr() || scroll.value.to_sat() != rules.net {
         return Err(LtcError::Output(1));
+    }
+    if rules.net < dust_limit(&scroll.script_pubkey) {
+        return Err(LtcError::Dust(1));
     }
     check_commitment(commitment, spell)?;
 
@@ -157,7 +160,8 @@ pub struct UnlockRules {
 ///
 /// The transaction spends the anchor and then scrolls, and pays, in order, `net` to `dest`, the
 /// anchor plus the fee less the miner fee to the treasury, optionally the scrolls' surplus to a
-/// new scroll, and the spell commitment. The spell burns the zkLTC on the anchor.
+/// new scroll, and the spell commitment. Neither the payout nor the new scroll is dust. The spell
+/// burns the zkLTC on the anchor.
 pub fn check_unlock(
     rules: &UnlockRules,
     tx: &Transaction,
@@ -190,6 +194,9 @@ pub fn check_unlock(
     };
     if *payout != pay(rules.net, &rules.dest) {
         return Err(LtcError::Output(0));
+    }
+    if rules.net < dust_limit(&rules.dest) {
+        return Err(LtcError::Dust(0));
     }
     if treasury.script_pubkey != rules.treasury {
         return Err(LtcError::Output(1));
@@ -723,6 +730,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_scroll_below_dust() {
+        let LockFixture { mut rules, .. } = fixtures::lock();
+        let gross = rules.net + rules.fee;
+        for (net, want) in [(3_300, Ok(())), (3_299, Err(LtcError::Dust(1)))] {
+            rules.net = net;
+            rules.fee = gross - net;
+            rules.fee_remaining = rules.fee;
+            let (tx, spell) = fixtures::lock_tx(&rules, LOCK_MINER_FEE);
+            assert_eq!(check(&rules, &tx, &spell).map(|_| ()), want);
+        }
+    }
+
+    #[test]
     fn rejects_a_pre_v16_spell() {
         assert_eq!(
             lock_with(|_, _, spell| spell.version = 15),
@@ -1176,6 +1196,17 @@ mod tests {
         assert!(check_fixture(&ok).is_ok());
         let dust = unlock_of(rules, &[60_000_000, 40_003_299], UNLOCK_MINER_FEE);
         assert_eq!(check_fixture(&dust), Err(LtcError::Dust(2)));
+    }
+
+    #[test]
+    fn rejects_a_payout_below_dust() {
+        let mut rules = fixtures::unlock().rules;
+        for (net, want) in [(2_940, Ok(())), (2_939, Err(LtcError::Dust(0)))] {
+            rules.net = net;
+            rules.fee = rules.gross - net;
+            let fixture = unlock_of(rules.clone(), &[60_000_000, 40_003_300], UNLOCK_MINER_FEE);
+            assert_eq!(check_fixture(&fixture).map(|_| ()), want);
+        }
     }
 
     #[test]

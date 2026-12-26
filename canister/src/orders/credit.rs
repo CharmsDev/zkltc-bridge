@@ -1,4 +1,4 @@
-use bitcoin::hashes::Hash;
+use bitcoin::{Script, hashes::Hash};
 use candid::{CandidType, Deserialize};
 use sha2::{Digest, Sha256};
 
@@ -10,7 +10,7 @@ use crate::{
     audit::AuditEvent,
     calls::FinalityProof,
     eth::{self, EthAddress, EthUtxoRef, Kind},
-    fees::{self, BEAM_DUST, Direction},
+    fees::{self, BEAM_DUST, Direction, SCROLL_DUST},
     light::{self, EthProofs},
     ltc,
     model::{
@@ -288,6 +288,13 @@ fn open_next(
     let Some(selection) = selection::select(&held, direction, &inputs, &bounds.gas) else {
         return Ok(None);
     };
+    let net_dust = match &route.dest {
+        Destination::Ethereum(_) => SCROLL_DUST,
+        Destination::Litecoin(script) => ltc::dust_limit(Script::from_bytes(script)),
+    };
+    if selection.net < net_dust {
+        return Ok(None);
+    }
     let id = state::next_order_id();
     let (chain_id, proxy) = chain();
     let step = match direction {

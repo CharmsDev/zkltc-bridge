@@ -237,7 +237,7 @@ net         = amount - fee
 
 An example with assumed inputs: if `total_cost` is 20,000 litoshis, then `fee_floor` is 100,000 litoshis and `min_amount` is 20,000,000 litoshis (0.2 LTC). A 1 LTC deposit pays 500,000 litoshis and receives 99,500,000.
 
-A quote freezes the fee inputs until `expires_at`. An order that opens before its route's quote expires uses that quote. A later order uses the current inputs. The relayer posts fee inputs. The canister clamps each input to controller-set bounds and rejects stale inputs. If gas rises above an order's budget, the order waits without taking a gas wallet nonce.
+A quote freezes the fee inputs until `expires_at`. An order that opens before its route's quote expires uses that quote. A later order uses the current inputs. The relayer posts fee inputs. The canister clamps each input to controller-set bounds and rejects stale inputs. It refuses bounds whose minimum Litecoin fee rate, `max_fee_per_gas`, or LTC/ETH rate is zero, and gas limits of zero, because a zero would price a network fee at nothing. If gas rises above an order's budget, the order waits without taking a gas wallet nonce.
 
 ## Order selection
 
@@ -245,6 +245,7 @@ An order spends at most 32 deposits. That cap keeps a beam-out under the `MAX_IT
 
 - The canister sorts a route's held deposits largest first. It skips any Litecoin output worth no more than the fee to spend it, `68 vB * ltc_feerate`. A skipped output stays at the address.
 - `total_cost`, `fee_floor`, and `min_amount` depend on the input count. The canister opens an order with the longest largest-first prefix, up to 32 deposits, whose sum reaches `min_amount` for that prefix's input count. A quote shows `min_amount` for one deposit.
+- The order's `net` must also reach the dust limit of the output that pays it: the lock's P2TR scroll (3,300 litoshis) or the unlock's payout to the destination script. The lock and unlock checks refuse a dust scroll or payout too.
 - Deposits outside the order stay held for a later order.
 
 So spam deposits cannot raise a route's minimum or push an order past a size limit. The largest deposits fill an order first, and a smaller deposit joins only if the order still meets its own minimum.

@@ -4,7 +4,7 @@ use super::harness::*;
 use crate::{
     audit::AuditEvent,
     eth::EthUtxoRef,
-    fees::{FeeBounds, FeeInputs, Posted},
+    fees::{FeeBounds, FeeInputs, GasLimits, Posted},
     light::fixtures::{self as light_fx, Attestation, FULU_START_SLOT},
     ltc::{self, fixtures as ltc_fx},
     model::{Destination, LtcOutPoint, LtcUtxo, RouteId, UtxoState},
@@ -223,6 +223,42 @@ fn inverted_fee_bounds_are_refused() {
         Err(Error::Rejected(_))
     ));
     assert_eq!(state::fee_state().bounds, Some(bounds()));
+}
+
+#[test]
+fn fee_bounds_that_price_a_network_fee_at_zero_are_refused() {
+    let b = Bridge::new();
+    let free_gas = FeeBounds {
+        min: FeeInputs {
+            eth_max_fee_per_gas: 0,
+            ..bounds().min
+        },
+        ..bounds()
+    };
+    let no_claim_gas = FeeBounds {
+        gas: GasLimits {
+            claim: 0,
+            ..bounds().gas
+        },
+        ..bounds()
+    };
+    for zero in [free_gas, no_claim_gas] {
+        assert!(matches!(
+            b.as_controller(|host| engine::set_fee_bounds(host, zero)),
+            Err(Error::Rejected(_))
+        ));
+        assert_eq!(state::fee_state().bounds, Some(bounds()));
+    }
+    let cheaper = FeeBounds {
+        min: FeeInputs {
+            eth_max_fee_per_gas: 2,
+            ..bounds().min
+        },
+        ..bounds()
+    };
+    b.as_controller(|host| engine::set_fee_bounds(host, cheaper))
+        .unwrap();
+    assert_eq!(state::fee_state().bounds, Some(cheaper));
 }
 
 #[test]

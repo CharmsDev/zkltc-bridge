@@ -71,6 +71,7 @@ pub struct Pricing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeError {
     InvertedBounds(&'static str),
+    ZeroBound(&'static str),
     Stale,
 }
 
@@ -78,6 +79,7 @@ impl fmt::Display for FeeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvertedBounds(field) => write!(f, "fee bound {field}: min exceeds max"),
+            Self::ZeroBound(field) => write!(f, "fee bound {field} must be positive"),
             Self::Stale => f.write_str("no fee inputs were posted within max_age_secs"),
         }
     }
@@ -85,6 +87,8 @@ impl fmt::Display for FeeError {
 
 /// Litecoin Core's dust threshold for the P2WPKH output a lock leaves behind its beamed charms.
 pub const BEAM_DUST: u64 = 2_940;
+/// Litecoin Core's dust threshold for the P2TR scroll that holds a lock's `net`.
+pub const SCROLL_DUST: u64 = 3_300;
 /// Scroll inputs the fee assumes for an unlock. The unlock check uses the real transaction.
 pub const UNLOCK_FEE_SCROLLS: usize = 2;
 
@@ -109,8 +113,17 @@ const COMMITMENT_OUTPUT_WU: u128 = output_wu(1 + 1 + SPELL_MARKER.len() + 1 + SP
 pub const P2WPKH_INPUT_VSIZE: u64 = P2WPKH_INPUT_WU.div_ceil(4) as u64;
 
 impl FeeBounds {
+    /// Each min is at most its max. The fee rates, the exchange rate, and the gas limits have
+    /// positive minimums, since a zero prices a network fee at nothing.
     pub fn check(&self) -> Result<(), FeeError> {
-        let (min, max) = (&self.min, &self.max);
+        let (min, max, gas) = (&self.min, &self.max, &self.gas);
+        positive("ltc_feerate_kvb", min.ltc_feerate_kvb.into())?;
+        positive("eth_max_fee_per_gas", min.eth_max_fee_per_gas)?;
+        positive("litoshis_per_eth", min.litoshis_per_eth.into())?;
+        positive("gas.placeholder", gas.placeholder.into())?;
+        positive("gas.claim", gas.claim.into())?;
+        positive("gas.beam_out_base", gas.beam_out_base.into())?;
+        positive("gas.beam_out_per_input", gas.beam_out_per_input.into())?;
         ordered("ltc_feerate_kvb", min.ltc_feerate_kvb, max.ltc_feerate_kvb)?;
         ordered(
             "eth_max_fee_per_gas",
@@ -296,6 +309,14 @@ pub fn fee(amount: u64, p: &Pricing) -> Option<u64> {
     let share = saturate((u128::from(amount) * FEE_PER_MILLE).div_ceil(1_000));
     let fee = share.max(p.fee_floor);
     (fee <= amount).then_some(fee)
+}
+
+fn positive(field: &'static str, value: u128) -> Result<(), FeeError> {
+    if value == 0 {
+        Err(FeeError::ZeroBound(field))
+    } else {
+        Ok(())
+    }
 }
 
 fn ordered<T: Ord>(field: &'static str, min: T, max: T) -> Result<(), FeeError> {
@@ -601,6 +622,79 @@ mod tests {
             // Clamping inverted bounds still returns without a panic.
             clamp(&INPUTS, &bounds);
         }
+    }
+
+    #[test]
+    fn rejects_zero_fee_rate_and_gas_minimums() {
+        let min = BOUNDS.min;
+        let inputs = [
+            (
+                "ltc_feerate_kvb",
+                FeeInputs {
+                    ltc_feerate_kvb: 0,
+                    ..min
+                },
+            ),
+            (
+                "eth_max_fee_per_gas",
+                FeeInputs {
+                    eth_max_fee_per_gas: 0,
+                    ..min
+                },
+            ),
+            (
+                "litoshis_per_eth",
+                FeeInputs {
+                    litoshis_per_eth: 0,
+                    ..min
+                },
+            ),
+        ];
+        for (field, min) in inputs {
+            let bounds = FeeBounds { min, ..BOUNDS };
+            assert_eq!(bounds.check(), Err(FeeError::ZeroBound(field)));
+        }
+        let gas = [
+            (
+                "gas.placeholder",
+                GasLimits {
+                    placeholder: 0,
+                    ..GAS
+                },
+            ),
+            ("gas.claim", GasLimits { claim: 0, ..GAS }),
+            (
+                "gas.beam_out_base",
+                GasLimits {
+                    beam_out_base: 0,
+                    ..GAS
+                },
+            ),
+            (
+                "gas.beam_out_per_input",
+                GasLimits {
+                    beam_out_per_input: 0,
+                    ..GAS
+                },
+            ),
+        ];
+        for (field, gas) in gas {
+            let bounds = FeeBounds { gas, ..BOUNDS };
+            assert_eq!(bounds.check(), Err(FeeError::ZeroBound(field)));
+        }
+        let free = FeeInputs {
+            eth_priority_fee_per_gas: 0,
+            proving: 0,
+            ..min
+        };
+        assert_eq!(
+            FeeBounds {
+                min: free,
+                ..BOUNDS
+            }
+            .check(),
+            Ok(())
+        );
     }
 
     #[test]

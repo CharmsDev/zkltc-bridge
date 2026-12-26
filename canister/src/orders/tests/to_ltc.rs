@@ -10,7 +10,7 @@ use super::harness::*;
 use crate::{
     ecdsa::DerivationPath,
     eth::{self, EthAddress, EthUtxoRef, Head, Kind},
-    fees::{self, FeeInputs},
+    fees::{self, Direction, FeeBounds, FeeInputs},
     ltc::{self, UnlockRules, fixtures as ltc_fx},
     model::{
         DepositId, DepositState, Destination, EthFinal, LtcFinal, LtcOutPoint, LtcUtxo, Order,
@@ -369,6 +369,42 @@ fn beam_outs_wait_for_an_anchor_that_can_carry_the_beam() {
     let anchor = outpoint(&fund_treasury(&b, 0xa1, &[10_000]), 0);
     let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
     assert_eq!(beam_out(&b.order(opened[0])).0, anchor);
+}
+
+#[test]
+fn orders_open_only_once_the_payout_clears_the_dust_limit() {
+    let mut b = Bridge::new();
+    let cheap = FeeInputs {
+        ltc_feerate_kvb: 1,
+        eth_max_fee_per_gas: 1,
+        eth_priority_fee_per_gas: 1,
+        litoshis_per_eth: 1,
+        proving: 0,
+    };
+    let bounds = FeeBounds {
+        min: cheap,
+        ..bounds()
+    };
+    b.as_controller(|host| engine::set_fee_bounds(host, bounds))
+        .unwrap();
+    b.post(1, cheap);
+    let route = route_to_payout(&b);
+    fund_treasury(&b, 0xa0, &[10_000]);
+    let dust = ltc::dust_limit(&payout_script());
+    let pricing = fees::pricing(fees::total_cost(Direction::ToLtc, 1, &cheap, &bounds.gas));
+    let small = pricing.min_amount;
+    assert!(small - fees::fee(small, &pricing).unwrap() < dust);
+
+    let (first, credited) = deposit_to(&mut b, &route, 0xe1, small);
+    assert_eq!(credited.orders, Vec::<OrderId>::new());
+    assert_eq!(
+        state::held(&route.dest.route_id()),
+        [(DepositId::Eth(first), small)]
+    );
+    let (_, credited) = deposit_to(&mut b, &route, 0xe2, dust);
+    let order = b.order(credited.orders[0]);
+    assert_eq!(order.deposits.len(), 2);
+    assert!(order.net >= dust);
 }
 
 #[test]
