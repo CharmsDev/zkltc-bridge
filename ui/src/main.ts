@@ -184,7 +184,7 @@ function renderOpen(open: OpenView): void {
     minimum.textContent = `Minimum ${formatLtc(quote.minAmount)} ${text.send}`;
     fee.textContent = `Fee 0.5% of the amount, at least ${formatLtc(quote.feeFloor)} ${text.send}`;
     const until = new Date(quote.expiresAt).toLocaleTimeString();
-    expiry.textContent = `Quote valid until ${until}, then the page refreshes it.`;
+    expiry.textContent = `Fees at current network prices. The page checks them again at ${until}.`;
   }
   howToSend.textContent = `${text.howToSend} ${text.creditDelay}`;
   onlyAsset.textContent = `Send only ${text.send} to this address. Other assets are not credited.`;
