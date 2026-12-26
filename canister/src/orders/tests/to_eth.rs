@@ -1053,6 +1053,46 @@ fn cancels_wait_for_the_timeout_outbid_the_stuck_fees_and_stop_at_three() {
 }
 
 #[test]
+fn a_controller_cancels_past_three_with_the_same_spacing_and_fees() {
+    let b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    let mut last = fee_inputs();
+    for _ in 0..3 {
+        last = raised(last, 20);
+        b.post(gas::CANCEL_AFTER_SECS, last);
+        block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    }
+    let controller_cancel = || b.as_controller(|host| block_on(engine::cancel_eth(host, 0)));
+    let next = raised(last, 20);
+    b.post(gas::CANCEL_AFTER_SECS - 1, next);
+    assert!(matches!(controller_cancel(), Err(Error::Waiting(_))));
+    b.post(1, last);
+    assert!(matches!(controller_cancel(), Err(Error::Waiting(_))));
+    b.post(1, next);
+    assert!(matches!(
+        block_on(engine::cancel_eth(&b.host, 0)),
+        Err(Error::Waiting(_))
+    ));
+    assert_eq!(
+        controller_cancel().unwrap().raw,
+        gas_tx(0, &next, gas::CANCEL_GAS, gas_wallet(), vec![])
+    );
+    assert_eq!(state::gas_entry(0).unwrap().cancels.len(), 4);
+    let audited: Vec<AuditEvent> = audit_log()
+        .into_iter()
+        .map(|entry| entry.event)
+        .filter(|event| matches!(event, AuditEvent::ControllerAction { .. }))
+        .collect();
+    assert_eq!(
+        audited.last(),
+        Some(&AuditEvent::ControllerAction {
+            detail: "cancel_eth 0".to_string()
+        })
+    );
+}
+
+#[test]
 fn a_replacement_outbids_the_cancels_at_its_nonce() {
     let b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);

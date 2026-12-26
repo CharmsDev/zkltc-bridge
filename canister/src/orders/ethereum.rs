@@ -377,7 +377,8 @@ fn commit_raw(nonce: u64, digest: [u8; 32], raw: &[u8]) {
 }
 
 /// Signs a cancel for an unconfirmed nonce: a zero-value transfer from the gas wallet to itself.
-/// The treasury, not the order, pays for it.
+/// The treasury, not the order, pays for it. A controller's cancel may pass `MAX_CANCELS` and is
+/// audited.
 pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error> {
     require_relayer(host)?;
     let order = state::gas_entry(nonce)
@@ -410,7 +411,8 @@ pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error
                 .iter()
                 .map(|cancel| cancel.signed_at)
                 .collect();
-            gas::cancel_allowed(first.signed_at, &cancels_at, now).map_err(waiting)?;
+            let controller = host.is_controller(&host.caller());
+            gas::cancel_allowed(first.signed_at, &cancels_at, now, controller).map_err(waiting)?;
             let mut fee_state = state::fee_state();
             let inputs = current_inputs(&fee_state, now)?;
             let stuck = stuck_fees(&entry)
@@ -434,6 +436,14 @@ pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error
                 .cancel_gas
                 .saturating_add(after.saturating_sub(before));
             state::set_fee_state(fee_state);
+            if controller {
+                audit(
+                    host,
+                    AuditEvent::ControllerAction {
+                        detail: format!("cancel_eth {nonce}"),
+                    },
+                );
+            }
             (tx, digest)
         }
     };

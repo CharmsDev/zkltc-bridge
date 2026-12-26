@@ -100,9 +100,16 @@ pub fn cancel_fees(stuck: &EthFees, current: &EthFees) -> Result<EthFees, GasErr
 }
 
 /// A nonce first signed at `first_signed_at` takes a cancel once it is unconfirmed for
-/// `CANCEL_AFTER_SECS`, then at most `MAX_CANCELS`, each `CANCEL_AFTER_SECS` after the last.
-pub fn cancel_allowed(first_signed_at: u64, cancels_at: &[u64], now: u64) -> Result<(), GasError> {
-    if cancels_at.len() >= MAX_CANCELS {
+/// `CANCEL_AFTER_SECS`, then more, each `CANCEL_AFTER_SECS` after the last. A relayer gets at
+/// most `MAX_CANCELS`. A controller has no cap, so a long fee spike cannot block the gas wallet's
+/// nonces for good.
+pub fn cancel_allowed(
+    first_signed_at: u64,
+    cancels_at: &[u64],
+    now: u64,
+    controller: bool,
+) -> Result<(), GasError> {
+    if !controller && cancels_at.len() >= MAX_CANCELS {
         return Err(GasError::CancelsExhausted);
     }
     let at = cancels_at
@@ -211,36 +218,48 @@ mod tests {
     #[test]
     fn the_first_cancel_waits_30_minutes() {
         assert_eq!(
-            cancel_allowed(1_000, &[], 2_799),
+            cancel_allowed(1_000, &[], 2_799, false),
             Err(GasError::CancelTooEarly { at: 2_800 })
         );
-        assert_eq!(cancel_allowed(1_000, &[], 2_800), Ok(()));
+        assert_eq!(cancel_allowed(1_000, &[], 2_800, false), Ok(()));
     }
 
     #[test]
     fn cancels_are_30_minutes_apart() {
         assert_eq!(
-            cancel_allowed(1_000, &[4_000, 2_800], 5_799),
+            cancel_allowed(1_000, &[4_000, 2_800], 5_799, false),
             Err(GasError::CancelTooEarly { at: 5_800 })
         );
-        assert_eq!(cancel_allowed(1_000, &[2_800, 4_000], 5_800), Ok(()));
+        assert_eq!(cancel_allowed(1_000, &[2_800, 4_000], 5_800, false), Ok(()));
     }
 
     #[test]
-    fn a_nonce_takes_at_most_three_cancels() {
+    fn a_relayer_cancels_a_nonce_at_most_three_times() {
         assert_eq!(
-            cancel_allowed(0, &[1_800, 3_600, 5_400], u64::MAX),
+            cancel_allowed(0, &[1_800, 3_600, 5_400], u64::MAX, false),
             Err(GasError::CancelsExhausted)
+        );
+    }
+
+    #[test]
+    fn a_controller_cancels_past_three_still_30_minutes_apart() {
+        assert_eq!(
+            cancel_allowed(0, &[1_800, 3_600, 5_400], 7_200, true),
+            Ok(())
+        );
+        assert_eq!(
+            cancel_allowed(0, &[1_800, 3_600, 5_400], 7_199, true),
+            Err(GasError::CancelTooEarly { at: 7_200 })
         );
     }
 
     #[test]
     fn cancel_timing_saturates() {
         assert_eq!(
-            cancel_allowed(u64::MAX - 1, &[], u64::MAX - 1),
+            cancel_allowed(u64::MAX - 1, &[], u64::MAX - 1, false),
             Err(GasError::CancelTooEarly { at: u64::MAX })
         );
-        assert_eq!(cancel_allowed(u64::MAX - 1, &[], u64::MAX), Ok(()));
+        assert_eq!(cancel_allowed(u64::MAX - 1, &[], u64::MAX, false), Ok(()));
     }
 
     #[test]
