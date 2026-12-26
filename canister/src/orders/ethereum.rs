@@ -588,6 +588,8 @@ fn eth_outcome(
 /// Applies what one finalized block proves about the order: the placeholder exists (to Lock), the
 /// placeholder was spent by the claim (to Delivered), or the step's nonce confirmed without its
 /// transaction taking effect (the nonce clears and the same calldata signs again at a new one).
+/// A cleared nonce keeps the gas it authorized. A block does not show whether a cancel or the
+/// step's own reverted transaction took the nonce, and the gas wallet paid for either.
 pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Result<Order, Error> {
     require_relayer(host)?;
     let _guard = Guard::acquire(Lock::Order(id))?;
@@ -604,32 +606,14 @@ pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Resu
             step_advanced(host, id, &order);
         }
         Outcome::ClearNonce => {
-            if let Some(nonce) = step_nonce(&mut order.step).and_then(Option::take) {
-                refund_if_cancelled(&mut order, nonce);
+            if let Some(nonce) = step_nonce(&mut order.step) {
+                *nonce = None;
             }
             state::put_order(id, order.clone());
         }
         Outcome::Unchanged => {}
     }
     Ok(order)
-}
-
-/// Gives the order back what the cleared `nonce` charged it, its highest variant, when a signed
-/// cancel could have taken the nonce instead. The treasury pays for cancels. A nonce clears once,
-/// so the refund cannot repeat.
-fn refund_if_cancelled(order: &mut Order, nonce: u64) {
-    let Some(entry) = state::gas_entry(nonce) else {
-        return;
-    };
-    if !entry.cancels.iter().any(|cancel| cancel.raw.is_some()) {
-        return;
-    }
-    let variants: Vec<EthFees> = entry.variants.iter().map(|variant| variant.fees).collect();
-    let refund = gas::authorized(entry.gas_limit, &variants, order.inputs.litoshis_per_eth);
-    order.authorized.eth_litoshis = order.authorized.eth_litoshis.saturating_sub(refund);
-    let mut fee_state = state::fee_state();
-    fee_state.totals.eth_gas = fee_state.totals.eth_gas.saturating_sub(refund);
-    state::set_fee_state(fee_state);
 }
 
 /// Records the proxy's implementation slot at a finalized block newer than the last proof.

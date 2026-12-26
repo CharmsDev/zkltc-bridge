@@ -535,12 +535,48 @@ fn placeholder_gas() -> u64 {
 }
 
 #[test]
-fn a_cleared_nonce_with_a_cancel_refunds_its_gas_once() {
+fn a_cleared_nonce_with_a_signed_cancel_keeps_its_gas() {
     let [before, after] = clear_placeholder_nonce(|b| {
         block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+        assert!(state::gas_entry(0).unwrap().cancels[0].raw.is_some());
     });
     assert_eq!(before, (placeholder_gas(), placeholder_gas()));
-    assert_eq!(after, (0, 0));
+    assert_eq!(after, before);
+}
+
+/// Each cycle signs the placeholder at a new nonce, cancels it, and clears it. The gas the cycles
+/// authorize adds up within the fee, and the sign that would pass the fee waits.
+#[test]
+fn repeated_cancels_spend_the_fee_and_never_past_it() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    let fee = b.order(id).fee;
+    let mut inputs = with_eth_fee(200_000_000);
+    b.post(1, inputs);
+    let mut spent = 0;
+    for nonce in 0..2 {
+        assert_eq!(sign(&b, id).unwrap().nonce, nonce);
+        spent += placeholder_cost(inputs.eth_max_fee_per_gas);
+        inputs = raised(inputs, 20);
+        b.post(gas::CANCEL_AFTER_SECS, inputs);
+        block_on(engine::cancel_eth(&b.host, nonce)).unwrap();
+        let (tx_id, _) = placeholder_tx(&b.order(id));
+        b.chain.set_gas_nonce(nonce + 1);
+        b.chain.finalize();
+        let order = prove(&b, id, &EthUtxoRef { tx_id, index: 0 }).unwrap();
+        assert_eq!(placeholder_tx(&order).1, None);
+        assert_eq!(order.authorized.eth_litoshis, spent);
+        assert_eq!(state::fee_state().totals.eth_gas, spent);
+        assert!(spent <= fee);
+    }
+    assert_eq!(
+        sign(&b, id),
+        Err(Error::Waiting(
+            "the order's fee does not cover the gas at the current fee inputs".to_string()
+        ))
+    );
+    assert_eq!(b.order(id).authorized.eth_litoshis, spent);
+    assert_eq!(state::highest_nonce(), Some(1));
 }
 
 #[test]
