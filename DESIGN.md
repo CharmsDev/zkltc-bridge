@@ -334,9 +334,9 @@ PR #1 adds this document, the workspace, and CI. The `bridge` canister stub stor
 
 PR #2 implements the `bridge` canister: both flows, the data model and stable memory above, the beacon light client, threshold ECDSA custody, and the 12 invariants. Mock `finality_litecoin` and `scrolls_ethereum` canisters with the upstream Candid let PocketIC tests drive both directions end to end with real threshold ECDSA. The relayer and the UI stay stubs.
 
-## PR #4 scope
+## PR #5 scope
 
-PR #4 fixes four findings of a pre-mainnet review of the `bridge` canister. The relayer and the UI stay stubs.
+PR #5 fixes four findings of a pre-mainnet review of the `bridge` canister. The relayer and the UI stay stubs.
 
 - **Cleared nonces keep their gas (Low).** A cleared nonce no longer refunds its gas when a cancel was signed, because a proof cannot show which transaction took the nonce. An order's Ethereum gas stays within its fee (Gas wallet nonces).
 - **Withdrawal redirects (Info).** The canister records the cold script each treasury withdrawal pays and audits a replacement that pays another one (Signatures).
