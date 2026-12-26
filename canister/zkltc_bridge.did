@@ -332,7 +332,8 @@ service : (InitArgs) -> {
   eth_state : () -> (EthStateView) query;
   fee_state : () -> (FeeState) query;
   gas_ledger : (nat64, nat64) -> (vec GasEntry) query;
-  held : (blob) -> (vec HeldDeposit) query;
+  // The route's held deposits, largest first, from `start` on.
+  held : (blob, opt HeldDeposit, nat64) -> (vec HeldDeposit) query;
   open_order : (blob) -> (Result_3);
   // Opens the route to `dest`, or returns it. An update, so the deposit address it returns is
   // certified by consensus.

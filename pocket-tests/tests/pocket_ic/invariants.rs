@@ -97,7 +97,10 @@ fn deposits_credit_only_once_certified_final() {
         &[60_000_000],
     );
     assert!(matches!(b.credit_ltc(&tx), Err(Error::Call(_))));
-    assert_eq!(b.query::<Vec<HeldDeposit>>("held", (route.id,)), vec![]);
+    assert_eq!(
+        b.query::<Vec<HeldDeposit>>("held", (route.id, None::<HeldDeposit>, 100u64)),
+        vec![]
+    );
     assert_eq!(b.query::<Vec<OrderView>>("orders", (0u64, 100u64)), vec![]);
 
     let credited = b.credit_final_ltc(&tx);

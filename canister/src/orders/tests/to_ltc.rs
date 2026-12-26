@@ -364,7 +364,7 @@ fn beam_outs_wait_for_an_anchor_that_can_carry_the_beam() {
     let (utxo, credited) = deposit_to(&mut b, &route, 0xe1, GROSS);
     assert_eq!(credited.orders, Vec::<OrderId>::new());
     assert_eq!(
-        state::held(&route.dest.route_id()),
+        held(&route.dest.route_id()),
         [(DepositId::Eth(utxo), GROSS)]
     );
     let anchor = outpoint(&fund_treasury(&b, 0xa1, &[10_000]), 0);
@@ -399,7 +399,7 @@ fn orders_open_only_once_the_payout_clears_the_dust_limit() {
     let (first, credited) = deposit_to(&mut b, &route, 0xe1, small);
     assert_eq!(credited.orders, Vec::<OrderId>::new());
     assert_eq!(
-        state::held(&route.dest.route_id()),
+        held(&route.dest.route_id()),
         [(DepositId::Eth(first), small)]
     );
     let (_, credited) = deposit_to(&mut b, &route, 0xe2, dust);
@@ -439,7 +439,7 @@ fn each_anchor_backs_one_order() {
     let (third, credited) = deposit_to(&mut b, &route, 0xe3, GROSS);
     assert_eq!(credited.orders, Vec::<OrderId>::new());
     assert_eq!(
-        state::held(&route.dest.route_id()),
+        held(&route.dest.route_id()),
         [(DepositId::Eth(third), GROSS)]
     );
 

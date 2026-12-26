@@ -21,6 +21,8 @@ pub const PAGE_LIMIT: u64 = 100;
 
 type Map<K, V> = RefCell<StableBTreeMap<K, V, Memory>>;
 type Cell<T> = RefCell<StableCell<T, Memory>>;
+/// A route, `u64::MAX` less the deposit's amount, and the deposit.
+type HeldKey = (RouteId, u64, DepositId);
 
 thread_local! {
     static ROUTES: Map<RouteId, Route> = map(Region::Routes);
@@ -33,7 +35,7 @@ thread_local! {
     static CONTROLS: Cell<Controls> = cell(Region::Controls, Controls::default());
     static ETH_STATE: Cell<EthState> = cell(Region::EthState, EthState::default());
     static DEPOSIT_ROUTES: Map<DepositAddress, RouteId> = map(Region::DepositScripts);
-    static HELD: Map<(RouteId, DepositId), ()> = map(Region::HeldDeposits);
+    static HELD: Map<HeldKey, ()> = map(Region::HeldDeposits);
     static AVAILABLE: Map<(u64, LtcOutPoint), ()> = map(Region::AvailableUtxos);
     static BALANCE: Cell<u64> = cell(Region::TreasuryBalance, 0);
 }
@@ -90,26 +92,36 @@ pub fn deposit(id: &DepositId) -> Option<Deposit> {
     DEPOSITS.with_borrow(|deposits| deposits.get(id))
 }
 
-/// Stores `deposit` and keeps the held index in step with its state.
+/// Orders a route's held deposits largest first, then by id.
+fn held_key(route: RouteId, amount: u64, id: DepositId) -> HeldKey {
+    (route, u64::MAX - amount, id)
+}
+
+/// Stores `deposit` and keeps the held index in step with its state. A deposit's route and
+/// amount never change, so its key does not either.
 pub fn put_deposit(id: DepositId, deposit: Deposit) {
+    let key = held_key(deposit.route, deposit.amount, id);
     HELD.with_borrow_mut(|held| match deposit.state {
-        DepositState::Held => held.insert((deposit.route, id), ()),
-        DepositState::Committed(_) | DepositState::Settled(_) => held.remove(&(deposit.route, id)),
+        DepositState::Held => held.insert(key, ()),
+        DepositState::Committed(_) | DepositState::Settled(_) => held.remove(&key),
     });
     DEPOSITS.with_borrow_mut(|deposits| deposits.insert(id, deposit));
 }
 
-/// The route's `Held` deposits in `DepositId` order.
-pub fn held(route: &RouteId) -> Vec<(DepositId, u64)> {
-    let ids: Vec<DepositId> = HELD.with_borrow(|held| {
-        held.keys_range((*route, DepositId::Ltc(FIRST_OUTPOINT))..)
-            .take_while(|(owner, _)| owner == route)
-            .map(|(_, id)| id)
+/// Up to `min(limit, PAGE_LIMIT)` of the route's `Held` deposits and their amounts, largest
+/// first and then in `DepositId` order, from `start` on.
+pub fn held(route: &RouteId, start: Option<(DepositId, u64)>, limit: u64) -> Vec<(DepositId, u64)> {
+    let start = match start {
+        Some((id, amount)) => held_key(*route, amount, id),
+        None => held_key(*route, u64::MAX, DepositId::Ltc(FIRST_OUTPOINT)),
+    };
+    HELD.with_borrow(|held| {
+        held.keys_range(start..)
+            .take_while(|(owner, ..)| owner == route)
+            .take(limit.min(PAGE_LIMIT) as usize)
+            .map(|(_, rank, id)| (id, u64::MAX - rank))
             .collect()
-    });
-    ids.into_iter()
-        .filter_map(|id| deposit(&id).map(|deposit| (id, deposit.amount)))
-        .collect()
+    })
 }
 
 pub fn order(id: OrderId) -> Option<Order> {
@@ -379,15 +391,14 @@ mod tests {
             amount,
             state: DepositState::Held,
         };
+        let eth = DepositId::Eth(EthUtxoRef {
+            tx_id: [0; 32],
+            index: 0,
+        });
         put_deposit(ltc(3), held(30));
+        put_deposit(ltc(4), held(10));
+        put_deposit(eth, held(5));
         put_deposit(ltc(1), held(10));
-        put_deposit(
-            DepositId::Eth(EthUtxoRef {
-                tx_id: [0; 32],
-                index: 0,
-            }),
-            held(5),
-        );
         put_deposit(
             ltc(2),
             Deposit {
@@ -395,20 +406,10 @@ mod tests {
                 ..held(20)
             },
         );
-        assert_eq!(
-            super::held(&route),
-            [
-                (ltc(1), 10),
-                (ltc(3), 30),
-                (
-                    DepositId::Eth(EthUtxoRef {
-                        tx_id: [0; 32],
-                        index: 0
-                    }),
-                    5
-                )
-            ]
-        );
+        let all = [(ltc(3), 30), (ltc(1), 10), (ltc(4), 10), (eth, 5)];
+        assert_eq!(super::held(&route, None, PAGE_LIMIT), all);
+        assert_eq!(super::held(&route, None, 2), all[..2]);
+        assert_eq!(super::held(&route, Some(all[2]), PAGE_LIMIT), all[2..]);
         put_deposit(
             ltc(3),
             Deposit {
@@ -416,8 +417,8 @@ mod tests {
                 ..held(30)
             },
         );
-        assert_eq!(super::held(&route).len(), 2);
-        assert_eq!(super::held(&other), [(ltc(2), 20)]);
+        assert_eq!(super::held(&route, None, PAGE_LIMIT), all[1..]);
+        assert_eq!(super::held(&other, None, PAGE_LIMIT), [(ltc(2), 20)]);
         assert_eq!(
             deposit(&ltc(3)).map(|deposit| deposit.state),
             Some(DepositState::Committed(0))

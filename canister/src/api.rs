@@ -391,9 +391,10 @@ fn routes(start: Option<RouteId>, limit: u64) -> Vec<RouteView> {
         .collect()
 }
 
+/// The route's held deposits, largest first, from `start` on.
 #[query]
-fn held(route: RouteId) -> Vec<HeldDeposit> {
-    state::held(&route)
+fn held(route: RouteId, start: Option<HeldDeposit>, limit: u64) -> Vec<HeldDeposit> {
+    state::held(&route, start.map(|start| (start.id, start.amount)), limit)
         .into_iter()
         .map(|(id, amount)| HeldDeposit { id, amount })
         .collect()

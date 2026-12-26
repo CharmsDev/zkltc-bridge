@@ -25,7 +25,10 @@ use crate::{
         fixtures::{self as light_fx, Account, FULU_START_SLOT, State},
     },
     ltc::{self, fixtures as ltc_fx},
-    model::{DepositAddress, Destination, LtcOutPoint, Order, OrderId, PublicKey, Route, RouteId},
+    model::{
+        DepositAddress, DepositId, Destination, LtcOutPoint, Order, OrderId, PublicKey, Route,
+        RouteId,
+    },
     orders::{self as engine, Credited, Error, Host},
     state,
 };
@@ -499,6 +502,11 @@ pub fn deposit_script(route: &Route) -> ScriptBuf {
         DepositAddress::Litecoin(script) => ScriptBuf::from_bytes(script.clone()),
         DepositAddress::Ethereum(_) => panic!("the route takes Ethereum deposits"),
     }
+}
+
+/// The first page of the route's held deposits.
+pub fn held(route: &RouteId) -> Vec<(DepositId, u64)> {
+    state::held(route, None, state::PAGE_LIMIT)
 }
 
 pub fn deposit_owner(route: &Route) -> EthAddress {

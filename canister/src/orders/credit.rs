@@ -17,7 +17,7 @@ use crate::{
         Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order,
         OrderId, PublicKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
     },
-    selection::{self, Candidate},
+    selection::{self, Candidate, MAX_ORDER_DEPOSITS},
     state,
 };
 
@@ -283,7 +283,7 @@ fn open_next(
     ) else {
         return Ok(None);
     };
-    let held: Vec<Candidate<DepositId>> = state::held(route_id)
+    let held: Vec<Candidate<DepositId>> = state::held(route_id, None, MAX_ORDER_DEPOSITS as u64)
         .into_iter()
         .map(|(id, amount)| Candidate { id, amount })
         .collect();

@@ -139,7 +139,7 @@ The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep
 | 10 | `StableCell<Controls>` | Relayer allow-list, cold address, and the cached gas wallet and treasury keys |
 | 11 | `StableCell<EthState>` | Confirmed gas wallet nonce and its block, and the latest implementation proof |
 | 12 | `StableBTreeMap<DepositAddress, RouteId>` | Deposit address to route |
-| 13 | `StableBTreeMap<(RouteId, DepositId), ()>` | Held deposits per route |
+| 13 | `StableBTreeMap<(RouteId, u64, DepositId), ()>` | Held deposits per route, keyed by `u64::MAX - amount` so the largest come first |
 | 14 | `StableBTreeMap<(Litoshis, LtcOutPoint), ()>` | Available treasury UTXOs by value, for anchor selection |
 | 15 | `StableCell<Litoshis>` | Available treasury balance |
 
@@ -243,7 +243,7 @@ A quote freezes the fee inputs until `expires_at`. An order that opens before it
 
 An order spends at most 32 deposits. That cap keeps a beam-out under the `MAX_ITEMS = 64` input limit in `CharmsApply._checkShape`, with room for gas, and keeps a lock far below Litecoin's 100 kvB standard transaction size.
 
-- The canister sorts a route's held deposits largest first. It skips any Litecoin output worth no more than the fee to spend it, `68 vB * ltc_feerate`. A skipped output stays at the address.
+- The canister indexes a route's held deposits largest first and reads only the first 32, so dust sent to a deposit address cannot raise the cost of crediting or opening. It skips any Litecoin output worth no more than the fee to spend it, `68 vB * ltc_feerate`. A skipped output stays at the address. Skipped outputs are the smallest, so the first 32 hold every deposit a full read would select.
 - `total_cost`, `fee_floor`, and `min_amount` depend on the input count. The canister opens an order with the longest largest-first prefix, up to 32 deposits, whose sum reaches `min_amount` for that prefix's input count. A quote shows `min_amount` for one deposit.
 - The order's `net` must also reach the dust limit of the output that pays it: the lock's P2TR scroll (3,300 litoshis) or the unlock's payout to the destination script. The lock and unlock checks refuse a dust scroll or payout too.
 - Deposits outside the order stay held for a later order.

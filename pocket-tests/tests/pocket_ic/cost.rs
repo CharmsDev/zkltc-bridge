@@ -23,6 +23,7 @@ const QUERY_LIMIT: u64 = 5_000_000_000;
 const ORDER_DEPOSITS: usize = 32;
 const ORDERS: usize = 100;
 const TREASURY_OUTPUTS_PER_TX: usize = 1_000;
+const DUST_OUTPUTS: usize = 1_000;
 const LOCK_MINER_FEE: u64 = 2_500;
 /// The most `sign_with_ecdsa` requests a key's queue holds once its pre-signatures run out, in
 /// PocketIC and for mainnet's `key_1`. A lock signs every input at once, so it can have no more.
@@ -156,4 +157,26 @@ fn heavy_calls_stay_under_half_their_instruction_limits() {
     }
     let view: TreasuryView = b.query("treasury", (None::<LtcOutPoint>, 100u64));
     assert_eq!(view.utxos.len(), 100);
+}
+
+/// Order selection reads only a route's 32 largest held deposits, so dust held on the route
+/// leaves the cost of crediting to it flat.
+#[test]
+fn held_dust_leaves_the_cost_of_crediting_flat() {
+    let b = Bridge::start_with_wasm(&BRIDGE_FIXTURES_WASM);
+    let route = b.open_route(DestinationArg::Ethereum(relay::user().to_string()));
+    let script = verify::p2wpkh(&route.route.deposit_key);
+    let credit_below_the_minimum = |seed| {
+        let credited = b.credit_final_ltc(&payment(seed, &script, &[1_000_000]));
+        assert!(credited.orders.is_empty());
+        b.query::<u64>("fixture_update_instructions", ())
+    };
+    let before = credit_below_the_minimum(0x01);
+    b.credit_final_ltc(&payment(0x02, &script, &[100; DUST_OUTPUTS]));
+    let after = credit_below_the_minimum(0x03);
+    eprintln!("credit_ltc: {before} instructions, {after} with {DUST_OUTPUTS} dust deposits held");
+    assert!(
+        after < before + before / 4,
+        "{DUST_OUTPUTS} held dust deposits raise a credit from {before} to {after} instructions"
+    );
 }

@@ -37,7 +37,7 @@ pub enum Region {
     EthState = 11,
     /// `StableBTreeMap<DepositAddress, RouteId>`: deposit script or address to route
     DepositScripts = 12,
-    /// `StableBTreeMap<(RouteId, DepositId), ()>`: held deposits per route
+    /// `StableBTreeMap<(RouteId, u64, DepositId), ()>`: held deposits per route, largest first
     HeldDeposits = 13,
     /// `StableBTreeMap<(u64, LtcOutPoint), ()>`: available treasury UTXOs by value
     AvailableUtxos = 14,

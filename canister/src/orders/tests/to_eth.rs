@@ -18,7 +18,7 @@ use crate::{
         ToEthStep, UtxoState,
     },
     orders::{self as engine, Error, SignedEth},
-    selection::MAX_ORDER_DEPOSITS,
+    selection::{self, Candidate, MAX_ORDER_DEPOSITS},
     state,
 };
 
@@ -323,7 +323,7 @@ fn crediting_a_transaction_again_changes_nothing() {
             .state,
         DepositState::Committed(id)
     );
-    assert_eq!(state::held(&route.dest.route_id()), vec![]);
+    assert_eq!(held(&route.dest.route_id()), vec![]);
     assert_eq!(state::next_order_id(), id + 1);
 }
 
@@ -360,7 +360,7 @@ fn only_charmless_outputs_to_a_deposit_address_credit() {
     .unwrap();
     assert_eq!(credited.deposits, [DepositId::Ltc(outpoint(&tx, 2))]);
     assert_eq!(
-        state::held(&route_id),
+        held(&route_id),
         [(
             DepositId::Ltc(outpoint(&tx, 2)),
             600_000 - BEAM_DUST - 3_000
@@ -1165,7 +1165,7 @@ fn an_order_takes_at_most_32_deposits() {
         .map(|id| b.order(*id).deposits.len())
         .collect();
     assert_eq!(sizes, [MAX_ORDER_DEPOSITS, 8]);
-    assert_eq!(state::held(&route.dest.route_id()), vec![]);
+    assert_eq!(held(&route.dest.route_id()), vec![]);
 }
 
 #[test]
@@ -1178,13 +1178,62 @@ fn one_credit_opens_at_most_four_orders_per_route() {
         &[30_000_000; 5 * MAX_ORDER_DEPOSITS],
     );
     assert_eq!(b.credit_ltc(&tx).unwrap().orders.len(), 4);
-    assert_eq!(
-        state::held(&route.dest.route_id()).len(),
-        MAX_ORDER_DEPOSITS
-    );
+    assert_eq!(held(&route.dest.route_id()).len(), MAX_ORDER_DEPOSITS);
     let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
     assert_eq!(opened.len(), 1);
-    assert_eq!(state::held(&route.dest.route_id()), vec![]);
+    assert_eq!(held(&route.dest.route_id()), vec![]);
+}
+
+#[test]
+fn an_order_selects_from_its_largest_held_deposits_what_a_full_read_would() {
+    let b = Bridge::new();
+    let route = route_to_user(&b);
+    let route_id = route.dest.route_id();
+    let script = deposit_script(&route);
+    let amounts: Vec<u64> = (0..40).map(|i| 1_000_000 + i * 1_000).collect();
+    for tx in [
+        payment(0xd1, &script, &[50; 150]),
+        payment(0xd2, &script, &amounts),
+    ] {
+        assert_eq!(b.credit_ltc(&tx).unwrap().orders, Vec::<OrderId>::new());
+    }
+    let mut full: Vec<(DepositId, u64)> = Vec::new();
+    loop {
+        let start = full.last().copied();
+        let page = state::held(&route_id, start, state::PAGE_LIMIT);
+        let new = &page[usize::from(start.is_some())..];
+        if new.is_empty() {
+            break;
+        }
+        full.extend_from_slice(new);
+    }
+    assert_eq!(full.len(), 190);
+
+    b.post(
+        600,
+        FeeInputs {
+            ltc_feerate_kvb: 1_000,
+            eth_max_fee_per_gas: 1_000_000,
+            eth_priority_fee_per_gas: 100_000,
+            proving: 0,
+            ..fee_inputs()
+        },
+    );
+    let opened = block_on(engine::open_order(&b.host, route_id)).unwrap();
+    let order = b.order(opened[0]);
+    let candidates: Vec<Candidate<DepositId>> = full
+        .iter()
+        .map(|&(id, amount)| Candidate { id, amount })
+        .collect();
+    let expected = selection::select(
+        &candidates,
+        fees::Direction::ToEth,
+        &order.inputs,
+        &bounds().gas,
+    )
+    .expect("the full read selects an order");
+    assert_eq!(order.deposits.len(), MAX_ORDER_DEPOSITS);
+    assert_eq!(order.deposits, expected.ids);
 }
 
 #[test]
@@ -1194,7 +1243,7 @@ fn deposits_below_the_minimum_stay_held_until_fees_fall() {
     let tx = payment(0xd1, &deposit_script(&route), &[10_000_000]);
     assert_eq!(b.credit_ltc(&tx).unwrap().orders, Vec::<OrderId>::new());
     assert_eq!(
-        state::held(&route.dest.route_id()),
+        held(&route.dest.route_id()),
         [(DepositId::Ltc(outpoint(&tx, 0)), 10_000_000)]
     );
     b.post(
@@ -1217,7 +1266,7 @@ fn placeholder_waits_for(args: InitArgs, pin: UpgradeArgs) {
     let route = route_to_user(&b);
     let tx = payment(0xd1, &deposit_script(&route), &[60_000_000]);
     assert_eq!(b.credit_ltc(&tx).unwrap().orders, Vec::<OrderId>::new());
-    assert_eq!(state::held(&route.dest.route_id()).len(), 1);
+    assert_eq!(held(&route.dest.route_id()).len(), 1);
     config::upgrade(pin).unwrap();
     let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
     assert!(matches!(

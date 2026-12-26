@@ -56,7 +56,7 @@ impl Snapshot {
                 .collect(),
             held: routes
                 .iter()
-                .map(|route| b.query("held", (route.id,)))
+                .map(|route| b.query("held", (route.id, None::<HeldDeposit>, PAGE)))
                 .collect(),
             order: orders
                 .iter()
