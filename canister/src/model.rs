@@ -298,6 +298,13 @@ pub enum UtxoState {
     Withdrawn([u8; 32]),
 }
 
+/// A signed treasury withdrawal, keyed by its txid in internal byte order.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// The cold address `scriptPubKey` it pays.
+    pub to: Vec<u8>,
+}
+
 /// A gas wallet nonce ledger entry: the order transaction at one nonce and the cancels for it.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthTxRef {
@@ -405,6 +412,7 @@ versioned!(
     FeeState => StoredFeeState,
     Controls => StoredControls,
     EthState => StoredEthState,
+    Withdrawal => StoredWithdrawal,
 );
 
 fn bytes32(bytes: &[u8]) -> [u8; 32] {
@@ -786,6 +794,12 @@ pub(crate) mod samples {
         }
     }
 
+    pub fn withdrawal() -> Withdrawal {
+        Withdrawal {
+            to: [[0x00, 0x14].as_slice(), &[0x73; 20]].concat(),
+        }
+    }
+
     pub fn eth_state() -> EthState {
         EthState {
             confirmed_nonce: 12,
@@ -841,6 +855,7 @@ mod tests {
         check_fixture("fee_state_v1", fee_state());
         check_fixture("controls_v1", controls());
         check_fixture("eth_state_v1", eth_state());
+        check_fixture("withdrawal_v1", withdrawal());
     }
 
     #[test]
@@ -864,6 +879,7 @@ mod tests {
         round_trips(Controls::default());
         round_trips(eth_state());
         round_trips(EthState::default());
+        round_trips(withdrawal());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
     fees::{FeeBounds, FeeInputs, GasLimits, Posted},
     light::fixtures::{self as light_fx, Attestation, FULU_START_SLOT},
     ltc::{self, fixtures as ltc_fx},
-    model::{Destination, LtcOutPoint, LtcUtxo, RouteId, UtxoState},
+    model::{Destination, LtcOutPoint, LtcUtxo, RouteId, UtxoState, Withdrawal},
     orders::{self as engine, Error},
     state,
 };
@@ -23,9 +23,21 @@ fn controller_actions() -> Vec<String> {
 }
 
 fn cold_address() -> (bitcoin::ScriptBuf, String) {
-    let script = ltc::p2wpkh_script(&ltc_fx::public_key(&[0x77; 32]));
+    cold_address_of(0x77)
+}
+
+fn cold_address_of(secret: u8) -> (bitcoin::ScriptBuf, String) {
+    let script = ltc::p2wpkh_script(&ltc_fx::public_key(&[secret; 32]));
     let text = ltc::address_of(&script, ltc::Network::Mainnet).expect("P2WPKH has an address");
     (script, text)
+}
+
+fn redirects() -> Vec<AuditEvent> {
+    audit_log()
+        .into_iter()
+        .map(|entry| entry.event)
+        .filter(|event| matches!(event, AuditEvent::WithdrawalRedirected { .. }))
+        .collect()
 }
 
 fn withdraw(b: &Bridge, outpoints: &[LtcOutPoint]) -> Result<Vec<u8>, Error> {
@@ -409,6 +421,13 @@ fn withdrawal_sweeps_available_treasury_utxos_to_the_cold_address() {
         ltc_fx::verify_p2wpkh_input(&tx, index, &pay(value, &treasury_script())).unwrap();
     }
     assert_withdrawn(&outpoints, &tx);
+    assert_eq!(
+        state::withdrawal(&tx.compute_txid().to_byte_array()),
+        Some(Withdrawal {
+            to: cold.to_bytes()
+        })
+    );
+    assert_eq!(redirects(), []);
 }
 
 fn assert_withdrawn(outpoints: &[LtcOutPoint], tx: &Transaction) {
@@ -470,6 +489,62 @@ fn a_stuck_withdrawal_is_replaced_at_a_higher_fee_rate() {
     }
     assert_withdrawn(&mixed, &sweep);
     assert_eq!(state::treasury_balance(), 0);
+    assert_eq!(redirects(), []);
+}
+
+#[test]
+fn a_replacement_to_another_cold_address_is_audited_once_per_replaced_withdrawal() {
+    let b = Bridge::new();
+    let funding = payment(0xa0, &treasury_script(), &[300_000, 200_000, 100_000]);
+    b.credit_ltc(&funding).unwrap();
+    let (old_cold, old_text) = cold_address();
+    b.as_controller(|host| engine::set_cold_address(host, old_text))
+        .unwrap();
+    let txid = |raw: Vec<u8>| deserialize::<Transaction>(&raw).unwrap().compute_txid();
+    let first = txid(withdraw(&b, &[outpoint(&funding, 0)]).unwrap());
+    let second = txid(withdraw(&b, &[outpoint(&funding, 1)]).unwrap());
+    let unrecorded = outpoint(&payment(0xa1, &treasury_script(), &[10_000]), 0);
+    state::put_treasury_utxo(
+        unrecorded,
+        LtcUtxo {
+            value: 10_000,
+            state: UtxoState::Withdrawn([0xab; 32]),
+        },
+    );
+    assert_eq!(redirects(), []);
+
+    let (new_cold, new_text) = cold_address_of(0x78);
+    b.as_controller(|host| engine::set_cold_address(host, new_text))
+        .unwrap();
+    let outpoints = [
+        outpoint(&funding, 0),
+        outpoint(&funding, 1),
+        outpoint(&funding, 2),
+        unrecorded,
+    ];
+    let replacement = txid(withdraw(&b, &outpoints).unwrap()).to_byte_array();
+    let mut replaced = vec![
+        (first.to_byte_array(), Some(old_cold.to_bytes())),
+        (second.to_byte_array(), Some(old_cold.to_bytes())),
+        ([0xab; 32], None),
+    ];
+    replaced.sort();
+    let expected: Vec<AuditEvent> = replaced
+        .into_iter()
+        .map(|(replaces, from)| AuditEvent::WithdrawalRedirected {
+            withdrawal: replacement,
+            replaces,
+            from,
+            to: new_cold.to_bytes(),
+        })
+        .collect();
+    assert_eq!(redirects(), expected);
+    assert_eq!(
+        state::withdrawal(&replacement),
+        Some(Withdrawal {
+            to: new_cold.to_bytes()
+        })
+    );
 }
 
 #[test]

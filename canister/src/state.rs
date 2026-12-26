@@ -12,7 +12,7 @@ use crate::{
     memory::{self, Memory, Region},
     model::{
         Controls, Deposit, DepositAddress, DepositId, DepositState, EthState, EthTxRef, FeeState,
-        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId, UtxoState,
+        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId, UtxoState, Withdrawal,
     },
 };
 
@@ -38,6 +38,7 @@ thread_local! {
     static HELD: Map<HeldKey, ()> = map(Region::HeldDeposits);
     static AVAILABLE: Map<(u64, LtcOutPoint), ()> = map(Region::AvailableUtxos);
     static BALANCE: Cell<u64> = cell(Region::TreasuryBalance, 0);
+    static WITHDRAWALS: Map<[u8; 32], Withdrawal> = map(Region::Withdrawals);
 }
 
 const FIRST_OUTPOINT: LtcOutPoint = LtcOutPoint {
@@ -184,6 +185,14 @@ pub fn smallest_available(min: u64) -> Option<(LtcOutPoint, LtcUtxo)> {
             state: UtxoState::Available,
         },
     ))
+}
+
+pub fn withdrawal(txid: &[u8; 32]) -> Option<Withdrawal> {
+    WITHDRAWALS.with_borrow(|withdrawals| withdrawals.get(txid))
+}
+
+pub fn put_withdrawal(txid: [u8; 32], withdrawal: Withdrawal) {
+    WITHDRAWALS.with_borrow_mut(|withdrawals| withdrawals.insert(txid, withdrawal));
 }
 
 pub fn gas_entry(nonce: u64) -> Option<EthTxRef> {

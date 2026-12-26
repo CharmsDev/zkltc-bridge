@@ -104,6 +104,7 @@ struct LtcInputSig { index: u32, digest: [u8; 32], signature: Option<[u8; 64]> }
 
 struct LtcUtxo { value: Litoshis, state: UtxoState }              // treasury UTXOs only, keyed by LtcOutPoint
 enum UtxoState { Available, Reserved(OrderId), Spent(Txid), Withdrawn(Txid) }
+struct Withdrawal { to: LtcScript }                               // the cold script a signed withdrawal pays, keyed by its txid
 
 struct EthTxRef { order: OrderId, call: Vec<u8>, gas_limit: u64, variants: Vec<EthVariant>, cancels: Vec<EthVariant> } // keyed by nonce
 struct EthVariant { fees: EthFees, digest: [u8; 32], raw: Option<Vec<u8>>, signed_at: u64 }
@@ -143,6 +144,7 @@ The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep
 | 13 | `StableBTreeMap<(RouteId, u64, DepositId), ()>` | Held deposits per route, keyed by `u64::MAX - amount` so the largest come first |
 | 14 | `StableBTreeMap<(Litoshis, LtcOutPoint), ()>` | Available treasury UTXOs by value, for anchor selection |
 | 15 | `StableCell<Litoshis>` | Available treasury balance |
+| 16 | `StableBTreeMap<Txid, Withdrawal>` | The cold script each signed treasury withdrawal pays |
 
 Regions 12 to 15 are indexes. The single write path for each primary record updates its indexes in the same message, so they cannot drift.
 
@@ -156,7 +158,7 @@ Each signing step reserves what later steps need. A step gets a nonce, a replace
 
 ### Audit log
 
-The canister appends an entry for each route opened, deposit credited, order opened, signature requested, signature returned, step finalized, fee input accepted, and controller action. The `SignRequested` entry records the message digest before the canister calls the threshold signer. A paginated query exposes the log.
+The canister appends an entry for each route opened, deposit credited, order opened, signature requested, signature returned, step finalized, fee input accepted, and controller action, and for each withdrawal a replacement redirects to another cold script. The `SignRequested` entry records the message digest before the canister calls the threshold signer. A paginated query exposes the log.
 
 ### Canister interface
 
@@ -187,7 +189,7 @@ The canister controllers can upgrade the code, so they can do anything the code 
 
 The canister computes every digest it signs. It never signs a digest that the relayer supplies.
 
-- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. It requests at most 8 signatures at once, batch after batch, since the key's signing queue holds 20 requests for every canister on the signing subnet. A withdrawal keeps no partial signatures: nothing is marked withdrawn until every input is signed, and a controller retries with the same or fewer outpoints. `withdraw_treasury` takes UTXOs that are `Available` or `Withdrawn`, and marks each input `Withdrawn` with the new withdrawal's txid. A withdrawn UTXO can be re-signed only into another withdrawal to the cold address, so a controller replaces a stuck withdrawal at the current fee rate and at most one of them spends it on chain. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
+- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`. It requests at most 8 signatures at once, batch after batch, since the key's signing queue holds 20 requests for every canister on the signing subnet. A withdrawal keeps no partial signatures: nothing is marked withdrawn until every input is signed, and a controller retries with the same or fewer outpoints. `withdraw_treasury` takes UTXOs that are `Available` or `Withdrawn`, and marks each input `Withdrawn` with the new withdrawal's txid. A withdrawn UTXO can be re-signed only into another withdrawal to the cold address, so a controller replaces a stuck withdrawal at the current fee rate and at most one of them spends it on chain. The canister records the cold script each withdrawal pays. A replacement signed after `set_cold_address` changed the cold address pays the new script while the withdrawal it replaces still pays the old one, and the audit log gets a `WithdrawalRedirected` entry for each replaced withdrawal whose recorded script differs or predates the record. Both spend the same inputs, and either can confirm until one does. The canister does not require the replacement's fee rate to beat the old one's, and whoever holds the old cold key can push the old withdrawal with a child-pays-for-parent spend. So the controller must outbid the old transaction's package fee rate and treat the funds as at risk until the replacement confirms. Every input of a lock, unlock, or withdrawal has sequence `0xfffffffd`, which signals replacement, so a later variant can replace an earlier one in the mempool.
 - Ethereum: the EIP-1559 signing hash and the EIP-712 `Spend(txId)` digest. It normalizes `s` to low-S and picks the recovery id `v` that recovers the address of the cached public key. The proxy checks `Spend` with OpenZeppelin 5.7.0 `SignatureChecker`, whose `ECDSA` accepts only 65-byte `(r, s, v)` signatures with low `s`.
 - Re-signing is bounded. One order step signs at most 8 variants, at least 10 minutes apart. Each new variant must change its set of scroll inputs or raise its fee rate. A variant whose set matches any earlier variant's must raise its rate above all of them, since any of them can be the one a mempool holds. Past the cap, the step waits until a controller resets its count, and the audit log records the reset. Cancels have their own bound.
 

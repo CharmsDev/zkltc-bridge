@@ -43,6 +43,8 @@ pub enum Region {
     AvailableUtxos = 14,
     /// `StableCell<u64>`: the sum of every available treasury UTXO
     TreasuryBalance = 15,
+    /// `StableBTreeMap<[u8; 32], Withdrawal>`: each signed treasury withdrawal by txid
+    Withdrawals = 16,
 }
 
 thread_local! {
@@ -78,6 +80,7 @@ mod tests {
             (Region::HeldDeposits, 13),
             (Region::AvailableUtxos, 14),
             (Region::TreasuryBalance, 15),
+            (Region::Withdrawals, 16),
         ];
         for (region, id) in table {
             assert_eq!(region as u8, id, "{region:?}");

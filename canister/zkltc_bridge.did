@@ -28,6 +28,15 @@ type AuditEvent = variant {
     route : blob;
   };
   ControllerAction : record { detail : text };
+  // The treasury withdrawal `withdrawal` spends inputs of `replaces` and pays `to`, not the
+  // `from` that `replaces` pays. `from` is `None` when `replaces` predates withdrawal records.
+  // Txids are in internal byte order.
+  WithdrawalRedirected : record {
+    to : blob;
+    withdrawal : blob;
+    from : opt blob;
+    replaces : blob;
+  };
   RouteOpened : record { route : blob };
   // Appended before the threshold signer is called, so the digest is on record whatever the
   // call returns.
