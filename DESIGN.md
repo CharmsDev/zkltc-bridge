@@ -21,6 +21,8 @@ This document explains how the bridge moves Litecoin to Ethereum as zkLTC and ba
 | `scrolls_ethereum` | `j2w4j-gqaaa-aaaay-aagia-cai` |
 | teeVM | `tacke-5iaaa-aaaay-aae4q-cai` |
 | Charms proxy, Ethereum mainnet | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
+| Charms implementation | The ERC-1967 implementation behind the proxy. Its `APPLY().ETH_VERIFIER_PUBKEY()` must be nonzero (see Proof support). |
+| Spell vk and v16 Falcon public key | `None` in `charms-client/src/pins.rs` until the v16 mainnet deploy pins them. Write-once config. |
 | Header relayer | <https://headers.charms.dev>, keeps `finality_litecoin` fresh |
 
 One zkLTC unit is one litoshi. All amounts in this document are litoshis.
@@ -40,28 +42,28 @@ Each destination has exactly one deposit address, and that address never changes
 
 1. The UI calls `open_route` with the Ethereum destination. The canister derives the Litecoin deposit address for that destination and returns it with a quote.
 2. The user sends LTC to the deposit address.
-3. When the deposit transaction has 24 blocks on top, the relayer submits its `FinalityProof` (raw transaction, index, block hash, Merkle branch). The canister calls `finality_litecoin.certify_final` and credits each output that pays a deposit address.
-4. When the route's credited balance reaches the minimum, the canister opens an order. The order fixes `gross`, `fee`, and `net`, and reserves those deposit outputs.
+3. When the deposit transaction has 24 blocks on top, the relayer submits its `FinalityProof` (raw transaction, index, block hash, Merkle branch). The canister calls `finality_litecoin.certify_final` and credits each output that pays a deposit address and carries no charms. To find charms, it verifies any spell in the transaction. An output with charms stays at the address uncredited. A lock that spent it would have to list that charm's app (`check_input_apps_are_referenced` in `charms-client`), which Invariant 7 forbids.
+4. When the route's held deposits can fill an order (see Order selection), the canister opens one. The order fixes `gross`, `fee`, and `net`, and reserves the selected deposit outputs.
 5. Placeholder. The canister builds and signs an Ethereum `transact` with no inputs and one empty output owned by the gas wallet. Its salt is `SHA-256("zkltc-bridge/v1/placeholder" || order_id)`. The placeholder id is `keccak256("charms/ethereum/tx/v1" || chainid || proxy || keccak256(abi.encode(gas_wallet, salt)) || spell_cbor)`, so the canister knows it and its beam hash before the transaction lands. The relayer broadcasts the transaction.
-6. Lock. After the placeholder is included, the relayer builds the Litecoin lock spell and proves it through teeVM. Output 0 carries `net` zkLTC, beams to the placeholder, and pays its dust to the treasury. Output 1 is a scroll that holds `net` litoshis. One more output pays the treasury. The canister checks the transaction and signs each deposit input. The relayer broadcasts it.
+6. Lock. After the canister proves that the placeholder output exists (see below), the relayer builds the Litecoin lock spell and proves it through teeVM. Output 0 carries `net` zkLTC, beams to the placeholder, and pays its dust to the treasury. Output 1 is a scroll that holds `net` litoshis. One more output pays the treasury the exact amount Invariant 4 fixes. The canister checks the transaction and signs each deposit input. The relayer broadcasts it.
 7. Lock finality. After 24 blocks the relayer submits the lock's `FinalityProof`. The canister calls `certify_final`. The relayer keeps the certificate, because the claim proof needs it.
 8. Claim. The relayer proves the Ethereum claim spell. It spends the placeholder, takes the beamed lock output as that input's beam source, and creates one output owned by the destination with `net` zkLTC. The canister checks the calldata and signs it from the gas wallet. The relayer broadcasts it.
-9. Delivered. The canister confirms that the claim output exists and is owned by the destination. The user sees the zkLTC ERC-20 balance. Wallets see that balance only after someone calls `ensureToken` once for the zkLTC app, which deploys its ERC-20 clone.
+9. Delivered. The canister proves that the claim output exists at a finalized block, is Plain, holds `net` zkLTC, and is owned by the destination. The user sees the zkLTC ERC-20 balance. Wallets see that balance only after someone calls `ensureToken` once for the zkLTC app, which deploys its ERC-20 clone.
 
-The canister locks the user's LTC only after the placeholder exists. If the Ethereum side cannot proceed, the LTC stays in the deposit outputs, and only the canister can spend them.
+The canister signs the lock only after it proves that, at a finalized block, `head` for the placeholder's output 0 has the gas wallet as owner and kind `Empty`. The lock beams its zkLTC to that output, and the claim must spend it. A lock signed for a missing placeholder would strand the zkLTC until the placeholder lands. A reverted placeholder leaves its anchor unused, so the canister sends it again with the same salt. The proof also confirms that the canister computed the placeholder id correctly. The canister also signs a lock only while the pinned implementation accepts proofs, because the claim is a proved spell (see Proof support). Until the lock is signed, the LTC stays in the deposit outputs, and only the canister can spend them.
 
 ## zkLTC to LTC
 
 1. The UI calls `open_route` with the Litecoin destination. The canister derives the Ethereum deposit address `D` for that destination and returns it with a quote.
 2. The user calls `transfer(D, amount)` on the zkLTC ERC-20. The Charms ledger creates a zkLTC UTXO owned by `D`.
-3. The relayer reads `utxosOf(zkltc_app_key, D)` at the `finalized` block tag and submits each UTXO with its opening. The canister credits them.
-4. When the route's credited balance reaches the minimum, the canister opens an order. It reserves one treasury Litecoin UTXO as the beam anchor. The beam hash is `SHA-256(UtxoId::to_bytes(anchor))`.
-5. Beam-out. The canister builds the Ethereum spell itself. The inputs are the order's UTXOs at `D`. Output 0 has owner `address(0)`, carries `gross` zkLTC, and is listed in `beamedOuts` with the anchor's hash. This is a native spell, so it needs no proof. The canister signs EIP-712 `Spend(txId)` with the key of `D` and signs the transaction from the gas wallet, so `D` needs no ETH. The relayer broadcasts it.
+3. The relayer lists the zkLTC UTXOs at `D` with `utxosOf(zkltc_app_key, D)` at the `finalized` block tag. For each one it submits an `eth_getProof` storage proof of the UTXO's `head` record. The canister checks the proof against a finalized state root from its light client (see Ethereum proofs). It credits the UTXO only if `owner == D`, the kind is Plain, and `link` is the zkLTC app key, and it takes the amount from the proof. It never credits a Bundle UTXO. As a beam-out input, a Bundle makes the spell non-native, and `applySpell` reverts with `ProofRequired`.
+4. When the route's held deposits can fill an order (see Order selection), the canister opens one. It reserves one treasury Litecoin UTXO as the beam anchor. The beam hash is `SHA-256(UtxoId::to_bytes(anchor))`.
+5. Beam-out. The canister builds the Ethereum spell itself. The inputs are the order's UTXOs at `D`. Output 0 has owner `address(0)`, carries `gross` zkLTC, and is listed in `beamedOuts` with the anchor's hash. This is a native spell, so it needs no proof. Before it signs, the canister proves that the proxy still runs the pinned implementation (see Proof support). The canister signs EIP-712 `Spend(txId)` with the key of `D` and signs the transaction from the gas wallet, so `D` needs no ETH. The relayer broadcasts it.
 6. Beam-out finality. The canister calls `scrolls_ethereum.certify_final` for the beam-out id. That canister checks `beamSourceAt` at the finalized beacon header.
-7. Unlock. The relayer builds and proves the Litecoin spell. Input 0 is the anchor, with the beamed `gross` zkLTC as its beam source. The next inputs are scrolls that hold at least `gross` litoshis. The spell burns `gross` zkLTC, pays `net` litoshis to the destination, returns any rest to a new scroll, and pays the remainder to the treasury. teeVM signs the scroll inputs. The canister checks the transaction and signs the anchor input. The relayer broadcasts it.
+7. Unlock. The relayer builds and proves the Litecoin spell. Input 0 is the anchor, with the beamed `gross` zkLTC as its beam source. The next inputs are scrolls that hold at least `gross` litoshis. The spell burns `gross` zkLTC, pays `net` litoshis to the destination, returns any rest to a new scroll, and pays the treasury the exact amount Invariant 4 fixes. teeVM signs the scroll inputs. The canister checks the transaction and signs the anchor input. The relayer broadcasts it.
 8. Delivered. After 24 blocks the canister certifies the unlock with `finality_litecoin`.
 
-Any zkLTC holder can redeem any scroll, so another redemption can spend a chosen scroll first. The relayer then builds a new unlock with other scrolls. Every unlock variant spends the same anchor, so at most one variant confirms.
+Any zkLTC holder can redeem any scroll, so another redemption can spend a chosen scroll first. The relayer then builds a new unlock with other scrolls. Every unlock variant spends the same anchor, so at most one variant confirms. Re-signing is bounded (see Signatures).
 
 ## Canister data model
 
@@ -77,7 +79,8 @@ enum DepositId { Ltc(OutPoint), Eth(EthUtxoRef) }
 struct Deposit { route: RouteId, amount: Litoshis, state: DepositState }
 enum DepositState { Held, Committed(OrderId), Settled(OrderId) }
 
-struct Order { route: RouteId, deposits: Vec<DepositId>, gross: Litoshis, fee: Litoshis, net: Litoshis, step: Step }
+struct Order { route: RouteId, deposits: Vec<DepositId>, gross: Litoshis, fee: Litoshis, net: Litoshis, step: Step, signs: SignBudget }
+struct SignBudget { variants: u8, last_signed_at: u64 }       // resets when the step advances
 enum Step { ToEth(ToEthStep), ToLtc(ToLtcStep) }
 enum ToEthStep {
 	Placeholder { salt: [u8; 32], tx: EthTxRef },
@@ -95,7 +98,8 @@ struct LtcUtxo { value: Litoshis, owner: LtcKey, state: UtxoState } // keyed by 
 enum LtcKey { Deposit(RouteId), Treasury }
 enum UtxoState { Available, Reserved(OrderId), Spent(Txid) }
 
-struct EthTxRef { nonce: u64, max_fee_per_gas: u128, raw: Vec<u8> }   // gas wallet nonce ledger entry
+struct EthTxRef { nonce: u64, purpose: GasTx, max_fee_per_gas: u128, gas_limit: u64, raw: Vec<u8>, signed_at: u64 } // gas wallet nonce ledger entry
+enum GasTx { Order(OrderId), Cancel { attempt: u8 } }
 struct Quote { inputs: FeeInputs, total_cost: Litoshis, fee_floor: Litoshis, min_amount: Litoshis, expires_at: u64 }
 struct AuditEntry { seq: u64, time: u64, caller: Principal, event: AuditEvent }
 ```
@@ -125,6 +129,9 @@ The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep
 | 5 | `StableBTreeMap<u64, EthTxRef>` | Gas wallet nonce ledger |
 | 6 | `StableCell<FeeState>` | Current fee inputs, bounds, and fee totals |
 | 7, 8 | `StableLog<AuditEntry>` | Append-only audit log, index and data |
+| 9 | `StableCell<LightClient>` | Beacon light client store: checkpoint, sync committees, finalized header |
+
+Spell verification (Invariant 7) passes `spell_vk` and `v16_falcon_pubkey` to `charms-client`. At `78edd763` both are `None` in `charms-client/src/pins.rs` until the v16 deploy pins them. They join `Config` as write-once pins, which changes the stored format to `StoredConfig::V2`. The canister keeps reading V1 records, and an upgrade argument sets the two values once on a V1 record. V2 also holds the pinned Charms implementation, the one config value that controllers can change.
 
 ### Fee accounting
 
@@ -149,21 +156,39 @@ The destination bytes are canonical. An Ethereum destination is its 20 bytes. A 
 
 The canister controllers can upgrade the code, so they can do anything the code can do. The controller set is the root of trust.
 
+### Signatures
+
+The canister computes every digest it signs. It never signs a digest that the relayer supplies.
+
+- Litecoin: the BIP-143 `SIGHASH_ALL` digest of each input it signs, with the input amount taken from the verified creating transaction. It normalizes `s` to low-S, DER-encodes the signature, and appends the sighash byte `0x01`.
+- Ethereum: the EIP-1559 signing hash and the EIP-712 `Spend(txId)` digest. It normalizes `s` to low-S and picks the recovery id `v` that recovers the address of the cached public key. The proxy checks `Spend` with OpenZeppelin 5.7.0 `SignatureChecker`, whose `ECDSA` accepts only 65-byte `(r, s, v)` signatures with low `s`.
+- Re-signing is bounded. One order step signs at most 8 variants, at least 10 minutes apart. Each new variant must change its scroll inputs or raise its fee rate. Past the cap, the step waits until a controller resets its count, and the audit log records the reset. Cancels have their own bound.
+
+### Gas wallet nonces
+
+One gas wallet sends every Ethereum transaction, so a stuck nonce blocks every later one.
+
+- The canister gives an order a nonce only when it signs that order's transaction, and only if the order's gas budget covers the current clamped fee inputs. An order whose budget falls short waits without a nonce.
+- At most 4 nonces are signed and unconfirmed at once. The canister reads the confirmed nonce from a light client proof of the gas wallet account.
+- A replacement at the same nonce supersedes the earlier transaction. Only one of them can confirm, so the order's gas authorization is the highest variant, not the sum.
+- After a nonce stays unconfirmed for 30 minutes, the canister can sign a cancel for it: `to` is the gas wallet, `value = 0`, `data = 0x`, and `gas_limit = 21_000`. Its fees are within the clamped fee inputs and at least 10% above the stuck transaction's, as mempool replacement requires. The canister signs at most 3 cancels per nonce, 30 minutes apart. `FeeState` charges cancels to the treasury, not to an order.
+- When the nonce confirms, the canister checks at a finalized block whether the order's transaction took effect. If it did not, the canister signs the same calldata again at a new nonce. The `ethTxId` does not depend on the gas wallet nonce, and a cancelled spell leaves its anchor unused, so the spell, the salt, and the `Spend` signature stay valid.
+
 ## Security invariants
 
 The relayer is untrusted for custody. Each relayer input is either evidence that the canister checks or a hint whose worst effect is a reverted transaction or a stall. Before it signs, the canister enforces these rules.
 
 1. **Destination binding.** A route's funds go only to that route's destination. That means the claim output owner for LTC to zkLTC and the payout `scriptPubKey` for zkLTC to LTC. No method, including a controller method, redirects them.
-2. **Finality first.** The canister signs a lock only for deposits that `finality_litecoin` certified. It signs a claim only after `finality_litecoin` certified the lock. It signs an unlock only after `scrolls_ethereum` certified the beam-out.
+2. **Finality first.** The canister credits a Litecoin deposit only after `finality_litecoin` certifies it. It credits an Ethereum deposit only after it checks a proof of the deposit's `head` record against a finalized state root. It signs a lock only after it proves that the placeholder exists, a claim only after `finality_litecoin` certified the lock, and an unlock only after `scrolls_ethereum` certified the beam-out. Neither a relayer claim nor an RPC answer counts as evidence.
 3. **Exact amounts.** For LTC to zkLTC, minted zkLTC and scroll litoshis both equal `net`. For zkLTC to LTC, burned zkLTC equals `gross` and the payout equals `net`. The canister takes every input amount from the raw creating transaction and checks that its hash equals the outpoint's txid. It never takes an amount from the relayer.
-4. **Fee bounds.** `fee >= fee_floor` and `gross >= min_amount`. The network fees the canister authorizes for one order never exceed that order's fee.
+4. **Fee bounds.** `fee >= fee_floor` and `gross >= min_amount`. A Litecoin transaction's miner fee is at most `min(fee_remaining, ceil(vsize * ltc_feerate))`. `fee_remaining` is the order's fee minus the network fees already authorized for it. `vsize` is the canister's upper bound on the signed transaction's virtual size. `ltc_feerate` is the clamped fee input. The treasury output is exact: `fee - dust - miner_fee` in a lock and `anchor_value + fee - miner_fee` in an unlock, so the miner fee never draws on the anchor. The transaction has no outputs besides the ones its flow names. An Ethereum transaction's `max_fee_per_gas` and `gas_limit` are at most the clamped fee inputs, and a same-nonce replacement counts once.
 5. **No replay or double spend.** Each order reserves its canister-owned inputs, including the beam anchor, and every variant the canister signs for that order spends those same inputs. Only scroll inputs may change between variants, when another redemption spends a scroll first. Each placeholder salt comes from the order id, and the Charms contract rejects a reused anchor with `AnchorUsed`. A `Spend(txId)` signature binds one `ethTxId`, which commits to the chain id and the proxy.
-6. **Fixed transaction shapes.** The canister signs five shapes only: the Litecoin lock, the Litecoin unlock, the placeholder, the claim, and the beam-out. A controller can also withdraw treasury LTC to a configured cold address. Gas wallet transactions always call `transact` on the proxy with `value = 0` and the pinned chain id.
-7. **Valid spells.** The canister verifies the v16 Falcon-1024 proof of every Litecoin spell it co-signs. The spell's apps are exactly the pinned zkLTC `t` and `s` pair. Every scroll output is in `tx.scrolls` and not in `beamed_outs`. In a lock, `beamed_outs` names only the order's placeholder.
+6. **Fixed transaction shapes.** The canister signs six shapes only: the Litecoin lock, the Litecoin unlock, the placeholder, the claim, the beam-out, and the gas wallet cancel. A controller can also withdraw treasury LTC to a configured cold address. Gas wallet transactions call `transact` on the proxy with `value = 0` and the pinned chain id. The one exception is the cancel, a 0-value transfer to the gas wallet itself with empty data and 21,000 gas, signed only for a nonce stuck past its timeout.
+7. **Valid spells.** The canister verifies the v16 Falcon-1024 proof of every Litecoin spell it co-signs, with the pinned spell vk and Falcon public key. The spell's apps are exactly the pinned zkLTC `t` and `s` pair. Every scroll output is in `tx.scrolls` and not in `beamed_outs`. In a lock, `beamed_outs` names only the order's placeholder.
 8. **Litecoin host.** Input 0 of every Litecoin spell is a Litecoin-created UTXO, which zkLTC's `hosted_on_litecoin` rule requires.
 9. **Reserved outputs stay reserved.** A placeholder or a beam anchor is spent only by its own order's claim or unlock.
-10. **Intent before await.** A signing step stores the exact message digest and its audit entry before it calls the threshold signer. A retry of the same variant signs the same digest.
-11. **Write-once pins.** The zkLTC identity and vk, the proxy, the chain id, the finality canisters, and the key name never change in place. A change means a new canister with new keys.
+10. **Intent before await.** A signing step computes the message digest itself and stores it with its audit entry before it calls the threshold signer. A retry of the same variant signs the same digest.
+11. **Write-once pins.** The zkLTC identity and vk, the proxy, the chain id, the finality canisters, the spell vk, the v16 Falcon public key, and the key name never change in place. A change means a new canister with new keys.
 12. **Certified answers.** `open_route` is an update call, so a deposit address reaches the UI with a certified response.
 
 ## Fees
@@ -178,7 +203,7 @@ fee(amount) = max(fee_floor, ceil(amount * 5 / 1000))   for amount >= min_amount
 net         = amount - fee
 ```
 
-- `ltc_fees` is the miner fee of the bridge's Litecoin transaction for the order, plus the dust the lock leaves on the beamed output. It grows with the number of inputs.
+- `ltc_fees` is the miner fee of the bridge's Litecoin transaction for the order, plus the dust the lock leaves on the beamed output. It grows with the number of inputs, so the canister computes it for the inputs an order selects.
 - `eth_gas` is the gas of the order's Ethereum transactions times `max_fee_per_gas`, converted at the LTC/ETH rate. LTC to zkLTC pays for the placeholder and the claim. zkLTC to LTC pays for the beam-out.
 - `proving` is the teeVM charge for the order's runs, plus the cycles the canister spends on threshold signatures and finality certificates (`certify_final` charges 5,000,000,000 cycles).
 - Above the minimum, `amount * 0.005 >= fee_floor`, so the fee is 0.5% of the amount. The `max` keeps `fee >= fee_floor` under rounding.
@@ -186,17 +211,47 @@ net         = amount - fee
 
 An example with assumed inputs: if `total_cost` is 20,000 litoshis, then `fee_floor` is 100,000 litoshis and `min_amount` is 20,000,000 litoshis (0.2 LTC). A 1 LTC deposit pays 500,000 litoshis and receives 99,500,000.
 
-A quote freezes the fee inputs until `expires_at`. An order that opens before its route's quote expires uses that quote. A later order uses the current inputs. The relayer posts fee inputs. The canister clamps each input to controller-set bounds and rejects stale inputs. If gas rises above an order's budget, the order waits.
+A quote freezes the fee inputs until `expires_at`. An order that opens before its route's quote expires uses that quote. A later order uses the current inputs. The relayer posts fee inputs. The canister clamps each input to controller-set bounds and rejects stale inputs. If gas rises above an order's budget, the order waits without taking a gas wallet nonce.
+
+## Order selection
+
+An order spends at most 32 deposits. That cap keeps a beam-out under the `MAX_ITEMS = 64` input limit in `CharmsApply._checkShape`, with room for gas, and keeps a lock far below Litecoin's 100 kvB standard transaction size.
+
+- The canister sorts a route's held deposits largest first. It skips any Litecoin output worth no more than the fee to spend it, `68 vB * ltc_feerate`. A skipped output stays at the address.
+- `total_cost`, `fee_floor`, and `min_amount` depend on the input count. The canister opens an order with the longest largest-first prefix, up to 32 deposits, whose sum reaches `min_amount` for that prefix's input count. A quote shows `min_amount` for one deposit.
+- Deposits outside the order stay held for a later order.
+
+So spam deposits cannot raise a route's minimum or push an order past a size limit. The largest deposits fill an order first, and a smaller deposit joins only if the order still meets its own minimum.
 
 ## Under-minimum deposits
 
 The canister holds a deposit below the minimum. It never refunds one automatically, and it never burns one.
 
-- A credited deposit stays `Held` on its route while the route's held balance is below `min_amount`.
-- When the held balance reaches `min_amount`, all held deposits on the route settle as one order. The canister checks again when a deposit is credited and when the fee inputs change, because the minimum can fall.
+- A credited deposit stays `Held` on its route until an order selects it.
+- The canister runs order selection again when a deposit is credited and when the fee inputs change, because the minimum can fall and a skipped output can become worth spending.
 - The UI shows the held balance and the amount still needed.
 - The canister spends a held deposit only in an order for its own route.
 - A refund needs proof that the requester controls the destination, because the sender of a Litecoin transaction or an ERC-20 transfer can be an exchange or a contract. A refund path that requires a signature from the destination key is a follow-up.
+
+## Ethereum proofs
+
+`scrolls_ethereum` certifies beam-outs only. Its `certify_final` accepts storage proofs only for the `beamSources` key and the ERC-1967 implementation slot, and its interface exposes no finalized state root. The bridge needs more facts from Ethereum, so the canister runs its own beacon light client. It builds the client the way `scrolls_ethereum` does: sync committee checks from `helios-consensus-core` and Merkle Patricia proofs from `alloy-trie`. Controllers set its checkpoint, as they do for `scrolls_ethereum`. The relayer submits light client updates and `eth_getProof` results. The canister checks the sync committee signatures and the proofs, so the relayer cannot forge a finalized fact.
+
+The canister proves these facts against the finalized execution state root.
+
+| Fact | Proof |
+| --- | --- |
+| An Ethereum deposit | `head[utxoKey]` in the proxy's storage: owner `D`, kind Plain, `link` equal to the zkLTC app key, and the amount |
+| The placeholder exists | `head` of the placeholder's output 0: owner the gas wallet, kind `Empty` |
+| The claim landed | `head` of the claim's output 0: owner the destination, kind Plain, amount `net` |
+| The gas wallet nonce | The gas wallet's account proof |
+| The proxy's implementation | The proxy's ERC-1967 implementation slot |
+
+`head` is slot 4 of the frozen storage layout, and `utxoKey = keccak256(abi.encodePacked(txId, uint32 index))`. The first word of a `Head` packs the owner (bits 0 to 159), the kind (160 to 167), the index (168 to 175), and the Plain amount (176 to 239). The third word is `link`. A new implementation could change this layout, which is one reason the canister pins the implementation.
+
+### Proof support
+
+`CharmsApply.applySpell` reverts a spell with `beamedOuts` (`BeamingUnsupported`) and any proved spell (`ProofsUnsupported`) while `ETH_VERIFIER_PUBKEY` is zero. The beam-out has `beamedOuts` and the claim is a proved spell, so both directions need an implementation with a nonzero key. The key is an immutable in the implementation's bytecode, so a storage proof cannot read it. Controllers check `APPLY().ETH_VERIFIER_PUBKEY()` on an implementation before they pin it, and the audit log records each pin. Before it signs a lock or a beam-out, the canister proves that the ERC-1967 slot holds the pinned implementation. A mismatch pauses new locks and beam-outs.
 
 ## Relayer
 
@@ -206,6 +261,7 @@ The relayer is a Rust Cloudflare Worker, in the style of `scrolls/header-relayer
 - Build and prove lock, claim, and unlock spells with the `charms` library, which calls teeVM with the relayer's ICP identity. Submit the result for the canister to check and sign.
 - Broadcast every signed transaction the canister returns. Rebroadcast from the work list after a failure.
 - Submit finality proofs for deposits, locks, unlocks, and beam-outs.
+- Submit beacon light client updates and `eth_getProof` results for the facts in Ethereum proofs.
 - Post fee inputs from public sources.
 
 Every canister method the relayer calls is idempotent, so two relayers can run at once. Cycle-spending methods accept only allow-listed relayer principals. The relayer verifies IC response certificates as `header-relayer` does. Its secrets are the ICP identity and RPC credentials. A leak costs teeVM credit or liveness, not funds. `GET /health` reports the relayer configuration.
@@ -219,17 +275,17 @@ The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/s
 These are real protocol or security gaps. Each has the default this design uses until someone decides otherwise.
 
 1. **Where proving runs.** The design runs the `charms` library in the Worker. At `78edd763`, `cargo check -p charms --no-default-features --target wasm32-unknown-unknown` passes, but the library's teeVM session transport compiles only for WASI p3. The relayer must implement `TeeVmTransport` (`public_keys`, `run_sealed`) over the IC HTTP API. Bundle size and Worker CPU limits are unmeasured. The fallback is the canister calling teeVM itself, which needs HPKE sealing in the canister.
-2. **Spell verification in the canister.** Invariant 7 needs `charms-client` spell verification inside the canister. At `78edd763`, `cargo check -p charms-client --no-default-features --target wasm32-unknown-unknown` passes, and the crate exposes `extract_and_verify_op_return_spell_with_pins`. Wasm size and instruction cost in a canister are unmeasured. Without this check, a bad lock proof leaves LTC at a scroll address with no `s` charm. The Scrolls guest signs any valid spell that spends such an output, so anyone could take it (inferred from the Scrolls guest rules).
+2. **Spell verification in the canister.** Invariant 7 needs `charms-client` spell verification inside the canister. At `78edd763` the crate exposes `extract_and_verify_op_return_spell_with_pins`, but its `cml-chain` dependency pulls `wasm-bindgen` imports into a `wasm32-unknown-unknown` build. One probe canister that calls that method and `eth_tx_id` (Rust 1.101.0, `opt-level = "s"`, LTO) measured 1,404,239 bytes before `ic-wasm shrink`, and a local replica refused to install it because it imports `__wbindgen_placeholder__`. With the patches in `charms/scrolls/Cargo.toml` (no-JS `getrandom` and `chrono`, stub `wasm-bindgen`) and a custom `getrandom`, the same probe measured 930,154 bytes before shrink and 726,580 after, and it installed. Each figure is one build, not a final number. Instruction cost is unmeasured. Without this check, a bad lock proof leaves LTC at a scroll address with no `s` charm. The Scrolls guest signs any valid spell that spends such an output, so anyone could take it (inferred from the Scrolls guest rules).
 3. **Host chain authentication.** The zkLTC README says not to lock mainnet LTC until Charms authenticates the host chain. Charms `78edd763` (#321) commits `host_chain` in spell proofs, so the spell checker, not the app, closes the gap. Mainnet deposits stay off until the deployed `SPELL_VK` includes #321. zkLTC still pins `charms-sdk` `344654d`, from before #321. A rebuild on a newer `charms-sdk` changes the zkLTC vk, which is why the vk is an init argument.
 4. **Shared scroll pool.** Any zkLTC holder can redeem any scroll, so the bridge cannot reserve scrolls. The inspected repositories have no scroll indexer. The bridge knows only the scrolls it created. A partial unlock must leave at least 3,300 litoshis in the new scroll.
-5. **Ethereum reads.** No Charms canister certifies Ethereum transactions other than beam-outs. Placeholder inclusion, claim inclusion, and the gas wallet nonce need another source. The default is the ICP EVM RPC canister with agreement between providers at the `finalized` tag.
+5. **A second light client.** The bridge runs a beacon light client next to the one in `scrolls_ethereum`. It costs cycles and trusts a controller-set checkpoint. If `scrolls_ethereum` gained a method that returns its finalized execution state root, or one that checks a caller's storage proof, the bridge could drop its own client. That is a Charms change.
 6. **Fee input trust.** The inspected repositories have no authenticated source for the Litecoin fee rate, Ethereum gas price, LTC/ETH rate, or teeVM prices. `teevm prices` is a CLI command, and its canister interface was not inspected. The default is relayer-posted inputs inside controller bounds, with the per-order spend cap limiting the loss.
 7. **Beamed output dust.** The lock's output 0 keeps its litoshis on Litecoin after its charms beam away. The repositories do not say whether a plain spend of that output is safe for Charms indexers. The design counts the dust as spent.
 8. **Gas wallet funding.** Fees arrive as LTC, and gas is paid in ETH. An operator refills the gas wallet outside the canister. An empty gas wallet stalls new LTC to zkLTC orders before the lock and stalls zkLTC to LTC orders before the beam-out.
-9. **Proxy upgrades.** The Charms proxy admin can upgrade the contract. `scrolls_ethereum` pins the implementation address, so an upgrade pauses zkLTC to LTC until `scrolls_ethereum` is reconfigured.
+9. **Proxy upgrades.** The Charms proxy admin can upgrade the contract. `scrolls_ethereum` and the bridge both pin the implementation address. After an upgrade, the bridge signs no new locks or beam-outs and `scrolls_ethereum` certifies no beam-outs until both are reconfigured. The canister cannot read `ETH_VERIFIER_PUBKEY` itself, so it trusts the controllers' check before each pin.
 10. **External liveness.** Locked LTC depends on teeVM signing for Scrolls keys, which upstream accepts as a risk. `certify_final` needs a header tip less than 2 hours old, which depends on the header relayer.
 11. **Latency.** LTC to zkLTC waits 24 blocks twice, about 2 hours. Lock finality already implies deposit finality, so a later version could sign the lock after 1 confirmation and accept wasted placeholder gas on a reorg.
-12. **Unsupported destinations and assets.** Litecoin MWEB addresses cannot receive a normal output, so `open_route` rejects them. The zero Ethereum address is rejected. ETH or other tokens sent to an Ethereum deposit address are not credited, and no recovery path exists yet.
+12. **Unsupported destinations and assets.** Litecoin MWEB addresses cannot receive a normal output, so `open_route` rejects them. The zero Ethereum address is rejected. ETH or other tokens sent to an Ethereum deposit address are not credited, and neither are Bundle UTXOs or Litecoin outputs with charms. No recovery path exists for them yet.
 13. **Controller trust.** Controllers can replace the code. The design does not yet choose a controller arrangement such as a multisig or an SNS.
 14. **Display decimals.** The zkLTC ERC-20 reports 0 decimals until CHIP-0420 metadata is published. The UI shows amounts in LTC with 8 decimals.
 
