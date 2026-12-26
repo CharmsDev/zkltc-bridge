@@ -1,6 +1,9 @@
 //! The canister's Candid interface. Each update runs its `orders` endpoint with an `IcHost` that
 //! holds the caller the call arrived with.
 
+#[cfg(feature = "fixtures")]
+use std::cell::Cell;
+
 use candid::{CandidType, Deserialize, Principal};
 use ic_cdk::{api::msg_caller, init, post_upgrade, query, update};
 
@@ -68,6 +71,21 @@ impl IcHost {
     }
 }
 
+/// How every threshold signature ends while `fixture_fault_signatures` has set it.
+#[cfg(feature = "fixtures")]
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureFault {
+    /// The signer replies, and the message that would commit the signature traps.
+    Lost,
+    /// The signer rejects the call.
+    Failed,
+}
+
+#[cfg(feature = "fixtures")]
+thread_local! {
+    static SIGNATURE_FAULT: Cell<Option<SignatureFault>> = const { Cell::new(None) };
+}
+
 impl Host for IcHost {
     fn now(&self) -> u64 {
         ic_cdk::api::time() / 1_000_000_000
@@ -90,7 +108,18 @@ impl Host for IcHost {
     }
 
     async fn sign(&self, path: &DerivationPath, digest: &[u8; 32]) -> Result<[u8; 64], CallError> {
-        ecdsa::sign(path, digest).await
+        #[cfg(feature = "fixtures")]
+        if SIGNATURE_FAULT.get() == Some(SignatureFault::Failed) {
+            return Err(CallError::Call(
+                "fixture: the signer rejected the call".to_string(),
+            ));
+        }
+        let signature = ecdsa::sign(path, digest).await;
+        #[cfg(feature = "fixtures")]
+        if SIGNATURE_FAULT.get() == Some(SignatureFault::Lost) {
+            ic_cdk::trap("fixture: the signature is lost");
+        }
+        signature
     }
 
     async fn certify_litecoin(&self, proof: &FinalityProof) -> Result<FinalityCert, CallError> {
@@ -425,6 +454,12 @@ async fn fixture_trap_holding_order(order: OrderId) {
         .unwrap_or_else(|err| ic_cdk::trap(err.to_string()));
     let _ = ic_cdk::call::Call::bounded_wait(ic_cdk::api::canister_self(), "fee_state").await;
     ic_cdk::trap("fixture trap after an await");
+}
+
+#[cfg(feature = "fixtures")]
+#[update]
+fn fixture_fault_signatures(fault: Option<SignatureFault>) {
+    SIGNATURE_FAULT.set(fault);
 }
 
 ic_cdk::export_candid!();

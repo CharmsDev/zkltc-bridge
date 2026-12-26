@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, consensus::serialize};
 use candid::{CandidType, Deserialize, Principal, utils::ArgumentEncoder};
-use harness::{Env, START_SLOT};
+use harness::{BRIDGE_WASM, Env, START_SLOT, Wasm};
 use zkltc_bridge::{
     api::{DestinationArg, OrderView, RouteView, TreasuryView},
+    audit::{AuditEntry, AuditEvent},
     calls::FinalityProof,
     config::InitArgs,
     eth::{self, EthAddress, EthUtxoRef, Head, ZkltcToken},
@@ -78,6 +79,15 @@ pub fn fee_inputs() -> FeeInputs {
         eth_priority_fee_per_gas: 1_000_000,
         litoshis_per_eth: 3_000_000_000,
         proving: 5_000,
+    }
+}
+
+/// `inputs` with both Ethereum fees `percent` higher, rounded up as a replacement must be.
+pub fn raised(inputs: FeeInputs, percent: u128) -> FeeInputs {
+    FeeInputs {
+        eth_max_fee_per_gas: (inputs.eth_max_fee_per_gas * (100 + percent)).div_ceil(100),
+        eth_priority_fee_per_gas: (inputs.eth_priority_fee_per_gas * (100 + percent)).div_ceil(100),
+        ..inputs
     }
 }
 
@@ -227,7 +237,11 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn start() -> Self {
-        let env = Env::start_with(pinned);
+        Self::start_with_wasm(&BRIDGE_WASM)
+    }
+
+    pub fn start_with_wasm(wasm: &'static Wasm) -> Self {
+        let env = Env::start_with_wasm(wasm, pinned);
         let controller = env.controller;
         let ok = |result: Result<(), Error>| result.expect("the controller sets it");
         ok(env
@@ -330,11 +344,38 @@ impl Bridge {
         self.query("fee_state", ())
     }
 
+    pub fn audit_log(&self) -> Vec<AuditEntry> {
+        let mut log = Vec::new();
+        loop {
+            let page: Vec<AuditEntry> = self.query("audit_log", (log.len() as u64, 100u64));
+            if page.is_empty() {
+                return log;
+            }
+            log.extend(page);
+        }
+    }
+
+    /// The digests the bridge asked the threshold signer for, oldest first.
+    pub fn sign_requests(&self) -> Vec<[u8; 32]> {
+        self.audit_log()
+            .into_iter()
+            .filter_map(|entry| match entry.event {
+                AuditEvent::SignRequested { digest, .. } => Some(digest),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn posted_inputs(&self) -> FeeInputs {
         self.fee_state()
             .posted
             .expect("fee inputs are posted")
             .inputs
+    }
+
+    pub fn post_fee_inputs(&self, inputs: FeeInputs) {
+        self.call::<Result<(), Error>>("post_fee_inputs", (inputs,))
+            .expect("the relayer posts fee inputs");
     }
 
     pub fn credit_ltc(&self, tx: &Transaction) -> Result<Credited, Error> {

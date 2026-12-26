@@ -2,7 +2,7 @@
 //! installed, and small helpers to call them.
 //!
 //! The PocketIC server is the binary at `POCKET_IC_BIN`. Each wasm is read from the path in its
-//! [`Wasm::env_var`], else from the root workspace's `target/wasm32-unknown-unknown/release/`.
+//! [`Wasm::env_var`], else from its [`Wasm::target_dir`] in the root workspace.
 
 use std::{
     any::type_name,
@@ -37,24 +37,43 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 const INSTALL_RATE_LIMIT_ROUNDS: usize = 20;
 
-/// A canister module: the variable that names its path, and its file name in the root workspace's
-/// wasm release build.
+const RELEASE_BUILD: &str = "cargo build --locked --release --target wasm32-unknown-unknown";
+
+/// A canister module: the variable that names its path, and where the root workspace's wasm
+/// release build puts it.
 pub struct Wasm {
     pub env_var: &'static str,
     pub file_name: &'static str,
+    pub target_dir: &'static str,
+    /// The command, run in the repository root, that builds it into `target_dir`.
+    pub build: &'static str,
 }
 
 pub const BRIDGE_WASM: Wasm = Wasm {
     env_var: "ZKLTC_BRIDGE_WASM",
     file_name: "zkltc_bridge.wasm",
+    target_dir: "target",
+    build: RELEASE_BUILD,
+};
+/// The bridge built with its `fixtures` feature, which adds the `fixture_*` methods.
+pub const BRIDGE_FIXTURES_WASM: Wasm = Wasm {
+    env_var: "ZKLTC_BRIDGE_FIXTURES_WASM",
+    file_name: "zkltc_bridge.wasm",
+    target_dir: "target/fixtures",
+    build: "cargo build --locked --release --target wasm32-unknown-unknown -p zkltc_bridge \
+            --features fixtures --target-dir target/fixtures",
 };
 pub const FINALITY_LITECOIN_WASM: Wasm = Wasm {
     env_var: "MOCK_FINALITY_LITECOIN_WASM",
     file_name: "mock_finality_litecoin.wasm",
+    target_dir: "target",
+    build: RELEASE_BUILD,
 };
 pub const SCROLLS_ETHEREUM_WASM: Wasm = Wasm {
     env_var: "MOCK_SCROLLS_ETHEREUM_WASM",
     file_name: "mock_scrolls_ethereum.wasm",
+    target_dir: "target",
+    build: RELEASE_BUILD,
 };
 
 impl Wasm {
@@ -62,17 +81,20 @@ impl Wasm {
         let path = std::env::var_os(self.env_var).map_or_else(
             || {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../target/wasm32-unknown-unknown/release")
+                    .join("..")
+                    .join(self.target_dir)
+                    .join("wasm32-unknown-unknown/release")
                     .join(self.file_name)
             },
             PathBuf::from,
         );
         std::fs::read(&path).unwrap_or_else(|err| {
             panic!(
-                "cannot read {} at {}: {err}. Run `cargo build --locked --release --target \
-                 wasm32-unknown-unknown` in the repository root, or set {} to the wasm's path.",
+                "cannot read {} at {}: {err}. Run `{}` in the repository root, or set {} to the \
+                 wasm's path.",
                 self.file_name,
                 path.display(),
+                self.build,
                 self.env_var
             )
         })
@@ -110,6 +132,7 @@ pub struct Env {
     pub scrolls_ethereum: Principal,
     /// The caller that [`Env::update_with_cycles`] calls from.
     pub forwarder: Principal,
+    bridge_wasm: &'static Wasm,
 }
 
 impl Env {
@@ -120,6 +143,14 @@ impl Env {
 
     /// Starts an instance whose bridge is installed with `edit(test_init_args(..))`.
     pub fn start_with(edit: impl FnOnce(InitArgs) -> InitArgs) -> Self {
+        Self::start_with_wasm(&BRIDGE_WASM, edit)
+    }
+
+    /// Starts an instance whose bridge runs `bridge_wasm`, installed and upgraded with it.
+    pub fn start_with_wasm(
+        bridge_wasm: &'static Wasm,
+        edit: impl FnOnce(InitArgs) -> InitArgs,
+    ) -> Self {
         let server = std::env::var_os("POCKET_IC_BIN").unwrap_or_else(|| {
             panic!("set POCKET_IC_BIN to the path of the PocketIC {LATEST_SERVER_VERSION} server")
         });
@@ -146,7 +177,7 @@ impl Env {
         );
         let init_args = edit(test_init_args(finality_litecoin, scrolls_ethereum));
         let bridge = install(
-            BRIDGE_WASM.read(),
+            bridge_wasm.read(),
             encode_one(init_args).expect("init args encode"),
         );
         Self {
@@ -156,6 +187,7 @@ impl Env {
             finality_litecoin,
             scrolls_ethereum,
             forwarder,
+            bridge_wasm,
         }
     }
 
@@ -226,12 +258,13 @@ impl Env {
     /// Upgrades the bridge to the same wasm, passing `args` to `post_upgrade`.
     pub fn upgrade_bridge(&self, args: impl ArgumentEncoder) -> Result<(), RejectResponse> {
         let arg = encode_args(args).expect("upgrade args encode");
+        let wasm = self.bridge_wasm.read();
         // A costly install rate-limits the next one until enough rounds pass. A subnet runs rounds
         // on its own; PocketIC runs one per tick.
         for _ in 0..INSTALL_RATE_LIMIT_ROUNDS {
             match self.pic.upgrade_canister(
                 self.bridge,
-                BRIDGE_WASM.read(),
+                wasm.clone(),
                 arg.clone(),
                 Some(self.controller),
             ) {
