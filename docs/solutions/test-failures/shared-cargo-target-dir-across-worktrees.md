@@ -44,7 +44,7 @@ Give each worktree its own target directory. Cargo's default is `target/` at the
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
 ```
 
-Also remove any `build.target-dir` key from `$CARGO_HOME/config.toml` and from any `.cargo/config.toml` in or above the worktree.
+Also remove any `build.target-dir` key from `$CARGO_HOME/config.toml` and from any `.cargo/config.toml` in or above the worktree. Cargo still reads the legacy extensionless names, `$CARGO_HOME/config` and `.cargo/config`, so check those too.
 
 In each verification script, prove that the run compiled this worktree. Touch the crate root so cargo recompiles it. Then fail the script when the log has no `Compiling` or `Checking` line for this worktree's `canister/`:
 
@@ -52,8 +52,10 @@ In each verification script, prove that the run compiled this worktree. Touch th
 set -o pipefail
 root=$(git rev-parse --show-toplevel)
 touch "$root/canister/src/lib.rs"
-cargo test --locked --workspace 2>&1 | tee /tmp/cargo-test.log || exit 1
-grep -qE "(Compiling|Checking) zkltc_bridge v0\.1\.0 \(${root//./\\.}/canister\)" /tmp/cargo-test.log ||
+log=$(mktemp)
+cargo test --locked --workspace 2>&1 | tee "$log" || exit 1
+grep -qF -e "Compiling zkltc_bridge v0.1.0 ($root/canister)" \
+	-e "Checking zkltc_bridge v0.1.0 ($root/canister)" "$log" ||
 	{ echo "zkltc_bridge was not compiled from $root" >&2; exit 1; }
 ```
 
@@ -100,7 +102,8 @@ printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n' >canist
 printf 'pub fn value() -> u32 {\n    1\n}\n\n#[test]\nfn value_is_one() {\n    assert_eq!(value(), 1);\n}\n' >canister/src/lib.rs
 git add -A && git -c user.name=x -c user.email=x@x commit -qm init
 git worktree add -q "$base/a" -b a && git worktree add -q "$base/b" -b b
-sed -i 's/^    1$/    2/' "$base/b/canister/src/lib.rs" && sleep 1.1
+printf 'pub fn value() -> u32 {\n    2\n}\n\n#[test]\nfn value_is_one() {\n    assert_eq!(value(), 1);\n}\n' >"$base/b/canister/src/lib.rs"
+sleep 1.1
 export CARGO_TARGET_DIR=$base/shared
 for tree in a b; do
 	echo "== cargo test in $tree"
