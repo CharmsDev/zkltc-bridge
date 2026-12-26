@@ -222,8 +222,9 @@ async fn sign_spend(host: &impl Host, id: OrderId, route: &Route) -> Result<(), 
     Ok(())
 }
 
-/// Checks and stores the claim's spell proof. A stored proof stays, since the claim's calldata
-/// may already be signed with it.
+/// Checks and stores the claim's spell proof, replacing a stored one while the claim holds no
+/// nonce. A nonce clears only after it passed without the claim, so no claim signed with the old
+/// proof is outstanding. While the claim holds a nonce, its proof stays.
 fn store_claim_proof(
     id: OrderId,
     order: &mut Order,
@@ -233,7 +234,7 @@ fn store_claim_proof(
     let spell = match &order.step {
         Step::ToEth(ToEthStep::Claim {
             placeholder,
-            proof: None,
+            nonce: None,
             ..
         }) => claim_spell(order, route, *placeholder)?,
         _ => return Ok(()),

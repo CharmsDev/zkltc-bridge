@@ -733,6 +733,43 @@ fn claim_proof_must_verify_and_stays_once_stored() {
 }
 
 #[test]
+fn a_claim_that_reverted_signs_again_with_a_new_proof() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    let proof = claim_proof(&spell);
+    let mut reverting = proof.clone();
+    reverting[32..96].fill(1);
+    block_on(engine::sign_eth(&b.host, id, Some(reverting.clone()))).unwrap();
+
+    b.chain.set_gas_nonce(2);
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Claim { nonce: None, proof: Some(stored), .. }) if stored == reverting
+    ));
+    b.advance(600);
+    let claim = SignedEth {
+        nonce: 2,
+        raw: gas_tx(
+            2,
+            &fee_inputs(),
+            300_000,
+            proxy(),
+            eth::transact_calldata(&spell, [0; 32], &proof, &[]),
+        ),
+    };
+    assert_eq!(
+        block_on(engine::sign_eth(&b.host, id, Some(proof.clone()))).unwrap(),
+        claim
+    );
+    assert_eq!(
+        block_on(engine::sign_eth(&b.host, id, Some(reverting))).unwrap(),
+        claim
+    );
+}
+
+#[test]
 fn delivery_needs_the_placeholder_spent_after_the_lock_proof() {
     let mut b = Bridge::new();
     let (id, _) = order_at_claim(&mut b);
