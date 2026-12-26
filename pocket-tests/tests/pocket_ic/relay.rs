@@ -2,13 +2,13 @@
 //! bridge's light client, marks Litecoin transactions final in the mock, and calls the bridge the
 //! way the relayer service does.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, consensus::serialize};
 use candid::{CandidType, Deserialize, Principal, utils::ArgumentEncoder};
 use harness::{BRIDGE_WASM, Env, START_SLOT, Wasm};
 use zkltc_bridge::{
-    api::{DestinationArg, OrderView, RouteView, TreasuryView},
+    api::{ControlsView, DestinationArg, OrderView, RouteView, TreasuryView},
     audit::{AuditEntry, AuditEvent},
     calls::FinalityProof,
     config::InitArgs,
@@ -19,7 +19,7 @@ use zkltc_bridge::{
         fixtures::{self as light_fx, Account, Attestation, State},
     },
     ltc::fixtures as ltc_fx,
-    model::{Controls, EthState, FeeState, LtcOutPoint, OrderId, PublicKey},
+    model::{DepositAddress, EthState, FeeState, LtcOutPoint, OrderId, PublicKey},
     orders::{Credited, Error},
 };
 
@@ -68,6 +68,9 @@ pub fn pinned(args: InitArgs) -> InitArgs {
         spell_vk: Some(ltc_fx::SPELL_VK.to_vec()),
         v16_falcon_pubkey: Some(ltc_fx::falcon_keypair().1.clone()),
         implementation: Some(implementation().to_string()),
+        eth_verifier_pubkey: Some(
+            eth::fixtures::verifier_pubkey(&eth::fixtures::VERIFIER_SECRET).to_vec(),
+        ),
         ..args
     }
 }
@@ -236,14 +239,16 @@ impl Chain {
     }
 }
 
-/// A bridge installed with every pin, a relayer, fee bounds, fresh fee inputs, its keys fetched,
-/// and a light client checkpoint.
+/// A bridge installed with every pin, a relayer, fee bounds, fresh fee inputs, its root key
+/// fetched, and a light client checkpoint.
 pub struct Bridge {
     pub env: Env,
     pub chain: Chain,
     pub proxy: EthAddress,
     pub gas_wallet: EthAddress,
     pub treasury_key: PublicKey,
+    /// The relayer's hints: each deposit address `open_route` showed, with its destination.
+    hints: RefCell<BTreeMap<DepositAddress, String>>,
 }
 
 impl Bridge {
@@ -266,19 +271,23 @@ impl Bridge {
             .expect("post_fee_inputs replies");
         posted.expect("the relayer posts fee inputs");
 
-        // The bridge fetches its keys on its first Litecoin credit, and a relayer needs the
-        // treasury address before it can fund an anchor.
+        // The bridge fetches its root key on its first credit, and a relayer needs the treasury
+        // address before it can fund an anchor.
         let nothing = payment(0x01, &ScriptBuf::new(), &[1]);
         let credited: Result<Credited, Error> = env
             .update(
                 env.bridge,
                 relayer(),
                 "credit_ltc",
-                (finality_proof(&nothing), None::<Vec<u8>>),
+                (
+                    finality_proof(&nothing),
+                    None::<Vec<u8>>,
+                    Vec::<String>::new(),
+                ),
             )
             .expect("credit_ltc replies");
         assert_eq!(credited, Ok(Credited::default()));
-        let controls: Controls = env
+        let controls: ControlsView = env
             .query(env.bridge, Principal::anonymous(), "controls", ())
             .expect("controls answers");
         let gas_wallet = EthAddress::new(
@@ -307,6 +316,7 @@ impl Bridge {
             proxy,
             gas_wallet,
             treasury_key: controls.treasury_key.expect("the treasury key"),
+            hints: RefCell::default(),
         }
     }
 
@@ -337,9 +347,20 @@ impl Bridge {
             .unwrap_or_else(|reject| panic!("{method} was rejected: {reject}"))
     }
 
+    /// Opens the route to `dest` as the UI does, and keeps the relayer's hint for it.
     pub fn open_route(&self, dest: DestinationArg) -> RouteView {
-        self.call_as::<Result<RouteView, Error>>(stranger(), "open_route", (dest,))
-            .expect("the route opens")
+        let route = self
+            .call_as::<Result<RouteView, Error>>(stranger(), "open_route", (dest,))
+            .expect("the route opens");
+        self.hints
+            .borrow_mut()
+            .insert(route.route.deposit.clone(), route.destination.clone());
+        route
+    }
+
+    /// The destination hinted for `deposit`.
+    pub fn hint(&self, deposit: &DepositAddress) -> Option<String> {
+        self.hints.borrow().get(deposit).cloned()
     }
 
     pub fn order(&self, id: OrderId) -> OrderView {
@@ -389,8 +410,32 @@ impl Bridge {
             .expect("the relayer posts fee inputs");
     }
 
+    /// Credits `tx` with the hinted destinations of its outputs, as the relayer does.
     pub fn credit_ltc(&self, tx: &Transaction) -> Result<Credited, Error> {
-        self.call("credit_ltc", (finality_proof(tx), None::<Vec<u8>>))
+        let destinations: Vec<String> = tx
+            .output
+            .iter()
+            .filter_map(|output| {
+                self.hint(&DepositAddress::Litecoin(output.script_pubkey.to_bytes()))
+            })
+            .collect();
+        self.call(
+            "credit_ltc",
+            (finality_proof(tx), None::<Vec<u8>>, destinations),
+        )
+    }
+
+    /// Credits `utxo` with the destination hinted for its owner, as the relayer does.
+    pub fn credit_eth(
+        &self,
+        utxo: &EthUtxoRef,
+        owner: EthAddress,
+        proofs: EthProofs,
+    ) -> Result<Credited, Error> {
+        self.call(
+            "credit_eth",
+            (*utxo, proofs, self.hint(&DepositAddress::Ethereum(owner))),
+        )
     }
 
     /// Marks `tx` final in the mock and credits it.

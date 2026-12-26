@@ -46,8 +46,8 @@ pub struct Posted {
     pub at: u64,
 }
 
-/// The fee rule a route shows for one deposit. An order that opens before `expires_at` uses
-/// `inputs`.
+/// The fee rule a route shows for one deposit at the current fee inputs. It binds nothing: an
+/// order prices with the inputs current when it opens. `expires_at` is when to ask again.
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quote {
     pub inputs: FeeInputs,
@@ -200,20 +200,6 @@ pub fn quote(
         pricing: pricing(total_cost(direction, 1, &inputs, &bounds.gas)),
         expires_at: now.saturating_add(bounds.quote_ttl_secs),
     })
-}
-
-/// The inputs an order opening at `now` uses: the route's quote until it expires, then the
-/// current inputs.
-pub fn order_inputs(
-    quote: Option<&Quote>,
-    posted: Option<&Posted>,
-    bounds: &FeeBounds,
-    now: u64,
-) -> Result<FeeInputs, FeeError> {
-    match quote {
-        Some(quote) if now < quote.expires_at => Ok(quote.inputs),
-        _ => current(posted, bounds, now),
-    }
 }
 
 /// Upper bound on a lock's virtual size: `n_inputs` deposit inputs, then the dust, scroll,
@@ -724,47 +710,18 @@ mod tests {
     }
 
     #[test]
-    fn a_quote_prices_one_deposit_until_it_expires() {
+    fn a_quote_prices_one_deposit_at_the_current_inputs() {
         let first = Posted {
             inputs: INPUTS,
             at: 1_000,
         };
-        let q = quote(Direction::ToEth, Some(&first), &BOUNDS, 1_000).unwrap();
         assert_eq!(
-            q,
-            Quote {
+            quote(Direction::ToEth, Some(&first), &BOUNDS, 1_000),
+            Ok(Quote {
                 inputs: INPUTS,
                 pricing: pricing(2_320 + 2_940 + 3_200_000 + 25_000),
                 expires_at: 1_900,
-            }
-        );
-        let later = Posted {
-            inputs: FeeInputs {
-                ltc_feerate_kvb: 50_000,
-                ..INPUTS
-            },
-            at: 1_500,
-        };
-        assert_eq!(
-            order_inputs(Some(&q), Some(&later), &BOUNDS, 1_899),
-            Ok(INPUTS)
-        );
-        assert_eq!(
-            order_inputs(Some(&q), Some(&later), &BOUNDS, 1_900),
-            Ok(later.inputs)
-        );
-        assert_eq!(
-            order_inputs(None, Some(&later), &BOUNDS, 1_600),
-            Ok(later.inputs)
-        );
-        // An unexpired quote holds even after the posted inputs go stale.
-        assert_eq!(
-            order_inputs(Some(&q), Some(&first), &BOUNDS, 1_899),
-            Ok(INPUTS)
-        );
-        assert_eq!(
-            order_inputs(Some(&q), Some(&first), &BOUNDS, 1_900),
-            Err(FeeError::Stale)
+            })
         );
     }
 

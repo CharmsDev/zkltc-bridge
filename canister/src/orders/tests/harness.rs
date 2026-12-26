@@ -7,12 +7,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use bitcoin::{
-    Amount, OutPoint, ScriptBuf, Transaction, TxOut,
-    consensus::serialize,
-    hashes::{Hash, HashEngine, sha256},
-};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, consensus::serialize};
 use candid::Principal;
+use ic_secp256k1::PrivateKey;
 
 use crate::{
     audit::{self, AuditEntry, AuditEvent},
@@ -27,8 +24,8 @@ use crate::{
     },
     ltc::{self, fixtures as ltc_fx},
     model::{
-        DepositAddress, DepositId, Destination, LtcOutPoint, Order, OrderId, PublicKey, Route,
-        RouteId,
+        DepositAddress, DepositId, Destination, LtcOutPoint, Order, OrderId, PublicKey, RootKey,
+        Route, RouteId,
     },
     orders::{self as engine, Credited, Error, Host},
     state,
@@ -77,14 +74,23 @@ pub fn stranger() -> Principal {
     Principal::from_slice(&[0x99])
 }
 
-/// The fake threshold key at `path`.
+const ROOT_SECRET: [u8; 32] = [0x2b; 32];
+const ROOT_CHAIN_CODE: [u8; 32] = [0xc4; 32];
+
+/// The fake threshold key at `path` and its chain code, derived by `ic_secp256k1` as the
+/// management canister derives them.
+fn threshold_key(path: &DerivationPath) -> (PrivateKey, [u8; 32]) {
+    PrivateKey::deserialize_sec1(&ROOT_SECRET)
+        .expect("a secp256k1 secret key")
+        .derive_subkey_with_chain_code(&path.reference(), &ROOT_CHAIN_CODE)
+}
+
 pub fn secret(path: &DerivationPath) -> [u8; 32] {
-    let mut engine = sha256::Hash::engine();
-    for part in path.as_slice() {
-        engine.input(&(part.len() as u32).to_be_bytes());
-        engine.input(part);
-    }
-    sha256::Hash::from_engine(engine).to_byte_array()
+    threshold_key(path)
+        .0
+        .serialize_sec1()
+        .try_into()
+        .expect("a secret key has 32 bytes")
 }
 
 pub fn public_key(path: &DerivationPath) -> [u8; 33] {
@@ -107,6 +113,10 @@ pub struct FakeHost {
     /// The transactions `certify_litecoin` was asked about.
     pub certified: RefCell<Vec<Vec<u8>>>,
     pub beam_certified: RefCell<Vec<[u8; 32]>>,
+    /// Every path the management canister was asked for a key at.
+    pub key_requests: RefCell<Vec<DerivationPath>>,
+    /// When set, the management canister answers for the gas wallet with the treasury key.
+    pub wrong_gas_wallet_key: Cell<bool>,
 }
 
 impl Host for FakeHost {
@@ -126,8 +136,18 @@ impl Host for FakeHost {
         *principal == controller()
     }
 
-    async fn public_key(&self, path: &DerivationPath) -> Result<[u8; 33], CallError> {
-        Ok(public_key(path))
+    async fn public_key(&self, path: &DerivationPath) -> Result<RootKey, CallError> {
+        self.key_requests.borrow_mut().push(path.clone());
+        let answered = if self.wrong_gas_wallet_key.get() && *path == DerivationPath::gas_wallet() {
+            DerivationPath::treasury()
+        } else {
+            path.clone()
+        };
+        let chain_code = threshold_key(&answered).1;
+        Ok(RootKey {
+            public_key: PublicKey(public_key(&answered)),
+            chain_code,
+        })
     }
 
     async fn sign(&self, path: &DerivationPath, digest: &[u8; 32]) -> Result<[u8; 64], CallError> {
@@ -199,6 +219,10 @@ pub fn implementation() -> EthAddress {
     EthAddress::new([0xc1; 20]).expect("nonzero")
 }
 
+pub fn verifier_pubkey() -> Vec<u8> {
+    eth::fixtures::verifier_pubkey(&eth::fixtures::VERIFIER_SECRET).to_vec()
+}
+
 pub fn payout_script() -> ScriptBuf {
     ltc::p2wpkh_script(&ltc_fx::public_key(&[0x55; 32]))
 }
@@ -239,6 +263,7 @@ pub fn init_args() -> InitArgs {
         spell_vk: Some(ltc_fx::SPELL_VK.to_vec()),
         v16_falcon_pubkey: Some(ltc_fx::falcon_keypair().1.clone()),
         implementation: Some(implementation().to_string()),
+        eth_verifier_pubkey: Some(verifier_pubkey()),
     }
 }
 
@@ -375,6 +400,14 @@ impl Chain {
         self.set_word(IMPLEMENTATION_SLOT, word);
     }
 
+    /// The live head of `utxo` in the current state.
+    pub fn head(&self, utxo: &EthUtxoRef) -> Option<Head> {
+        let storage = &self.state.accounts[&proxy().bytes()].storage;
+        let words = eth::head_slots(&eth::utxo_key(&utxo.tx_id, utxo.index))
+            .map(|slot| storage.get(&slot).copied().unwrap_or_default());
+        eth::decode_head(&words).expect("a fixture head decodes")
+    }
+
     pub fn set_head(&mut self, utxo: &EthUtxoRef, head: Option<Head>) {
         let words = head.map_or([[0; 32]; 3], |head| eth::encode_head(&head));
         for (slot, word) in head_slots(utxo).into_iter().zip(words) {
@@ -470,6 +503,8 @@ pub fn gas_tx(
 pub struct Bridge {
     pub host: FakeHost,
     pub chain: Chain,
+    /// The relayer's hints: each deposit address `open_route` showed, with its destination.
+    pub hints: RefCell<BTreeMap<DepositAddress, Destination>>,
 }
 
 impl Bridge {
@@ -493,14 +528,21 @@ impl Bridge {
             unannounced: RefCell::default(),
             certified: RefCell::default(),
             beam_certified: RefCell::default(),
+            key_requests: RefCell::default(),
+            wrong_gas_wallet_key: Cell::new(false),
         };
         engine::set_relayers(&host, vec![relayer()]).expect("controller");
         engine::set_fee_bounds(&host, bounds()).expect("valid bounds");
         host.caller.set(relayer());
         engine::post_fee_inputs(&host, fee_inputs()).expect("relayer");
+        block_on(engine::root_key(&host)).expect("the root key derives the gas wallet key");
         let mut chain = Chain::new(Rc::clone(&host.now));
         chain.finalize();
-        Self { host, chain }
+        Self {
+            host,
+            chain,
+            hints: RefCell::default(),
+        }
     }
 
     pub fn as_controller<R>(&self, f: impl FnOnce(&FakeHost) -> R) -> R {
@@ -520,12 +562,49 @@ impl Bridge {
         engine::post_fee_inputs(&self.host, inputs).expect("relayer");
     }
 
+    /// Opens the route to `dest` as the UI does, and keeps the relayer's hint for it.
     pub fn route_to(&self, dest: Destination) -> (RouteId, Route) {
-        block_on(engine::open_route(&self.host, dest)).expect("route opens")
+        let (id, route) = engine::open_route(dest.clone()).expect("route opens");
+        self.hints.borrow_mut().insert(route.deposit.clone(), dest);
+        (id, route)
+    }
+
+    /// The hinted Ethereum destinations of `tx`'s outputs, as the relayer passes them.
+    pub fn destinations(&self, tx: &Transaction) -> Vec<EthAddress> {
+        let hints = self.hints.borrow();
+        tx.output
+            .iter()
+            .filter_map(|output| {
+                match hints.get(&DepositAddress::Litecoin(output.script_pubkey.to_bytes())) {
+                    Some(Destination::Ethereum(address)) => Some(*address),
+                    Some(Destination::Litecoin(_)) | None => None,
+                }
+            })
+            .collect()
     }
 
     pub fn credit_ltc(&self, tx: &Transaction) -> Result<Credited, Error> {
-        block_on(engine::credit_ltc(&self.host, finality_proof(tx), None))
+        block_on(engine::credit_ltc(
+            &self.host,
+            finality_proof(tx),
+            None,
+            self.destinations(tx),
+        ))
+    }
+
+    /// `credit_eth` with the hinted destination of the UTXO's owner, as the relayer calls it.
+    pub fn credit_eth(&self, utxo: &EthUtxoRef, proofs: EthProofs) -> Result<Credited, Error> {
+        let destination = self.chain.head(utxo).and_then(|head| {
+            match self
+                .hints
+                .borrow()
+                .get(&DepositAddress::Ethereum(head.owner))
+            {
+                Some(Destination::Litecoin(script)) => Some(ScriptBuf::from_bytes(script.clone())),
+                Some(Destination::Ethereum(_)) | None => None,
+            }
+        });
+        block_on(engine::credit_eth(&self.host, *utxo, proofs, destination))
     }
 
     pub fn order(&self, id: OrderId) -> Order {

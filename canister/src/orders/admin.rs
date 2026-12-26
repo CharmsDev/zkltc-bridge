@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use bitcoin::{OutPoint, Script, consensus, hashes::Hash};
 use candid::Principal;
 
@@ -9,11 +11,10 @@ use crate::{
     audit::AuditEvent,
     config,
     ecdsa::DerivationPath,
-    eth,
     fees::{FeeBounds, FeeInputs, Posted},
     light::LightError,
     ltc,
-    model::{LtcOutPoint, OrderId, UtxoState},
+    model::{LtcOutPoint, OrderId, UtxoState, Withdrawal},
     state,
 };
 
@@ -100,14 +101,24 @@ pub fn submit_eth_updates(
         .map_err(rejected)
 }
 
-pub fn set_implementation(host: &impl Host, implementation: String) -> Result<(), Error> {
+/// Pins the Charms implementation and its `ETH_VERIFIER_PUBKEY` together.
+pub fn set_implementation(
+    host: &impl Host,
+    implementation: String,
+    eth_verifier_pubkey: Vec<u8>,
+) -> Result<(), Error> {
     require_controller(host)?;
-    let implementation = eth::parse_address(&implementation).map_err(rejected)?;
+    let implementation =
+        config::parse_implementation(&implementation, &eth_verifier_pubkey).map_err(rejected)?;
     let previous = config::set_implementation(implementation);
-    let previous = previous.map_or("none".to_string(), |address| address.to_string());
+    let previous = previous.map_or("none".to_string(), |pin| pin.address.to_string());
     controller_action(
         host,
-        format!("set_implementation {previous} -> {implementation}"),
+        format!(
+            "set_implementation {previous} -> {} key {}",
+            implementation.address,
+            hex::encode(implementation.eth_verifier_pubkey.bytes())
+        ),
     );
     Ok(())
 }
@@ -136,7 +147,9 @@ pub fn reset_sign_budget(host: &impl Host, id: OrderId) -> Result<(), Error> {
 
 /// Sweeps available or withdrawn treasury UTXOs to the cold address and returns the signed
 /// transaction, which the audit entry also holds. Signing withdrawn UTXOs again replaces a stuck
-/// withdrawal at the current fee rate. While it signs, no order reserves an anchor.
+/// withdrawal at the current fee rate. Until one confirms, either can, so a replacement that pays
+/// another script than a withdrawal it replaces is audited as `WithdrawalRedirected`. While it
+/// signs, no order reserves an anchor.
 pub async fn withdraw_treasury(
     host: &impl Host,
     outpoints: Vec<LtcOutPoint>,
@@ -184,12 +197,20 @@ pub async fn withdraw_treasury(
         .map(withdrawable)
         .collect::<Result<Vec<_>, _>>()?;
     let txid = tx.compute_txid().to_byte_array();
+    let mut replaced = BTreeSet::new();
     for outpoint in &outpoints {
         if let Some(mut utxo) = state::treasury_utxo(outpoint) {
+            match utxo.state {
+                UtxoState::Withdrawn(old) => {
+                    replaced.insert(old);
+                }
+                UtxoState::Available | UtxoState::Reserved(_) | UtxoState::Spent(_) => {}
+            }
             utxo.state = UtxoState::Withdrawn(txid);
             state::put_treasury_utxo(*outpoint, utxo);
         }
     }
+    state::put_withdrawal(txid, Withdrawal { to: cold.clone() });
     let raw = consensus::serialize(&tx);
     controller_action(
         host,
@@ -200,5 +221,19 @@ pub async fn withdraw_treasury(
             hex::encode(&raw)
         ),
     );
+    for old in replaced {
+        let from = state::withdrawal(&old).map(|withdrawal| withdrawal.to);
+        if from.as_ref() != Some(&cold) {
+            audit(
+                host,
+                AuditEvent::WithdrawalRedirected {
+                    withdrawal: txid,
+                    replaces: old,
+                    from,
+                    to: cold.clone(),
+                },
+            );
+        }
+    }
     Ok(raw)
 }

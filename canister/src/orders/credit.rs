@@ -1,21 +1,25 @@
-use bitcoin::{Script, hashes::Hash};
+use std::collections::{BTreeMap, BTreeSet};
+
+use bitcoin::{Script, ScriptBuf, hashes::Hash};
 use candid::{CandidType, Deserialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Error, Guard, Host, Lock, Wallet, audit, beam_dest_hash, chain, direction, gas_wallet_address,
-    load_route, pins, prove_pinned, rejected, require_relayer, token, treasury_script, wallet_key,
+    Error, Guard, Host, Lock, Wallet, audit, beam_dest_hash, cached_root_key, chain, deposit_path,
+    direction, gas_wallet_address, load_route, pins, prove_pinned, rejected, require_relayer,
+    root_key, token, treasury_script, wallet_key,
 };
 use crate::{
     audit::AuditEvent,
     calls::FinalityProof,
+    ecdsa,
     eth::{self, EthAddress, EthUtxoRef, Kind},
-    fees::{self, BEAM_DUST, Direction, SCROLL_DUST},
+    fees::{self, BEAM_DUST, Direction, Quote, SCROLL_DUST},
     light::EthProofs,
     ltc,
     model::{
         Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order,
-        OrderId, PublicKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
+        OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
     },
     selection::{self, Candidate, MAX_ORDER_DEPOSITS},
     state,
@@ -32,67 +36,89 @@ pub struct Credited {
     pub orders: Vec<OrderId>,
 }
 
-/// Opens the route to `dest`, or returns it when it exists. Gives the route a quote from the
-/// current fee inputs when it has none or its quote expired.
-pub async fn open_route(host: &impl Host, dest: Destination) -> Result<(RouteId, Route), Error> {
+/// The route to `dest`: the stored one, or the one its first credit stores. Writes nothing, so
+/// any caller may ask for any destination.
+pub fn open_route(dest: Destination) -> Result<(RouteId, Route), Error> {
     let id = dest.route_id();
-    if state::route(&id).is_none() {
-        let key = host.public_key(&super::deposit_path(&dest)).await?;
-        if state::route(&id).is_none() {
-            let deposit = match dest {
-                Destination::Ethereum(_) => {
-                    DepositAddress::Litecoin(ltc::p2wpkh_script(&key).to_bytes())
-                }
-                Destination::Litecoin(_) => {
-                    DepositAddress::Ethereum(eth::address_of(&key).map_err(rejected)?)
-                }
-            };
-            let route = Route {
-                dest,
-                deposit,
-                deposit_key: PublicKey(key),
-                quote: None,
-            };
-            state::put_route(id, route);
-            audit(host, AuditEvent::RouteOpened { route: id.0 });
-        }
+    if let Some(route) = state::route(&id) {
+        return Ok((id, route));
     }
-    let mut route = load_route(&id)?;
-    let now = host.now();
+    Ok((id, derive_route(&cached_root_key()?, dest)?))
+}
+
+/// What one deposit to `dest` pays at the fee inputs current at `now`, while they are fresh. An
+/// order prices with the inputs current when it opens.
+pub fn quote(dest: &Destination, now: u64) -> Option<Quote> {
     let fee_state = state::fee_state();
-    let expired = route.quote.is_none_or(|quote| now >= quote.expires_at);
-    if let (true, Some(bounds)) = (expired, fee_state.bounds) {
-        let quote = fees::quote(
-            direction(&route.dest),
-            fee_state.posted.as_ref(),
-            &bounds,
-            now,
-        );
-        if let Ok(quote) = quote {
-            route.quote = Some(quote);
-            state::put_route(id, route.clone());
+    let bounds = fee_state.bounds?;
+    fees::quote(direction(dest), fee_state.posted.as_ref(), &bounds, now).ok()
+}
+
+/// The route to `dest`, with its deposit key derived from `root`.
+fn derive_route(root: &RootKey, dest: Destination) -> Result<Route, Error> {
+    let key = ecdsa::derive(root, &deposit_path(&dest));
+    let deposit = match &dest {
+        Destination::Ethereum(_) => DepositAddress::Litecoin(ltc::p2wpkh_script(&key.0).to_bytes()),
+        Destination::Litecoin(_) => {
+            DepositAddress::Ethereum(eth::address_of(&key.0).map_err(rejected)?)
         }
+    };
+    Ok(Route {
+        dest,
+        deposit,
+        deposit_key: key,
+    })
+}
+
+/// Stores `route` and audits it, unless it is stored.
+fn store_route(host: &impl Host, id: RouteId, route: Route) {
+    if state::route(&id).is_none() {
+        state::put_route(id, route);
+        audit(host, AuditEvent::RouteOpened { route: id.0 });
     }
-    Ok((id, route))
 }
 
 enum Credit {
-    Deposit(RouteId),
+    /// A deposit to a stored route, or to the named route the credit stores.
+    Deposit(RouteId, Option<Route>),
     Treasury,
 }
 
 /// Credits the charmless outputs of a final Litecoin transaction that pay a deposit address or
-/// the treasury, then opens the orders their routes can fill. `spell` is the off-chain spell of
-/// a transaction that carries one. Crediting an outpoint twice changes nothing.
+/// the treasury, then opens the orders their routes can fill. A deposit address is a stored
+/// route's, or the derived one of an Ethereum destination in `destinations`, whose route the
+/// credit stores. `destinations` are relayer hints: one that matches no output changes nothing.
+/// `spell` is the off-chain spell of a transaction that carries one. Crediting an outpoint twice
+/// changes nothing.
 pub async fn credit_ltc(
     host: &impl Host,
     proof: FinalityProof,
     spell: Option<Vec<u8>>,
+    destinations: Vec<EthAddress>,
 ) -> Result<Credited, Error> {
     require_relayer(host)?;
     let tx = ltc::decode_tx(&proof.tx).map_err(rejected)?;
-    let treasury = treasury_script(&wallet_key(host, Wallet::Treasury).await?);
-    let gas_wallet = gas_wallet_address(&wallet_key(host, Wallet::Gas).await?)?;
+    if destinations.len() > tx.output.len() {
+        return Err(Error::Rejected(format!(
+            "{} destinations name more routes than the {} outputs can pay",
+            destinations.len(),
+            tx.output.len()
+        )));
+    }
+    let root = root_key(host).await?;
+    let treasury = treasury_script(&ecdsa::derive(&root, &Wallet::Treasury.path()));
+    let gas_wallet = gas_wallet_address(&ecdsa::derive(&root, &Wallet::Gas.path()))?;
+    let named = destinations
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Destination::Ethereum)
+        .filter(|dest| state::route(&dest.route_id()).is_none())
+        .map(|dest| {
+            let route = derive_route(&root, dest)?;
+            Ok((route.deposit.clone(), route))
+        })
+        .collect::<Result<BTreeMap<DepositAddress, Route>, Error>>()?;
     let outputs =
         ltc::scan_outputs(&tx, spell.as_deref(), pins().ok().as_ref()).map_err(rejected)?;
     let txid = tx.compute_txid().to_byte_array();
@@ -111,10 +137,16 @@ pub async fn credit_ltc(
                         .then_some(Credit::Treasury)
                 } else {
                     let address = DepositAddress::Litecoin(output.script.to_bytes());
-                    let route = state::route_paid_by(&address)?;
+                    let credit = match state::route_paid_by(&address) {
+                        Some(route) => Credit::Deposit(route, None),
+                        None => {
+                            let route = named.get(&address)?;
+                            Credit::Deposit(route.dest.route_id(), Some(route.clone()))
+                        }
+                    };
                     state::deposit(&DepositId::Ltc(outpoint))
                         .is_none()
-                        .then_some(Credit::Deposit(route))
+                        .then_some(credit)
                 };
                 Some((outpoint, output.value, credit?))
             })
@@ -147,7 +179,10 @@ pub async fn credit_ltc(
                 );
                 credited.treasury.push(outpoint);
             }
-            Credit::Deposit(route) => {
+            Credit::Deposit(route, named) => {
+                if let Some(named) = named {
+                    store_route(host, route, named);
+                }
                 let id = DepositId::Ltc(outpoint);
                 credit_deposit(host, id, route, amount);
                 credited.deposits.push(id);
@@ -165,14 +200,17 @@ pub async fn credit_ltc(
     Ok(credited)
 }
 
-/// Credits the Plain zkLTC UTXO `utxo` that a light client proof shows a route's deposit address
-/// owns, then opens the orders the route can fill.
-pub fn credit_eth(
+/// Credits the Plain zkLTC UTXO `utxo` that a light client proof shows a deposit address owns,
+/// then opens the orders its route can fill. The deposit address is a stored route's, or the
+/// derived one of the Litecoin `destination`, whose route the credit stores.
+pub async fn credit_eth(
     host: &impl Host,
     utxo: EthUtxoRef,
     proofs: EthProofs,
+    destination: Option<ScriptBuf>,
 ) -> Result<Credited, Error> {
     require_relayer(host)?;
+    let root = root_key(host).await?;
     let id = DepositId::Eth(utxo);
     if state::deposit(&id).is_some() {
         return Ok(Credited::default());
@@ -203,8 +241,20 @@ pub fn credit_eth(
     if head.amount == 0 {
         return Err(Error::Rejected("the UTXO holds no zkLTC".to_string()));
     }
-    let route = state::route_paid_by(&DepositAddress::Ethereum(head.owner))
-        .ok_or_else(|| Error::Rejected("the owner is no deposit address".to_string()))?;
+    let owner = DepositAddress::Ethereum(head.owner);
+    let route = match state::route_paid_by(&owner) {
+        Some(route) => route,
+        None => {
+            let named = destination
+                .map(|script| derive_route(&root, Destination::Litecoin(script.into_bytes())))
+                .transpose()?
+                .filter(|route| route.deposit == owner)
+                .ok_or_else(|| Error::Rejected("the owner is no deposit address".to_string()))?;
+            let route = named.dest.route_id();
+            store_route(host, route, named);
+            route
+        }
+    };
     credit_deposit(host, id, route, head.amount);
     Ok(Credited {
         deposits: vec![id],
@@ -275,12 +325,7 @@ fn open_next(
     let Some(bounds) = fee_state.bounds else {
         return Ok(None);
     };
-    let Ok(inputs) = fees::order_inputs(
-        route.quote.as_ref(),
-        fee_state.posted.as_ref(),
-        &bounds,
-        now,
-    ) else {
+    let Ok(inputs) = fees::current(fee_state.posted.as_ref(), &bounds, now) else {
         return Ok(None);
     };
     let held: Vec<Candidate<DepositId>> = state::held(route_id, None, MAX_ORDER_DEPOSITS as u64)

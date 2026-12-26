@@ -1,12 +1,13 @@
-//! Golden vectors from Charms `78edd763` `ethereum/test/vectors`, copied byte for byte into
-//! `vectors/`. `spells.json` has only objects, arrays, strings without escapes, and integers that
-//! fit in a `u64`, which is all this reader accepts.
+//! Golden vectors from Charms `78edd763` `ethereum/test/vectors` and `test-vectors`, copied byte
+//! for byte into `vectors/`. The JSON files have only objects, arrays, strings without escapes,
+//! booleans, and integers that fit in a `u64`, which is all this reader accepts.
 
 use alloy_primitives::{Address, Bytes, FixedBytes};
 
 use super::spell::ICharms::{App, BeamedOut, Charm, Input, Output, Pin, Spell, UtxoRef};
 
 pub const SPELLS_JSON: &str = include_str!("vectors/spells.json");
+pub const BIP340_JSON: &str = include_str!("vectors/bip340-vectors.json");
 pub const PROVED_CLAIM_CBOR: &str = include_str!("vectors/proved-claim-cbor.hex");
 pub const PROVED_CLAIM_CALL: &str = include_str!("vectors/proved-claim-call.hex");
 pub const V16_CLAIM_CBOR: &str = include_str!("vectors/v16-claim-cbor.hex");
@@ -16,6 +17,7 @@ pub fn hex_file(text: &str) -> Vec<u8> {
 }
 
 pub enum Json {
+    Bool(bool),
     Num(u64),
     Str(String),
     Arr(Vec<Json>),
@@ -62,6 +64,13 @@ impl Json {
                 *rest = &rest[end + 1..];
                 Json::Str(text.to_string())
             }
+            b't' | b'f' => {
+                let value = rest.starts_with(b"true");
+                let word: &[u8] = if value { b"true" } else { b"false" };
+                assert!(rest.starts_with(word), "a JSON literal");
+                *rest = &rest[word.len()..];
+                Json::Bool(value)
+            }
             _ => {
                 let end = rest.iter().position(|b| !b.is_ascii_digit()).unwrap();
                 let number = std::str::from_utf8(&rest[..end]).unwrap().parse().unwrap();
@@ -83,6 +92,13 @@ impl Json {
             panic!("not an array")
         };
         items
+    }
+
+    pub fn bool(&self) -> bool {
+        let Json::Bool(b) = self else {
+            panic!("not a boolean")
+        };
+        *b
     }
 
     pub fn num(&self) -> u64 {

@@ -65,6 +65,15 @@ pub enum AuditEvent {
         block: u64,
         implementation: [u8; 20],
     },
+    /// The treasury withdrawal `withdrawal` spends inputs of `replaces` and pays `to`, not the
+    /// `from` that `replaces` pays. `from` is `None` when `replaces` predates withdrawal records.
+    /// Txids are in internal byte order.
+    WithdrawalRedirected {
+        withdrawal: [u8; 32],
+        replaces: [u8; 32],
+        from: Option<Vec<u8>>,
+        to: Vec<u8>,
+    },
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -78,12 +87,12 @@ pub struct AuditEntry {
 
 /// Stable-memory encoding of one entry. A released variant never changes. An entry's `seq` is its
 /// index in the log, so it is not stored.
-#[derive(CandidType, Deserialize)]
+#[derive(CandidType, Deserialize, Debug, PartialEq)]
 enum StoredEntry {
     V1(EntryV1),
 }
 
-#[derive(CandidType, Deserialize)]
+#[derive(CandidType, Deserialize, Debug, PartialEq)]
 struct EntryV1 {
     time: u64,
     caller: Principal,
@@ -158,6 +167,7 @@ pub fn page(start: u64, limit: u64) -> Vec<AuditEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::samples::check_fixture;
 
     fn caller(byte: u8) -> Principal {
         Principal::from_slice(&[byte; 29])
@@ -271,5 +281,22 @@ mod tests {
             })
             .collect();
         assert_eq!(entries, sample_entries());
+    }
+
+    #[test]
+    fn reads_entries_added_after_v1() {
+        check_fixture(
+            "audit_v1_withdrawal_redirected",
+            StoredEntry::V1(EntryV1 {
+                time: 2_000,
+                caller: caller(0xc0),
+                event: AuditEvent::WithdrawalRedirected {
+                    withdrawal: [7; 32],
+                    replaces: [8; 32],
+                    from: Some([[0x00, 0x14].as_slice(), &[0x72; 20]].concat()),
+                    to: [[0x00, 0x14].as_slice(), &[0x73; 20]].concat(),
+                },
+            }),
+        );
     }
 }

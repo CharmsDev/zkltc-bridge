@@ -8,6 +8,7 @@ use zkltc_bridge::{
         FinalizedExec,
         fixtures::{self as light_fx, Attestation, FULU_START_SLOT, SLOTS_PER_PERIOD},
     },
+    ltc,
     model::LtcOutPoint,
     orders::{Error, SIGN_BATCH},
 };
@@ -90,6 +91,18 @@ fn heavy_calls_stay_under_half_their_instruction_limits() {
     b.post_fee_inputs(relay::fee_inputs());
     b.finalize();
     report_update(&b, "submit_eth_updates with only a finality update");
+
+    for dest in [
+        DestinationArg::Ethereum(relay::user().to_string()),
+        DestinationArg::Litecoin(
+            ltc::address_of(&relay::payout_script(), ltc::Network::Regtest)
+                .expect("the payout script has an address"),
+        ),
+    ] {
+        let what = format!("open_route({dest:?})");
+        let instructions: u64 = b.query("fixture_open_route_instructions", (dest,));
+        report(&what, instructions, UPDATE_LIMIT);
+    }
 
     ToLtc::open(&mut b, 0xe1, 100_000_000, 10_000_000);
     report_update(&b, "credit_eth");

@@ -3,8 +3,16 @@
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use candid::{CandidType, Deserialize};
-use charms_client::{ethereum_tx::ETH_V16_PROOF_LEN, verify_spell_proof};
+use charms_client::{
+    ethereum_tx::{ETH_V16_PROOF_LEN, eth_verifier_digest},
+    verify_spell_proof,
+};
 use charms_data::{TxId, UtxoId};
+use k256::{
+    Scalar,
+    elliptic_curve::PrimeField,
+    schnorr::{Signature, VerifyingKey},
+};
 
 use super::{EthAddress, EthError, ZkltcToken, storage::TAG_T, utxo_key};
 
@@ -238,16 +246,46 @@ pub fn transact_calldata(
 /// `transact`'s proof for a v16 proved spell: the spell vk, the BIP-340 signature by the
 /// implementation's `ETH_VERIFIER_PUBKEY`, and the Falcon-1024 proof.
 pub const CLAIM_PROOF_LEN: usize = 32 + ETH_V16_PROOF_LEN;
-const FALCON_OFFSET: usize = 96;
+pub(super) const FALCON_OFFSET: usize = 96;
 
-/// Checks the parts of a claim proof the canister can know: the pinned spell vk and a Falcon proof
-/// over the claim's public values for host chain Ethereum. The BIP-340 key is an immutable in the
-/// implementation's bytecode, which a storage proof cannot read.
+/// A BIP-340 x-only public key that `Bip340.isValidPubkey` accepts: the x coordinate of a curve
+/// point, below the group order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifierKey([u8; 32]);
+
+impl VerifierKey {
+    pub fn parse(bytes: &[u8]) -> Result<Self, EthError> {
+        let bytes: [u8; 32] = bytes.try_into().map_err(|_| EthError::VerifierKey)?;
+        let below_order = bool::from(Scalar::from_repr(bytes.into()).is_some());
+        if !below_order || VerifyingKey::from_bytes(&bytes).is_err() {
+            return Err(EthError::VerifierKey);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
+    fn verify(&self, digest: &[u8; 32], signature: &[u8]) -> Result<(), EthError> {
+        let key = VerifyingKey::from_bytes(&self.0).map_err(|_| EthError::VerifierKey)?;
+        let signature = Signature::try_from(signature).map_err(|_| EthError::ProofSignature)?;
+        key.verify_raw(digest, &signature)
+            .map_err(|_| EthError::ProofSignature)
+    }
+}
+
+/// Checks a claim proof as the pinned implementation will, before the canister signs the claim:
+/// the pinned spell vk, the BIP-340 signature by `verifier` (see [`check_claim_signature`]), and a
+/// Falcon proof over the claim's public values for host chain Ethereum.
 pub fn check_claim_proof(
     proof: &[u8],
     spell: &EthSpell,
     spell_vk: &[u8; 32],
     falcon_pubkey: &[u8],
+    verifier: &VerifierKey,
+    chain_id: u64,
+    proxy: EthAddress,
 ) -> Result<(), EthError> {
     if proof.len() != CLAIM_PROOF_LEN {
         return Err(EthError::ProofLength(proof.len()));
@@ -255,6 +293,7 @@ pub fn check_claim_proof(
     if proof[..32] != spell_vk[..] {
         return Err(EthError::ProofVk);
     }
+    check_claim_signature(proof, spell, verifier, chain_id, proxy)?;
     verify_spell_proof(
         &proof[FALCON_OFFSET..],
         &public_values(spell_vk, &spell.cbor()),
@@ -263,6 +302,29 @@ pub fn check_claim_proof(
         Some(falcon_pubkey),
     )
     .map_err(|_| EthError::ProofInvalid)
+}
+
+/// `CharmsApply._verifyProof`: the proof's `r || s` is a BIP-340 signature by `verifier`, the
+/// implementation's `ETH_VERIFIER_PUBKEY`, over the digest of the chain, the proxy, the claim's
+/// public values under the proof's spell vk, and the proof's Falcon part.
+pub fn check_claim_signature(
+    proof: &[u8],
+    spell: &EthSpell,
+    verifier: &VerifierKey,
+    chain_id: u64,
+    proxy: EthAddress,
+) -> Result<(), EthError> {
+    if proof.len() != CLAIM_PROOF_LEN {
+        return Err(EthError::ProofLength(proof.len()));
+    }
+    let spell_vk: [u8; 32] = proof[..32].try_into().expect("the proof holds 32 bytes");
+    let digest = eth_verifier_digest(
+        chain_id,
+        &proxy.bytes(),
+        &public_values(&spell_vk, &spell.cbor()),
+        &proof[FALCON_OFFSET..],
+    );
+    verifier.verify(&digest, &proof[32..FALCON_OFFSET])
 }
 
 /// `SpellCodec.publicValues`: CBOR of `(spell_vk, Chain::Ethereum, spell)` with the spell CBOR
@@ -427,11 +489,12 @@ mod tests {
         utxo_id_hash_with_nonce,
     };
     use charms_data::{App as DataApp, B32, util};
+    use k256::schnorr::SigningKey;
     use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
     use crate::eth::{
-        fixtures::claim_proof,
+        fixtures::{VERIFIER_SECRET, claim_proof, sign_claim_proof, verifier_pubkey},
         vectors::{
             self, Json, PROVED_CLAIM_CALL, PROVED_CLAIM_CBOR, SPELLS_JSON, V16_CLAIM_CBOR, hex_file,
         },
@@ -704,14 +767,47 @@ mod tests {
         claim_spell(&TOKEN, utxo(0x70, 0), address(0xde), 99_500_000)
     }
 
+    fn verifier() -> VerifierKey {
+        VerifierKey::parse(&verifier_pubkey(&VERIFIER_SECRET)).unwrap()
+    }
+
     fn check(proof: &[u8]) -> Result<(), EthError> {
-        check_claim_proof(proof, &claim(), &SPELL_VK, &FALCON.1)
+        check_claim_proof(
+            proof,
+            &claim(),
+            &SPELL_VK,
+            &FALCON.1,
+            &verifier(),
+            CHAIN_ID,
+            proxy(),
+        )
+    }
+
+    fn proof_of(spell: &EthSpell, falcon_secret_key: &[u8]) -> Vec<u8> {
+        claim_proof(spell, &SPELL_VK, falcon_secret_key, CHAIN_ID, proxy())
+    }
+
+    fn resigned(secret: &[u8; 32], chain_id: u64, proxy: EthAddress) -> Vec<u8> {
+        let proof = proof_of(&claim(), &FALCON.0);
+        sign_claim_proof(&proof, &claim(), secret, &[0; 32], chain_id, proxy)
+    }
+
+    /// `proof` with a valid BIP-340 part for `claim()`, so only its Falcon part can fail.
+    fn signed_for_claim(proof: &[u8]) -> Vec<u8> {
+        sign_claim_proof(
+            proof,
+            &claim(),
+            &VERIFIER_SECRET,
+            &[0; 32],
+            CHAIN_ID,
+            proxy(),
+        )
     }
 
     #[test]
     fn claim_proof_is_1376_bytes() {
         assert_eq!(CLAIM_PROOF_LEN, 1_376);
-        assert_eq!(claim_proof(&claim(), &SPELL_VK, &FALCON.0).len(), 1_376);
+        assert_eq!(proof_of(&claim(), &FALCON.0).len(), 1_376);
     }
 
     #[test]
@@ -729,12 +825,12 @@ mod tests {
 
     #[test]
     fn accepts_a_falcon_proof_of_the_claim() {
-        assert_eq!(check(&claim_proof(&claim(), &SPELL_VK, &FALCON.0)), Ok(()));
+        assert_eq!(check(&proof_of(&claim(), &FALCON.0)), Ok(()));
     }
 
     #[test]
     fn rejects_a_proof_of_the_wrong_length() {
-        let proof = claim_proof(&claim(), &SPELL_VK, &FALCON.0);
+        let proof = proof_of(&claim(), &FALCON.0);
         assert_eq!(check(&proof[1..]), Err(EthError::ProofLength(1_375)));
         let longer = [proof.as_slice(), &[0]].concat();
         assert_eq!(check(&longer), Err(EthError::ProofLength(1_377)));
@@ -743,23 +839,29 @@ mod tests {
     // The Falcon part still verifies, because the public values use the pinned vk.
     #[test]
     fn rejects_a_proof_that_names_another_spell_vk() {
-        let mut proof = claim_proof(&claim(), &SPELL_VK, &FALCON.0);
+        let mut proof = proof_of(&claim(), &FALCON.0);
         proof[0] ^= 1;
         assert_eq!(check(&proof), Err(EthError::ProofVk));
     }
 
     #[test]
     fn rejects_a_tampered_falcon_proof() {
-        let mut proof = claim_proof(&claim(), &SPELL_VK, &FALCON.0);
+        let mut proof = proof_of(&claim(), &FALCON.0);
         proof[FALCON_OFFSET + 40] ^= 1;
-        assert_eq!(check(&proof), Err(EthError::ProofInvalid));
+        assert_eq!(check(&proof), Err(EthError::ProofSignature));
+        assert_eq!(
+            check(&signed_for_claim(&proof)),
+            Err(EthError::ProofInvalid)
+        );
     }
 
     #[test]
     fn rejects_a_proof_of_another_destination() {
         let other = claim_spell(&TOKEN, utxo(0x70, 0), address(0xee), 99_500_000);
+        let proof = proof_of(&other, &FALCON.0);
+        assert_eq!(check(&proof), Err(EthError::ProofSignature));
         assert_eq!(
-            check(&claim_proof(&other, &SPELL_VK, &FALCON.0)),
+            check(&signed_for_claim(&proof)),
             Err(EthError::ProofInvalid)
         );
     }
@@ -768,7 +870,7 @@ mod tests {
     fn rejects_a_proof_under_another_falcon_key() {
         let (other, _) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(17));
         assert_eq!(
-            check(&claim_proof(&claim(), &SPELL_VK, &other)),
+            check(&proof_of(&claim(), &other)),
             Err(EthError::ProofInvalid)
         );
     }
@@ -784,7 +886,126 @@ mod tests {
         let falcon =
             sign_falcon_1024(&FALCON.0, &litecoin, &mut ChaCha20Rng::seed_from_u64(0)).unwrap();
         let proof = [SPELL_VK.as_slice(), &[0; 64], &falcon].concat();
+        let proof = sign_claim_proof(
+            &proof,
+            &claim(),
+            &VERIFIER_SECRET,
+            &[0; 32],
+            CHAIN_ID,
+            proxy(),
+        );
         assert_eq!(check(&proof), Err(EthError::ProofInvalid));
+    }
+
+    #[test]
+    fn rejects_a_tampered_bip340_signature() {
+        for index in [32, 63, 64, 95] {
+            let mut proof = proof_of(&claim(), &FALCON.0);
+            proof[index] ^= 1;
+            assert_eq!(check(&proof), Err(EthError::ProofSignature), "byte {index}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_bip340_signature_by_another_key_chain_or_proxy() {
+        assert_eq!(
+            check(&resigned(&VERIFIER_SECRET, CHAIN_ID, proxy())),
+            Ok(())
+        );
+        for (case, proof) in [
+            ("key", resigned(&[0x3f; 32], CHAIN_ID, proxy())),
+            ("chain", resigned(&VERIFIER_SECRET, 2, proxy())),
+            ("proxy", resigned(&VERIFIER_SECRET, CHAIN_ID, address(0x7e))),
+        ] {
+            assert_eq!(check(&proof), Err(EthError::ProofSignature), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_signature_check_alone_skips_the_falcon_proof() {
+        let mut proof = proof_of(&claim(), &FALCON.0);
+        proof[FALCON_OFFSET + 40] ^= 1;
+        let proof = sign_claim_proof(
+            &proof,
+            &claim(),
+            &VERIFIER_SECRET,
+            &[0; 32],
+            CHAIN_ID,
+            proxy(),
+        );
+        assert_eq!(
+            check_claim_signature(&proof, &claim(), &verifier(), CHAIN_ID, proxy()),
+            Ok(())
+        );
+        assert_eq!(check(&proof), Err(EthError::ProofInvalid));
+    }
+
+    /// The official BIP-340 vectors with 32-byte messages, the only messages `Bip340.verify`
+    /// takes. Keys 5 (off the curve) and 14 (past the field size) do not parse.
+    #[test]
+    fn verifies_the_bip340_vectors() {
+        let json = Json::parse(vectors::BIP340_JSON);
+        let (mut digests, mut valid, mut signed) = (0, 0, 0);
+        for vector in json.get("vectors").items() {
+            let index = vector.get("index").num();
+            let Ok(message) = <[u8; 32]>::try_from(vector.get("message").bytes()) else {
+                continue;
+            };
+            digests += 1;
+            let expected = vector.get("valid").bool();
+            valid += usize::from(expected);
+            let key = VerifierKey::parse(&vector.get("publicKey").bytes());
+            assert_eq!(key.is_err(), [5, 14].contains(&index), "vector {index}");
+            let verified =
+                key.and_then(|key| key.verify(&message, &vector.get("signature").bytes()));
+            assert_eq!(verified.is_ok(), expected, "vector {index}");
+            if let Ok(secret) = <[u8; 32]>::try_from(vector.get("secretKey").bytes()) {
+                signed += 1;
+                assert_eq!(
+                    verifier_pubkey(&secret),
+                    vector.get("publicKey").array::<32>(),
+                    "vector {index}"
+                );
+                let signature = SigningKey::from_bytes(&secret)
+                    .unwrap()
+                    .sign_raw(&message, &vector.get("auxRand").array())
+                    .unwrap();
+                assert_eq!(
+                    signature.to_bytes().to_vec(),
+                    vector.get("signature").bytes(),
+                    "vector {index}"
+                );
+            }
+        }
+        assert_eq!((digests, valid, signed), (15, 5, 4));
+    }
+
+    #[test]
+    fn verifier_keys_are_curve_points_below_the_group_order() {
+        const P: [u8; 32] =
+            hex!("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f");
+        const N: [u8; 32] =
+            hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+        assert!(
+            VerifyingKey::from_bytes(&N).is_ok(),
+            "x = N is on the curve"
+        );
+        let mut p_less_one = P;
+        p_less_one[31] -= 1;
+        for (case, key) in [
+            ("zero", [0; 32].as_slice()),
+            ("N", &N),
+            ("P - 1", &p_less_one),
+            ("P", &P),
+            ("31 bytes", &verifier().bytes()[1..]),
+        ] {
+            assert_eq!(
+                VerifierKey::parse(key),
+                Err(EthError::VerifierKey),
+                "{case}"
+            );
+        }
+        assert_eq!(VerifierKey::parse(&verifier().bytes()), Ok(verifier()));
     }
 
     #[test]

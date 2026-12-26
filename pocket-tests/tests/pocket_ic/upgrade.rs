@@ -1,9 +1,9 @@
 use harness::BRIDGE_FIXTURES_WASM;
 use zkltc_bridge::{
-    api::{EthStateView, GasEntry, HeldDeposit, OrderView, RouteView, TreasuryView},
+    api::{ControlsView, EthStateView, GasEntry, HeldDeposit, OrderView, RouteView, TreasuryView},
     audit::AuditEntry,
     config::InitArgs,
-    model::{Controls, FeeState, LtcOutPoint, RouteId, Step, ToEthStep, ToLtcStep},
+    model::{FeeState, LtcOutPoint, RouteId, Step, ToEthStep, ToLtcStep},
     state::RecordCell,
 };
 
@@ -18,7 +18,7 @@ const PAGE: u64 = 100;
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     config: InitArgs,
-    controls: Controls,
+    controls: ControlsView,
     routes: Vec<RouteView>,
     route: Vec<Option<RouteView>>,
     held: Vec<Vec<HeldDeposit>>,

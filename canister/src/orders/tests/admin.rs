@@ -3,12 +3,15 @@ use bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
 use super::harness::*;
 use crate::{
     audit::AuditEvent,
-    eth::EthUtxoRef,
+    ecdsa::DerivationPath,
+    eth::{self, EthAddress, EthUtxoRef},
     fees::{FeeBounds, FeeInputs, GasLimits, Posted},
     light::fixtures::{self as light_fx, Attestation, FULU_START_SLOT},
     ltc::{self, fixtures as ltc_fx},
-    model::{Destination, LtcOutPoint, LtcUtxo, RouteId, UtxoState},
-    orders::{self as engine, Error},
+    model::{
+        Controls, DepositId, Destination, LtcOutPoint, LtcUtxo, RouteId, UtxoState, Withdrawal,
+    },
+    orders::{self as engine, Credited, Error},
     state,
 };
 
@@ -23,9 +26,21 @@ fn controller_actions() -> Vec<String> {
 }
 
 fn cold_address() -> (bitcoin::ScriptBuf, String) {
-    let script = ltc::p2wpkh_script(&ltc_fx::public_key(&[0x77; 32]));
+    cold_address_of(0x77)
+}
+
+fn cold_address_of(secret: u8) -> (bitcoin::ScriptBuf, String) {
+    let script = ltc::p2wpkh_script(&ltc_fx::public_key(&[secret; 32]));
     let text = ltc::address_of(&script, ltc::Network::Mainnet).expect("P2WPKH has an address");
     (script, text)
+}
+
+fn redirects() -> Vec<AuditEvent> {
+    audit_log()
+        .into_iter()
+        .map(|entry| entry.event)
+        .filter(|event| matches!(event, AuditEvent::WithdrawalRedirected { .. }))
+        .collect()
 }
 
 fn withdraw(b: &Bridge, outpoints: &[LtcOutPoint]) -> Result<Vec<u8>, Error> {
@@ -50,9 +65,15 @@ fn relayer_methods_refuse_other_callers() {
     assert!(unauthorized(block_on(engine::credit_ltc(
         host,
         proof.clone(),
+        None,
+        vec![]
+    ))));
+    assert!(unauthorized(block_on(engine::credit_eth(
+        host,
+        utxo,
+        proofs(),
         None
     ))));
-    assert!(unauthorized(engine::credit_eth(host, utxo, proofs())));
     assert!(unauthorized(block_on(engine::open_order(
         host,
         RouteId([0; 32])
@@ -108,7 +129,8 @@ fn controller_methods_refuse_relayers() {
         )));
         assert!(unauthorized(engine::set_implementation(
             host,
-            implementation().to_string()
+            implementation().to_string(),
+            verifier_pubkey()
         )));
         assert!(unauthorized(engine::set_cold_address(
             host,
@@ -142,7 +164,7 @@ fn every_controller_change_is_audited() {
             engine::set_eth_checkpoint(host, bootstrap, root.to_vec()),
             Ok(5_000)
         );
-        engine::set_implementation(host, implementation().to_string()).unwrap();
+        engine::set_implementation(host, implementation().to_string(), verifier_pubkey()).unwrap();
         engine::set_cold_address(host, cold_address().1).unwrap();
         engine::reset_sign_budget(host, id).unwrap();
     });
@@ -173,19 +195,16 @@ fn controller_methods_leave_destinations_and_amounts_alone() {
     let (to_ltc, _) = b.route_to(Destination::Litecoin(payout_script().to_bytes()));
     let tx = payment(0xd1, &deposit_script(&route), &[60_000_000]);
     let id = b.credit_ltc(&tx).unwrap().orders[0];
-    let routes = [to_eth, to_ltc].map(|id| state::route(&id).unwrap());
+    let routes = [to_eth, to_ltc].map(|id| state::route(&id));
     let order = b.order(id);
     b.as_controller(|host| {
         engine::set_relayers(host, vec![]).unwrap();
         engine::set_fee_bounds(host, bounds()).unwrap();
-        engine::set_implementation(host, user().to_string()).unwrap();
+        engine::set_implementation(host, user().to_string(), verifier_pubkey()).unwrap();
         engine::set_cold_address(host, cold_address().1).unwrap();
         engine::reset_sign_budget(host, id).unwrap();
     });
-    assert_eq!(
-        [to_eth, to_ltc].map(|id| state::route(&id).unwrap()),
-        routes
-    );
+    assert_eq!([to_eth, to_ltc].map(|id| state::route(&id)), routes);
     assert_eq!(b.order(id), order);
 }
 
@@ -345,43 +364,155 @@ fn the_confirmed_nonce_comes_from_the_newest_proven_block() {
     );
 }
 
-#[test]
-fn routes_open_once_and_keep_a_live_quote() {
-    let b = Bridge::new();
-    let dest = Destination::Ethereum(user());
-    let (id, route) = b.route_to(dest.clone());
-    let path = crate::ecdsa::DerivationPath::ltc_deposit(&user());
-    assert_eq!(route.deposit_key.0, public_key(&path));
-    assert_eq!(
-        deposit_script(&route),
-        ltc::p2wpkh_script(&public_key(&path))
-    );
-    let quote = route.quote.expect("fee inputs are fresh");
-
-    b.post(
-        599,
-        FeeInputs {
-            proving: 9_000,
-            ..fee_inputs()
-        },
-    );
-    assert_eq!(b.route_to(dest.clone()), (id, route.clone()));
-    b.advance(1);
-    let (_, requoted) = b.route_to(dest);
-    assert_ne!(requoted.quote, Some(quote));
-    assert_eq!(requoted.deposit, route.deposit);
-    let opened = audit_log()
+fn routes_opened() -> usize {
+    audit_log()
         .iter()
         .filter(|entry| matches!(entry.event, AuditEvent::RouteOpened { .. }))
-        .count();
-    assert_eq!(opened, 1);
+        .count()
+}
 
-    let (_, to_ltc) = b.route_to(Destination::Litecoin(payout_script().to_bytes()));
-    let path = crate::ecdsa::DerivationPath::eth_deposit(&payout_script());
+#[test]
+fn open_route_derives_the_deposit_address_and_writes_nothing() {
+    let b = Bridge::new();
+    let logged = audit_log().len();
+    for _ in 0..3 {
+        let (id, to_eth) = b.route_to(Destination::Ethereum(user()));
+        let path = DerivationPath::ltc_deposit(&user());
+        assert_eq!(to_eth.deposit_key.0, public_key(&path));
+        assert_eq!(
+            deposit_script(&to_eth),
+            ltc::p2wpkh_script(&public_key(&path))
+        );
+        assert_eq!(state::route(&id), None);
+        assert_eq!(state::route_paid_by(&to_eth.deposit), None);
+
+        let (id, to_ltc) = b.route_to(Destination::Litecoin(payout_script().to_bytes()));
+        let path = DerivationPath::eth_deposit(&payout_script());
+        assert_eq!(
+            deposit_owner(&to_ltc),
+            eth::address_of(&public_key(&path)).unwrap()
+        );
+        assert_eq!(state::route(&id), None);
+        assert_eq!(state::route_paid_by(&to_ltc.deposit), None);
+    }
+    assert_eq!(state::routes(None, u64::MAX), vec![]);
+    assert_eq!(audit_log().len(), logged);
+}
+
+#[test]
+fn a_route_is_stored_at_its_first_credit() {
+    let b = Bridge::new();
+    let (id, route) = b.route_to(Destination::Ethereum(user()));
+    b.credit_ltc(&payment(0xd1, &deposit_script(&route), &[60_000_000]))
+        .unwrap();
+    assert_eq!(state::route(&id), Some(route.clone()));
+    assert_eq!(state::route_paid_by(&route.deposit), Some(id));
+    assert_eq!(routes_opened(), 1);
+
+    let unnamed = payment(0xd2, &deposit_script(&route), &[60_000_000]);
+    block_on(engine::credit_ltc(
+        &b.host,
+        finality_proof(&unnamed),
+        None,
+        vec![],
+    ))
+    .unwrap();
     assert_eq!(
-        deposit_owner(&to_ltc),
-        crate::eth::address_of(&public_key(&path)).unwrap()
+        state::deposit(&DepositId::Ltc(outpoint(&unnamed, 0))).map(|deposit| deposit.route),
+        Some(id)
     );
+    b.credit_ltc(&payment(0xd3, &deposit_script(&route), &[60_000_000]))
+        .unwrap();
+    assert_eq!(routes_opened(), 1);
+}
+
+#[test]
+fn outputs_that_repeat_a_destination_store_its_route_once() {
+    let b = Bridge::new();
+    let (id, route) = b.route_to(Destination::Ethereum(user()));
+    let tx = payment(0xd1, &deposit_script(&route), &[60_000_000; 3]);
+    assert_eq!(b.destinations(&tx), vec![user(); 3]);
+    b.credit_ltc(&tx).unwrap();
+    assert_eq!(routes_opened(), 1);
+    for vout in 0..3 {
+        assert_eq!(
+            state::deposit(&DepositId::Ltc(outpoint(&tx, vout))).map(|deposit| deposit.route),
+            Some(id)
+        );
+    }
+}
+
+#[test]
+fn a_deposit_to_an_unnamed_unknown_address_is_not_credited() {
+    let b = Bridge::new();
+    let (id, route) = b.route_to(Destination::Ethereum(user()));
+    let tx = payment(0xd1, &deposit_script(&route), &[60_000_000]);
+    let credit = |destinations: Vec<EthAddress>| {
+        block_on(engine::credit_ltc(
+            &b.host,
+            finality_proof(&tx),
+            None,
+            destinations,
+        ))
+    };
+    assert_eq!(credit(vec![]), Ok(Credited::default()));
+    assert_eq!(credit(vec![implementation()]), Ok(Credited::default()));
+    assert!(matches!(
+        credit(vec![implementation(), user()]),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(state::route(&id), None);
+    assert_eq!(b.host.certified.borrow().len(), 0);
+
+    assert_eq!(
+        credit(vec![user()]).unwrap().deposits,
+        [DepositId::Ltc(outpoint(&tx, 0))]
+    );
+}
+
+#[test]
+fn routes_wait_for_a_root_key_the_gas_wallet_key_confirms() {
+    let b = Bridge::new();
+    state::set_controls(Controls {
+        root_key: None,
+        ..state::controls()
+    });
+    let dest = Destination::Ethereum(user());
+    assert!(matches!(
+        engine::open_route(dest.clone()),
+        Err(Error::Waiting(_))
+    ));
+    let funding = payment(0xa0, &treasury_script(), &[300_000]);
+    b.host.wrong_gas_wallet_key.set(true);
+    assert!(matches!(b.credit_ltc(&funding), Err(Error::Call(_))));
+    assert_eq!(state::controls().root_key, None);
+    assert!(matches!(
+        engine::open_route(dest.clone()),
+        Err(Error::Waiting(_))
+    ));
+
+    b.host.wrong_gas_wallet_key.set(false);
+    b.credit_ltc(&funding).unwrap();
+    let requests = b.host.key_requests.borrow().len();
+    let (_, route) = b.route_to(dest);
+    b.credit_ltc(&payment(0xd1, &deposit_script(&route), &[60_000_000]))
+        .unwrap();
+    assert_eq!(b.host.key_requests.borrow().len(), requests);
+}
+
+#[test]
+fn a_quote_prices_at_the_current_fee_inputs() {
+    let b = Bridge::new();
+    let dest = Destination::Ethereum(user());
+    let quoted = |now| engine::quote(&dest, now).map(|quote| quote.inputs);
+    assert_eq!(quoted(b.host.now.get()), Some(fee_inputs()));
+    let inputs = FeeInputs {
+        proving: 9_000,
+        ..fee_inputs()
+    };
+    b.post(1, inputs);
+    assert_eq!(quoted(b.host.now.get()), Some(inputs));
+    assert_eq!(quoted(b.host.now.get() + bounds().max_age_secs + 1), None);
 }
 
 #[test]
@@ -409,6 +540,13 @@ fn withdrawal_sweeps_available_treasury_utxos_to_the_cold_address() {
         ltc_fx::verify_p2wpkh_input(&tx, index, &pay(value, &treasury_script())).unwrap();
     }
     assert_withdrawn(&outpoints, &tx);
+    assert_eq!(
+        state::withdrawal(&tx.compute_txid().to_byte_array()),
+        Some(Withdrawal {
+            to: cold.to_bytes()
+        })
+    );
+    assert_eq!(redirects(), []);
 }
 
 fn assert_withdrawn(outpoints: &[LtcOutPoint], tx: &Transaction) {
@@ -470,6 +608,62 @@ fn a_stuck_withdrawal_is_replaced_at_a_higher_fee_rate() {
     }
     assert_withdrawn(&mixed, &sweep);
     assert_eq!(state::treasury_balance(), 0);
+    assert_eq!(redirects(), []);
+}
+
+#[test]
+fn a_replacement_to_another_cold_address_is_audited_once_per_replaced_withdrawal() {
+    let b = Bridge::new();
+    let funding = payment(0xa0, &treasury_script(), &[300_000, 200_000, 100_000]);
+    b.credit_ltc(&funding).unwrap();
+    let (old_cold, old_text) = cold_address();
+    b.as_controller(|host| engine::set_cold_address(host, old_text))
+        .unwrap();
+    let txid = |raw: Vec<u8>| deserialize::<Transaction>(&raw).unwrap().compute_txid();
+    let first = txid(withdraw(&b, &[outpoint(&funding, 0)]).unwrap());
+    let second = txid(withdraw(&b, &[outpoint(&funding, 1)]).unwrap());
+    let unrecorded = outpoint(&payment(0xa1, &treasury_script(), &[10_000]), 0);
+    state::put_treasury_utxo(
+        unrecorded,
+        LtcUtxo {
+            value: 10_000,
+            state: UtxoState::Withdrawn([0xab; 32]),
+        },
+    );
+    assert_eq!(redirects(), []);
+
+    let (new_cold, new_text) = cold_address_of(0x78);
+    b.as_controller(|host| engine::set_cold_address(host, new_text))
+        .unwrap();
+    let outpoints = [
+        outpoint(&funding, 0),
+        outpoint(&funding, 1),
+        outpoint(&funding, 2),
+        unrecorded,
+    ];
+    let replacement = txid(withdraw(&b, &outpoints).unwrap()).to_byte_array();
+    let mut replaced = vec![
+        (first.to_byte_array(), Some(old_cold.to_bytes())),
+        (second.to_byte_array(), Some(old_cold.to_bytes())),
+        ([0xab; 32], None),
+    ];
+    replaced.sort();
+    let expected: Vec<AuditEvent> = replaced
+        .into_iter()
+        .map(|(replaces, from)| AuditEvent::WithdrawalRedirected {
+            withdrawal: replacement,
+            replaces,
+            from,
+            to: new_cold.to_bytes(),
+        })
+        .collect();
+    assert_eq!(redirects(), expected);
+    assert_eq!(
+        state::withdrawal(&replacement),
+        Some(Withdrawal {
+            to: new_cold.to_bytes()
+        })
+    );
 }
 
 #[test]
@@ -597,7 +791,9 @@ fn orders_take_no_anchor_while_a_withdrawal_signs_nor_one_it_withdrew() {
         }),
     );
     b.chain.finalize();
-    let credited = engine::credit_eth(&b.host, utxo, b.chain.proofs(&head_slots(&utxo))).unwrap();
+    let credited = b
+        .credit_eth(&utxo, b.chain.proofs(&head_slots(&utxo)))
+        .unwrap();
     assert_eq!(credited.orders, Vec::<u64>::new());
     assert_eq!(
         block_on(engine::withdraw_treasury(&b.host, vec![])),

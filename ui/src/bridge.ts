@@ -131,7 +131,7 @@ function parseRoute(view: RouteView): Route {
     id: view.id,
     destination: view.destination,
     depositAddress: view.deposit_address,
-    quote: parseQuote(view.route.quote[0]),
+    quote: parseQuote(view.quote[0]),
   };
 }
 

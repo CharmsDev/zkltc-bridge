@@ -205,6 +205,8 @@ impl ToEth {
             &self.claim_spell(b).1,
             &ltc_fx::SPELL_VK,
             &ltc_fx::falcon_keypair().0,
+            CHAIN_ID,
+            b.proxy,
         )
     }
 
@@ -303,7 +305,7 @@ impl ToLtc {
         };
         b.chain.set_head(utxo, Some(head));
         b.finalize();
-        b.call("credit_eth", (*utxo, b.chain.proofs(&head_slots(utxo))))
+        b.credit_eth(utxo, owner, b.chain.proofs(&head_slots(utxo)))
     }
 
     pub fn order(&self, b: &Bridge) -> Order {

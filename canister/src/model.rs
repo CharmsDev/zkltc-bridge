@@ -72,7 +72,25 @@ pub struct Route {
     pub deposit: DepositAddress,
     /// The key behind `deposit`.
     pub deposit_key: PublicKey,
-    pub quote: Option<Quote>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct RouteV1 {
+    dest: Destination,
+    deposit: DepositAddress,
+    deposit_key: PublicKey,
+    quote: Option<Quote>,
+}
+
+/// Drops the quote, since an order uses the fee inputs current when it opens.
+impl From<RouteV1> for Route {
+    fn from(route: RouteV1) -> Self {
+        Self {
+            dest: route.dest,
+            deposit: route.deposit,
+            deposit_key: route.deposit_key,
+        }
+    }
 }
 
 /// A Litecoin outpoint with its txid in internal byte order.
@@ -298,6 +316,13 @@ pub enum UtxoState {
     Withdrawn([u8; 32]),
 }
 
+/// A signed treasury withdrawal, keyed by its txid in internal byte order.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// The cold address `scriptPubKey` it pays.
+    pub to: Vec<u8>,
+}
+
 /// A gas wallet nonce ledger entry: the order transaction at one nonce and the cancels for it.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthTxRef {
@@ -340,8 +365,37 @@ pub struct Controls {
     pub relayers: Vec<Principal>,
     /// The treasury withdrawal `scriptPubKey`.
     pub cold: Option<Vec<u8>>,
-    pub gas_wallet_key: Option<PublicKey>,
-    pub treasury_key: Option<PublicKey>,
+    /// The canister's threshold key, cached once a key derived from it matched the management
+    /// canister's key at the same path.
+    pub root_key: Option<RootKey>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct ControlsV1 {
+    relayers: Vec<Principal>,
+    cold: Option<Vec<u8>>,
+    gas_wallet_key: Option<PublicKey>,
+    treasury_key: Option<PublicKey>,
+}
+
+/// Drops the cached gas wallet and treasury keys. Both derive from the root key, which the next
+/// call that needs a key fetches.
+impl From<ControlsV1> for Controls {
+    fn from(controls: ControlsV1) -> Self {
+        Self {
+            relayers: controls.relayers,
+            cold: controls.cold,
+            root_key: None,
+        }
+    }
+}
+
+/// The canister's threshold key at the empty derivation path and its chain code, as
+/// `ecdsa_public_key` returns them. Every key the canister uses derives from it.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootKey {
+    pub public_key: PublicKey,
+    pub chain_code: [u8; 32],
 }
 
 /// The proxy's ERC-1967 implementation slot at a finalized block.
@@ -370,11 +424,14 @@ pub struct EthState {
     pub implementation: Option<ImplementationProof>,
 }
 
+/// `Storable` as a Candid enum of every layout the record was stored in. A record writes its
+/// current variant, and each older one converts into it with `From`.
 macro_rules! versioned {
-    ($($ty:ident => $stored:ident),* $(,)?) => {$(
+    ($($ty:ident => $stored:ident { $current:ident $(from $($old:ident($prev:ty)),+)? }),* $(,)?) => {$(
         #[derive(CandidType, Deserialize)]
         enum $stored {
-            V1($ty),
+            $($($old($prev),)+)?
+            $current($ty),
         }
 
         impl Storable for $ty {
@@ -385,26 +442,29 @@ macro_rules! versioned {
             }
 
             fn into_bytes(self) -> Vec<u8> {
-                Encode!(&$stored::V1(self)).expect("record encodes as Candid")
+                Encode!(&$stored::$current(self)).expect("record encodes as Candid")
             }
 
             fn from_bytes(bytes: Cow<[u8]>) -> Self {
-                let $stored::V1(value) = Decode!(&bytes, $stored).expect("stored record decodes");
-                value
+                match Decode!(&bytes, $stored).expect("stored record decodes") {
+                    $($($stored::$old(old) => old.into(),)+)?
+                    $stored::$current(value) => value,
+                }
             }
         }
     )*};
 }
 
 versioned!(
-    Route => StoredRoute,
-    Deposit => StoredDeposit,
-    Order => StoredOrder,
-    LtcUtxo => StoredLtcUtxo,
-    EthTxRef => StoredEthTxRef,
-    FeeState => StoredFeeState,
-    Controls => StoredControls,
-    EthState => StoredEthState,
+    Route => StoredRoute { V2 from V1(RouteV1) },
+    Deposit => StoredDeposit { V1 },
+    Order => StoredOrder { V1 },
+    LtcUtxo => StoredLtcUtxo { V1 },
+    EthTxRef => StoredEthTxRef { V1 },
+    FeeState => StoredFeeState { V1 },
+    Controls => StoredControls { V2 from V1(ControlsV1) },
+    EthState => StoredEthState { V1 },
+    Withdrawal => StoredWithdrawal { V1 },
 );
 
 fn bytes32(bytes: &[u8]) -> [u8; 32] {
@@ -528,7 +588,7 @@ pub(crate) mod samples {
     use std::{fmt::Debug, path::Path};
 
     use super::*;
-    use crate::fees::{GasLimits, Pricing};
+    use crate::fees::GasLimits;
 
     pub fn address(byte: u8) -> EthAddress {
         EthAddress::new([byte; 20]).unwrap()
@@ -544,24 +604,11 @@ pub(crate) mod samples {
         }
     }
 
-    pub fn quote() -> Quote {
-        Quote {
-            inputs: inputs(),
-            pricing: Pricing {
-                total_cost: 600_000,
-                fee_floor: 3_000_000,
-                min_amount: 600_000_000,
-            },
-            expires_at: 1_800_000_600,
-        }
-    }
-
     pub fn route() -> Route {
         Route {
             dest: Destination::Ethereum(address(0xd1)),
             deposit: DepositAddress::Litecoin([[0x00, 0x14].as_slice(), &[0xd2; 20]].concat()),
             deposit_key: PublicKey([0x02; 33]),
-            quote: Some(quote()),
         }
     }
 
@@ -781,8 +828,16 @@ pub(crate) mod samples {
         Controls {
             relayers: vec![Principal::from_slice(&[0x71; 29])],
             cold: Some([[0x00, 0x14].as_slice(), &[0x72; 20]].concat()),
-            gas_wallet_key: Some(PublicKey([0x03; 33])),
-            treasury_key: Some(PublicKey([0x02; 33])),
+            root_key: Some(RootKey {
+                public_key: PublicKey([0x03; 33]),
+                chain_code: [0x74; 32],
+            }),
+        }
+    }
+
+    pub fn withdrawal() -> Withdrawal {
+        Withdrawal {
+            to: [[0x00, 0x14].as_slice(), &[0x73; 20]].concat(),
         }
     }
 
@@ -839,8 +894,21 @@ mod tests {
         check_fixture("ltc_utxo_v1", ltc_utxo());
         check_fixture("eth_tx_ref_v1", eth_tx_ref());
         check_fixture("fee_state_v1", fee_state());
-        check_fixture("controls_v1", controls());
+        check_fixture(
+            "controls_v1",
+            Controls {
+                root_key: None,
+                ..controls()
+            },
+        );
         check_fixture("eth_state_v1", eth_state());
+        check_fixture("withdrawal_v1", withdrawal());
+    }
+
+    #[test]
+    fn reads_v2_records() {
+        check_fixture("route_v2", route());
+        check_fixture("controls_v2", controls());
     }
 
     #[test]
@@ -849,7 +917,6 @@ mod tests {
         round_trips(Route {
             dest: Destination::Litecoin(vec![0x51, 0x20, 0x01]),
             deposit: DepositAddress::Ethereum(address(0xd3)),
-            quote: None,
             ..route()
         });
         round_trips(deposit());
@@ -864,6 +931,7 @@ mod tests {
         round_trips(Controls::default());
         round_trips(eth_state());
         round_trips(EthState::default());
+        round_trips(withdrawal());
     }
 
     #[test]

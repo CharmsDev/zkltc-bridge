@@ -33,9 +33,11 @@ futures = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.2", features = ["custom"] }
 helios-consensus-core = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
 hex = "0.4.3"
+hmac = "0.12"
 ic-cdk = "0.20.4"
 ic-stable-structures = "0.7.2"
-k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
+# `pkcs8` because the `serde` impls of k256 0.13's `schnorr` keys need `Secp256k1: AssociatedOid`.
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "schnorr"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11"
 sha2 = "0.10"
@@ -50,6 +52,7 @@ ssz_types = { version = "0.11", optional = true }
 bls12_381 = { version = "0.8.0", features = ["experimental"] }
 candid_parser = "0.4.4"
 charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false, features = ["test-support"] }
+ic-secp256k1 = "0.3.0"
 proptest = "1"
 rand_chacha = "0.3.1"
 sha2_v9 = { package = "sha2", version = "0.9" }

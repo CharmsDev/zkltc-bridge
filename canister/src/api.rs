@@ -12,13 +12,13 @@ use crate::{
     calls::{self, CallError, CertifyProofs, FinalityCert, FinalityProof},
     config::{self, Config, InitArgs, Pin, UpgradeArgs},
     ecdsa::{self, DerivationPath},
-    eth::{self, EthUtxoRef},
-    fees::{FeeBounds, FeeInputs},
+    eth::{self, EthAddress, EthUtxoRef},
+    fees::{FeeBounds, FeeInputs, Quote},
     light::EthProofs,
     ltc,
     model::{
-        Controls, Deposit, DepositAddress, DepositId, Destination, EthState, EthTxRef, FeeState,
-        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId,
+        Deposit, DepositAddress, DepositId, Destination, EthState, EthTxRef, FeeState, LtcOutPoint,
+        LtcUtxo, Order, OrderId, PublicKey, RootKey, Route, RouteId,
     },
     orders::{self as engine, Credited, Error, Host, SignedEth},
     state,
@@ -114,7 +114,7 @@ impl Host for IcHost {
         ic_cdk::api::is_controller(principal)
     }
 
-    async fn public_key(&self, path: &DerivationPath) -> Result<[u8; 33], CallError> {
+    async fn public_key(&self, path: &DerivationPath) -> Result<RootKey, CallError> {
         ecdsa::public_key(path).await
     }
 
@@ -164,6 +164,8 @@ pub struct RouteView {
     pub destination: String,
     pub deposit_address: String,
     pub route: Route,
+    /// One deposit's fee at the current inputs, while they are fresh.
+    pub quote: Option<Quote>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -205,6 +207,18 @@ pub struct TreasuryView {
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ControlsView {
+    pub relayers: Vec<Principal>,
+    /// The treasury withdrawal `scriptPubKey`.
+    pub cold: Option<Vec<u8>>,
+    pub root_key: Option<RootKey>,
+    /// Derived from `root_key`.
+    pub gas_wallet_key: Option<PublicKey>,
+    /// Derived from `root_key`.
+    pub treasury_key: Option<PublicKey>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthStateView {
     pub state: EthState,
     /// The light client's newest finalized execution block.
@@ -235,6 +249,7 @@ fn litecoin_address(script: &[u8]) -> String {
 }
 
 fn route_view(id: RouteId, route: Route) -> RouteView {
+    let quote = engine::quote(&route.dest, ic_cdk::api::time() / 1_000_000_000);
     let destination = match &route.dest {
         Destination::Ethereum(address) => address.to_string(),
         Destination::Litecoin(script) => litecoin_address(script),
@@ -248,6 +263,7 @@ fn route_view(id: RouteId, route: Route) -> RouteView {
         destination,
         deposit_address,
         route,
+        quote,
     }
 }
 
@@ -264,23 +280,41 @@ fn order_view(id: OrderId, order: Order) -> OrderView {
     }
 }
 
-/// Opens the route to `dest`, or returns it. An update, so the deposit address it returns is
-/// certified by consensus.
+/// The route to `dest` and its deposit address, which its first credit stores. An update, so
+/// the deposit address it returns is certified by consensus. It writes nothing.
 #[update]
-async fn open_route(dest: DestinationArg) -> Result<RouteView, Error> {
-    let dest = parse_destination(dest)?;
-    let (id, route) = engine::open_route(&IcHost::new(), dest).await?;
+fn open_route(dest: DestinationArg) -> Result<RouteView, Error> {
+    let (id, route) = engine::open_route(parse_destination(dest)?)?;
     Ok(route_view(id, route))
 }
 
+/// `destinations` are the Ethereum destinations whose deposit addresses the transaction may pay.
 #[update]
-async fn credit_ltc(proof: FinalityProof, spell: Option<Vec<u8>>) -> Result<Credited, Error> {
-    engine::credit_ltc(&IcHost::new(), proof, spell).await
+async fn credit_ltc(
+    proof: FinalityProof,
+    spell: Option<Vec<u8>>,
+    destinations: Vec<String>,
+) -> Result<Credited, Error> {
+    let destinations = destinations
+        .iter()
+        .map(|text| eth::parse_address(text).map_err(|err| Error::Rejected(err.to_string())))
+        .collect::<Result<Vec<EthAddress>, Error>>()?;
+    engine::credit_ltc(&IcHost::new(), proof, spell, destinations).await
 }
 
+/// `destination` is the Litecoin destination whose deposit address may own the UTXO.
 #[update]
-fn credit_eth(utxo: EthUtxoRef, proofs: EthProofs) -> Result<Credited, Error> {
-    engine::credit_eth(&IcHost::new(), utxo, proofs)
+async fn credit_eth(
+    utxo: EthUtxoRef,
+    proofs: EthProofs,
+    destination: Option<String>,
+) -> Result<Credited, Error> {
+    let destination = destination
+        .map(|text| {
+            ltc::parse_address(&text, network()).map_err(|err| Error::Rejected(err.to_string()))
+        })
+        .transpose()?;
+    engine::credit_eth(&IcHost::new(), utxo, proofs, destination).await
 }
 
 #[update]
@@ -359,8 +393,8 @@ fn set_eth_checkpoint(bootstrap: Vec<u8>, root: Vec<u8>) -> Result<u64, Error> {
 }
 
 #[update]
-fn set_implementation(implementation: String) -> Result<(), Error> {
-    engine::set_implementation(&IcHost::new(), implementation)
+fn set_implementation(implementation: String, eth_verifier_pubkey: Vec<u8>) -> Result<(), Error> {
+    engine::set_implementation(&IcHost::new(), implementation, eth_verifier_pubkey)
 }
 
 #[update]
@@ -453,8 +487,16 @@ fn treasury(start: Option<LtcOutPoint>, limit: u64) -> TreasuryView {
 }
 
 #[query]
-fn controls() -> Controls {
-    state::controls()
+fn controls() -> ControlsView {
+    let controls = state::controls();
+    let derived = |path: DerivationPath| controls.root_key.map(|root| ecdsa::derive(&root, &path));
+    ControlsView {
+        gas_wallet_key: derived(DerivationPath::gas_wallet()),
+        treasury_key: derived(DerivationPath::treasury()),
+        relayers: controls.relayers,
+        cold: controls.cold,
+        root_key: controls.root_key,
+    }
 }
 
 /// Holds the order's guard across an await and then traps, so a PocketIC test can check that
@@ -500,6 +542,14 @@ fn fixture_treasury_instructions(start: Option<LtcOutPoint>, limit: u64) -> u64 
 #[query]
 fn fixture_orders_instructions(start: OrderId, limit: u64) -> u64 {
     std::hint::black_box(candid::encode_one(orders(start, limit)).ok());
+    ic_cdk::api::instruction_counter()
+}
+
+/// The instructions `open_route(dest)` spends, its reply encoded.
+#[cfg(feature = "fixtures")]
+#[query]
+fn fixture_open_route_instructions(dest: DestinationArg) -> u64 {
+    std::hint::black_box(candid::encode_one(open_route(dest)).ok());
     ic_cdk::api::instruction_counter()
 }
 

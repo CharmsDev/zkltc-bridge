@@ -20,13 +20,13 @@ use bitcoin::{Script, ScriptBuf};
 use candid::{CandidType, Deserialize, Principal};
 use charms_client::utxo_id_hash;
 use charms_data::{TxId, UtxoId};
-use futures::future::join_all;
+use futures::future::{join, join_all};
 
 pub use admin::{
     post_fee_inputs, reset_sign_budget, set_cold_address, set_eth_checkpoint, set_fee_bounds,
     set_implementation, set_relayers, submit_eth_updates, withdraw_treasury,
 };
-pub use credit::{Credited, credit_eth, credit_ltc, open_order, open_route, salt};
+pub use credit::{Credited, credit_eth, credit_ltc, open_order, open_route, quote, salt};
 pub use ethereum::{SignedEth, cancel_eth, prove_eth, prove_implementation, sign_eth};
 pub use guard::{Guard, Lock};
 pub use litecoin::{
@@ -37,14 +37,14 @@ use crate::{
     audit::{self, AuditEvent},
     calls::{CallError, CertifyProofs, FinalityCert, FinalityProof},
     config,
-    ecdsa::DerivationPath,
+    ecdsa::{self, DerivationPath},
     eth::{self, EthAddress, ZkltcToken},
     fees::{self, Direction, FeeInputs},
     light::{self, EthProofs, ProvenState},
     ltc::{self, SpellPins, ZkltcApps},
     model::{
-        Authorized, Controls, Destination, FeeState, ImplementationProof, LtcOutPoint, Order,
-        OrderId, PublicKey, Route, RouteId,
+        Authorized, Destination, FeeState, ImplementationProof, LtcOutPoint, Order, OrderId,
+        PublicKey, RootKey, Route, RouteId,
     },
     state,
 };
@@ -68,10 +68,9 @@ pub trait Host {
     fn now_ns(&self) -> u64;
     fn caller(&self) -> Principal;
     fn is_controller(&self, principal: &Principal) -> bool;
-    fn public_key(
-        &self,
-        path: &DerivationPath,
-    ) -> impl Future<Output = Result<[u8; 33], CallError>>;
+    /// The threshold key at `path` and its chain code. The key is a curve point.
+    fn public_key(&self, path: &DerivationPath)
+    -> impl Future<Output = Result<RootKey, CallError>>;
     fn sign(
         &self,
         path: &DerivationPath,
@@ -286,28 +285,48 @@ enum Wallet {
     Treasury,
 }
 
-/// The gas wallet or treasury key, fetched once and cached in `Controls`.
-async fn wallet_key(host: &impl Host, wallet: Wallet) -> Result<PublicKey, Error> {
-    let cached = |controls: &Controls| match wallet {
-        Wallet::Gas => controls.gas_wallet_key,
-        Wallet::Treasury => controls.treasury_key,
-    };
-    if let Some(key) = cached(&state::controls()) {
-        return Ok(key);
+impl Wallet {
+    fn path(self) -> DerivationPath {
+        match self {
+            Self::Gas => DerivationPath::gas_wallet(),
+            Self::Treasury => DerivationPath::treasury(),
+        }
     }
-    let path = match wallet {
-        Wallet::Gas => DerivationPath::gas_wallet(),
-        Wallet::Treasury => DerivationPath::treasury(),
-    };
-    let key = PublicKey(host.public_key(&path).await?);
+}
+
+/// The canister's root key from `Controls`, or `Waiting` before a call that may fetch it.
+fn cached_root_key() -> Result<RootKey, Error> {
+    state::controls()
+        .root_key
+        .ok_or_else(|| Error::Waiting("the root key is not cached yet".to_string()))
+}
+
+/// The canister's root key. The first call fetches it with the gas wallet key and caches it only
+/// if the gas wallet key derived from it is the one the management canister returned, so a
+/// derivation that disagrees with the management canister never signs.
+async fn root_key(host: &impl Host) -> Result<RootKey, Error> {
+    if let Some(root) = state::controls().root_key {
+        return Ok(root);
+    }
+    let gas_wallet = Wallet::Gas.path();
+    let root_path = DerivationPath::root();
+    let (root, gas_key) = join(host.public_key(&root_path), host.public_key(&gas_wallet)).await;
+    let (root, gas_key) = (root?, gas_key?);
+    if ecdsa::derive(&root, &gas_wallet) != gas_key.public_key {
+        return Err(Error::Call(
+            "the gas wallet key derived from the root key differs from the management canister's"
+                .to_string(),
+        ));
+    }
     let mut controls = state::controls();
-    let slot = match wallet {
-        Wallet::Gas => &mut controls.gas_wallet_key,
-        Wallet::Treasury => &mut controls.treasury_key,
-    };
-    let key = *slot.get_or_insert(key);
+    let root = *controls.root_key.get_or_insert(root);
     state::set_controls(controls);
-    Ok(key)
+    Ok(root)
+}
+
+/// The gas wallet or treasury key, derived from the root key.
+async fn wallet_key(host: &impl Host, wallet: Wallet) -> Result<PublicKey, Error> {
+    Ok(ecdsa::derive(&root_key(host).await?, &wallet.path()))
 }
 
 fn gas_wallet_address(key: &PublicKey) -> Result<EthAddress, Error> {
@@ -368,7 +387,7 @@ async fn sign_batches(
 /// then pauses them instead of keeping an old proof fresh.
 fn require_fresh_implementation(now: u64) -> Result<(), Error> {
     let paused = |why: &str| Err(Error::Paused(why.to_string()));
-    let Some(pin) = config::read(|config| config.implementation) else {
+    let Some(pin) = config::read(|config| config.implementation).map(|pin| pin.address) else {
         return paused("no implementation is pinned");
     };
     let Some(proof) = state::eth_state().implementation else {
@@ -402,7 +421,7 @@ fn require_fresh_implementation(now: u64) -> Result<(), Error> {
 fn prove_pinned(proofs: &EthProofs) -> Result<ProvenState, Error> {
     let paused = |why: &str| Err(Error::Paused(why.to_string()));
     let proven = state::light(|client| light::prove(client, proofs)).map_err(rejected)?;
-    let Some(pin) = config::read(|config| config.implementation) else {
+    let Some(pin) = config::read(|config| config.implementation).map(|pin| pin.address) else {
         return paused("no implementation is pinned");
     };
     let (_, proxy) = chain();

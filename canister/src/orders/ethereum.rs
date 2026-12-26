@@ -8,8 +8,9 @@ use super::{
 };
 use crate::{
     audit::AuditEvent,
+    config,
     ecdsa::DerivationPath,
-    eth::{self, Eip1559, EthAddress, EthUtxoRef, Head, Kind},
+    eth::{self, Eip1559, EthAddress, EthUtxoRef, Head, Kind, VerifierKey},
     gas::{self, CANCEL_GAS, EthFees},
     light::{self, EthProofs, ProvenState},
     model::{
@@ -83,6 +84,13 @@ fn claim_spell(
     Ok(eth::claim_spell(&token()?, placeholder, dest, order.net))
 }
 
+/// The pinned implementation's `ETH_VERIFIER_PUBKEY`, which claim proofs verify under.
+fn verifier() -> Result<VerifierKey, Error> {
+    config::read(|config| config.implementation)
+        .map(|pin| pin.eth_verifier_pubkey)
+        .ok_or_else(|| Error::Waiting("no implementation and verifier key are pinned".to_string()))
+}
+
 fn beam_out_spell(order: &Order, anchor_hash: [u8; 32]) -> Result<eth::EthSpell, Error> {
     let inputs = order
         .deposits
@@ -95,7 +103,9 @@ fn beam_out_spell(order: &Order, anchor_hash: [u8; 32]) -> Result<eth::EthSpell,
     eth::beam_out_spell(&token()?, &inputs, anchor_hash).map_err(rejected)
 }
 
-/// The calldata and gas limit of the order's current Ethereum step.
+/// The calldata and gas limit of the order's current Ethereum step. A claim about to take a nonce
+/// checks its stored proof's BIP-340 part again, under the key pinned now, since a controller may
+/// have pinned another implementation since the proof was stored.
 fn order_call(
     order: &Order,
     route: &Route,
@@ -122,13 +132,15 @@ fn order_call(
             let proof = proof
                 .as_ref()
                 .ok_or_else(|| Error::Waiting("the claim needs its spell proof".to_string()))?;
+            let spell = claim_spell(order, route, *placeholder)?;
+            if nonce.is_none() {
+                let (chain_id, proxy) = chain();
+                eth::check_claim_signature(proof, &spell, &verifier()?, chain_id, proxy).map_err(
+                    |err| Error::Waiting(format!("{err}; the claim needs a new spell proof")),
+                )?;
+            }
             Ok(OrderCall {
-                call: eth::transact_calldata(
-                    &claim_spell(order, route, *placeholder)?,
-                    [0; 32],
-                    proof,
-                    &[],
-                ),
+                call: eth::transact_calldata(&spell, [0; 32], proof, &[]),
                 gas_limit: gas.claim,
                 nonce: *nonce,
                 reserve: 0,
@@ -245,8 +257,18 @@ fn store_claim_proof(
         _ => return Ok(()),
     };
     let pins = pins()?;
-    eth::check_claim_proof(&proof, &spell, &pins.spell_vk, &pins.falcon_pubkey)
-        .map_err(rejected)?;
+    let verifier = verifier()?;
+    let (chain_id, proxy) = chain();
+    eth::check_claim_proof(
+        &proof,
+        &spell,
+        &pins.spell_vk,
+        &pins.falcon_pubkey,
+        &verifier,
+        chain_id,
+        proxy,
+    )
+    .map_err(rejected)?;
     if let Step::ToEth(ToEthStep::Claim { proof: slot, .. }) = &mut order.step {
         *slot = Some(proof);
     }
@@ -588,6 +610,8 @@ fn eth_outcome(
 /// Applies what one finalized block proves about the order: the placeholder exists (to Lock), the
 /// placeholder was spent by the claim (to Delivered), or the step's nonce confirmed without its
 /// transaction taking effect (the nonce clears and the same calldata signs again at a new one).
+/// A cleared nonce keeps the gas it authorized. A block does not show whether a cancel or the
+/// step's own reverted transaction took the nonce, and the gas wallet paid for either.
 pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Result<Order, Error> {
     require_relayer(host)?;
     let _guard = Guard::acquire(Lock::Order(id))?;
@@ -604,32 +628,14 @@ pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Resu
             step_advanced(host, id, &order);
         }
         Outcome::ClearNonce => {
-            if let Some(nonce) = step_nonce(&mut order.step).and_then(Option::take) {
-                refund_if_cancelled(&mut order, nonce);
+            if let Some(nonce) = step_nonce(&mut order.step) {
+                *nonce = None;
             }
             state::put_order(id, order.clone());
         }
         Outcome::Unchanged => {}
     }
     Ok(order)
-}
-
-/// Gives the order back what the cleared `nonce` charged it, its highest variant, when a signed
-/// cancel could have taken the nonce instead. The treasury pays for cancels. A nonce clears once,
-/// so the refund cannot repeat.
-fn refund_if_cancelled(order: &mut Order, nonce: u64) {
-    let Some(entry) = state::gas_entry(nonce) else {
-        return;
-    };
-    if !entry.cancels.iter().any(|cancel| cancel.raw.is_some()) {
-        return;
-    }
-    let variants: Vec<EthFees> = entry.variants.iter().map(|variant| variant.fees).collect();
-    let refund = gas::authorized(entry.gas_limit, &variants, order.inputs.litoshis_per_eth);
-    order.authorized.eth_litoshis = order.authorized.eth_litoshis.saturating_sub(refund);
-    let mut fee_state = state::fee_state();
-    fee_state.totals.eth_gas = fee_state.totals.eth_gas.saturating_sub(refund);
-    state::set_fee_state(fee_state);
 }
 
 /// Records the proxy's implementation slot at a finalized block newer than the last proof.
