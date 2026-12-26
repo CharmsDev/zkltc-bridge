@@ -155,9 +155,12 @@ impl Storable for Config {
 const CONFIG_MEMORY: MemoryId = MemoryId::new(0);
 
 thread_local! {
+    static MEMORY_MANAGER: MemoryManager<DefaultMemoryImpl> =
+        MemoryManager::init(DefaultMemoryImpl::default());
+
     static CONFIG: RefCell<StableCell<Option<Config>, VirtualMemory<DefaultMemoryImpl>>> =
         RefCell::new(StableCell::init(
-            MemoryManager::init(DefaultMemoryImpl::default()).get(CONFIG_MEMORY),
+            MEMORY_MANAGER.with(|manager| manager.get(CONFIG_MEMORY)),
             None,
         ));
 }
