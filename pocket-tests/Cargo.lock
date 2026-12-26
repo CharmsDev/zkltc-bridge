@@ -6332,10 +6332,16 @@ dependencies = [
 name = "zkltc-bridge-pocket-tests"
 version = "0.1.0"
 dependencies = [
+ "alloy-consensus",
+ "alloy-primitives",
+ "alloy-sol-types",
  "bitcoin",
  "candid",
+ "charms-client",
+ "charms-data",
  "hex",
  "ic-management-canister-types",
+ "k256",
  "pocket-ic",
  "serde",
  "wat",

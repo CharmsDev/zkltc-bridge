@@ -18,13 +18,20 @@ use pocket_ic::{
     ErrorCode, LATEST_SERVER_VERSION, PocketIc, PocketIcBuilder, RejectResponse, Time,
     query_candid_as, update_candid_as,
 };
-use zkltc_bridge::config::{InitArgs, LitecoinNetwork};
+use zkltc_bridge::{
+    config::{InitArgs, LitecoinNetwork},
+    light::fixtures::{FULU_START_SLOT, time_of},
+};
 
 /// The threshold ECDSA key the test bridge signs with.
 pub const DFX_TEST_KEY: &str = "dfx_test_key";
 
 /// What `finality_litecoin` and `scrolls_ethereum`, and so the mocks, charge per certificate.
 pub const CERTIFY_CYCLES: u128 = 5_000_000_000;
+
+/// The beacon slot whose time every instance starts at, so light client fixtures near it are
+/// inside the weak subjectivity period.
+pub const START_SLOT: u64 = FULU_START_SLOT + 64;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -93,7 +100,8 @@ pub fn test_init_args(finality_litecoin: Principal, scrolls_ethereum: Principal)
 
 /// A PocketIC instance with two subnets: the test threshold keys subnet, which hosts
 /// [`DFX_TEST_KEY`], and one application subnet that holds every canister below. Each canister
-/// starts with 100T cycles and has [`Env::controller`] as its controller.
+/// starts with 100T cycles and has [`Env::controller`] as its controller. Time starts at
+/// [`START_SLOT`].
 pub struct Env {
     pub pic: PocketIc,
     pub controller: Principal,
@@ -119,6 +127,9 @@ impl Env {
             .with_server_binary(server.into())
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
+            .with_initial_time(Time::from_nanos_since_unix_epoch(
+                time_of(START_SLOT) * NANOS_PER_SEC,
+            ))
             .build();
         let controller = Principal::from_slice(&[0xc0; 29]);
         let subnet = pic.topology().get_app_subnets()[0];
