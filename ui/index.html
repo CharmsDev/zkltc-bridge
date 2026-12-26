@@ -11,25 +11,57 @@
   <body>
     <main>
       <h1>zkLTC Bridge</h1>
-      <p class="notice" role="status">The bridge is not live yet.</p>
+      <p id="notice" class="notice" role="status" hidden>
+        The bridge is not live yet. Deposits are held until launch.
+      </p>
 
-      <form id="bridge">
-        <fieldset class="direction">
-          <legend>Direction</legend>
-          <label><input type="radio" name="direction" value="ltc-to-zkltc" checked /> LTC → zkLTC</label>
-          <label><input type="radio" name="direction" value="zkltc-to-ltc" /> zkLTC → LTC</label>
-        </fieldset>
-
-        <label id="destination-label" for="destination"></label>
-        <input id="destination" name="destination" type="text" autocomplete="off" spellcheck="false" />
-      </form>
-
-      <h2>How it works</h2>
       <ol class="steps">
-        <li>Choose direction and destination</li>
-        <li>Get a quote and deposit address</li>
-        <li>Send LTC or zkLTC to the deposit address</li>
-        <li>Track status until delivery</li>
+        <li>
+          <h2>Where do you want to receive?</h2>
+          <form id="choose">
+            <fieldset class="chains">
+              <legend>Receive on</legend>
+              <label><input id="chain-ethereum" type="radio" name="chain" value="ethereum" checked /> Ethereum (zkLTC)</label>
+              <label><input id="chain-litecoin" type="radio" name="chain" value="litecoin" /> Litecoin (LTC)</label>
+            </fieldset>
+            <label id="address-label" for="address">Your Ethereum address</label>
+            <input id="address" name="address" type="text" required autocomplete="off" spellcheck="false" />
+            <button id="open" type="submit">Get deposit address</button>
+            <p id="choose-error" class="error" role="alert"></p>
+          </form>
+          <div id="chosen" class="chosen" hidden>
+            <p id="chosen-text"></p>
+            <button id="change" type="button" aria-label="Change where you receive">Change</button>
+          </div>
+        </li>
+
+        <li id="deposit-step" class="inactive">
+          <h2>Deposit address</h2>
+          <p id="send-to"></p>
+          <div class="address-row">
+            <code id="deposit-address"></code>
+            <button id="copy" type="button" aria-label="Copy the deposit address">Copy</button>
+          </div>
+          <ul id="quote" class="quote">
+            <li id="minimum"></li>
+            <li id="fee"></li>
+            <li>You receive the amount minus the fee.</li>
+            <li id="expiry"></li>
+          </ul>
+          <p id="no-quote" class="notice" role="status">The fee quote is unavailable right now. Wait before you send.</p>
+        </li>
+
+        <li id="send-step" class="inactive">
+          <h2>Send</h2>
+          <p id="how-to-send"></p>
+          <p id="only-asset"></p>
+          <p id="units"></p>
+        </li>
+
+        <li id="delivery-step" class="inactive">
+          <h2>Delivery</h2>
+          <ul id="delivery" class="delivery" aria-live="polite"></ul>
+        </li>
       </ol>
     </main>
   </body>
