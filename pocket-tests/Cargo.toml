@@ -1,0 +1,31 @@
+[package]
+name = "zkltc-bridge-pocket-tests"
+description = "PocketIC integration tests for the zkLTC bridge canister"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101.0"
+publish = false
+
+# Standalone workspace so the root `[patch.crates-io]` wasm stubs never reach the PocketIC host build.
+[workspace]
+
+[lib]
+name = "harness"
+
+[dependencies]
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+candid = "0.10.42"
+hex = "0.4.3"
+pocket-ic = "16.1.0"
+wat = "1.264.0"
+zkltc_bridge = { path = "../canister", features = ["fixtures"] }
+
+[dev-dependencies]
+alloy-consensus = { version = "1.8.3", default-features = false, features = ["k256"] }
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["k256"] }
+alloy-sol-types = { version = "1.8.1", default-features = false }
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
+charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+ic-management-canister-types = "0.8.0"
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }
+serde = { version = "1.0.230", features = ["derive"] }

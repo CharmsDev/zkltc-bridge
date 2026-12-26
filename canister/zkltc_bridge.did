@@ -1,13 +1,366 @@
-// The bridge configuration in Candid form: the install argument and the `config` reply.
+// EIP-1186 `accountProof`: RLP trie nodes from the state root along `keccak256(address)`.
+type AccountProof = record { address : blob; proof : vec blob };
+type AuditEntry = record {
+  seq : nat64;
+  // Nanoseconds since the Unix epoch.
+  time : nat64;
+  event : AuditEvent;
+  caller : principal;
+};
+// Stored entries decode through this type, so variants are only ever added and a released
+// variant's fields never change.
+type AuditEvent = variant {
+  OrderOpened : record {
+    fee : nat64;
+    net : nat64;
+    order : nat64;
+    gross : nat64;
+    route : blob;
+  };
+  ImplementationProved : record { implementation : blob; block : nat64 };
+  TreasuryCredited : record { tx_id : blob; vout : nat32; amount : nat64 };
+  // `tx_id` is in the deposit chain's byte order: internal order for Litecoin, keccak order for
+  // Ethereum.
+  DepositCredited : record {
+    tx_id : blob;
+    index : nat32;
+    amount : nat64;
+    route : blob;
+  };
+  ControllerAction : record { detail : text };
+  RouteOpened : record { route : blob };
+  // Appended before the threshold signer is called, so the digest is on record whatever the
+  // call returns.
+  SignRequested : record { order : opt nat64; digest : blob };
+  FeeInputsAccepted : record { detail : text };
+  NonceConfirmed : record { nonce : nat64; block : nat64 };
+  StepAdvanced : record { order : nat64; step : text };
+  SignReturned : record { order : opt nat64; digest : blob };
+};
+// Every network fee the canister authorized for one order, in litoshis.
+type Authorized = record {
+  ltc_miner : nat64;
+  dust : nat64;
+  eth_litoshis : nat64;
+};
+// Proofs a caller supplies so `scrolls_ethereum` need not fetch them.
+type CertifyProofs = record {
+  storage_proofs : vec StorageProofArg;
+  updates : vec blob;
+  account_proof : vec blob;
+  finality : blob;
+};
+type Controls = record {
+  treasury_key : opt blob;
+  relayers : vec principal;
+  // The treasury withdrawal `scriptPubKey`.
+  cold : opt blob;
+  gas_wallet_key : opt blob;
+};
+// What a credit call recorded: new deposits, new treasury UTXOs, and the orders it opened.
+type Credited = record {
+  orders : vec nat64;
+  deposits : vec DepositId;
+  treasury : vec LtcOutPoint;
+};
+type Deposit = record { state : DepositState; amount : nat64; route : blob };
+type DepositEntry = record { id : DepositId; deposit : Deposit };
+type DepositId = variant { Eth : EthUtxoRef; Ltc : LtcOutPoint };
+type DepositState = variant { Committed : nat64; Held; Settled : nat64 };
+// Where a route delivers: an Ethereum address, or a Litecoin `scriptPubKey`.
+type Destination = variant { Ethereum : blob; Litecoin : blob };
+// A destination as a user writes it: an EIP-55 address or a Litecoin address.
+type DestinationArg = variant { Ethereum : text; Litecoin : text };
+type Error = variant {
+  // Locks and beam-outs wait for a fresh implementation proof that matches the pin.
+  Paused : text;
+  // Another call for the same order, or a treasury withdrawal, is in flight.
+  Busy;
+  // A call to another canister or the threshold signer failed.
+  Call : text;
+  NotFound : text;
+  // The evidence or the transaction breaks a rule.
+  Rejected : text;
+  Unauthorized;
+  // A precondition that time or the relayer may satisfy: fresh fee inputs, a free nonce, the
+  // sign budget, a pin.
+  Waiting : text;
+  // The order is not in a step this method serves.
+  WrongStep : text;
+};
+type EthFees = record { max_priority_fee_per_gas : nat; max_fee_per_gas : nat };
+// The `scrolls_ethereum` certificate that a beam-out is final.
+type EthFinal = record { signature : blob };
+// `eth_getProof` results for one finalized block.
+type EthProofs = record {
+  storage : vec StorageProof;
+  block_number : nat64;
+  accounts : vec AccountProof;
+};
+type EthState = record {
+  implementation : opt ImplementationProof;
+  // The gas wallet's account nonce at `confirmed_block`.
+  confirmed_nonce : nat64;
+  confirmed_block : nat64;
+};
+type EthStateView = record {
+  // The light client's newest finalized execution block.
+  latest_block : opt nat64;
+  state : EthState;
+  // The `start_period` of the next light client update request.
+  update_period : opt nat64;
+};
+// A gas wallet nonce ledger entry: the order transaction at one nonce and the cancels for it.
+type EthTxRef = record {
+  order : nat64;
+  // The `transact` calldata to the Charms proxy.
+  call : blob;
+  variants : vec EthVariant;
+  cancels : vec EthVariant;
+  gas_limit : nat64;
+};
+// `ICharms.UtxoRef`: `tx_id` is the `ethTxId` in keccak byte order.
+type EthUtxoRef = record { tx_id : blob; index : nat32 };
+// One signed variant at a nonce. `raw` is `None` while its threshold signature is outstanding.
+type EthVariant = record {
+  raw : opt blob;
+  fees : EthFees;
+  signed_at : nat64;
+  digest : blob;
+};
+type FeeBounds = record {
+  gas : GasLimits;
+  max : FeeInputs;
+  min : FeeInputs;
+  max_age_secs : nat64;
+  quote_ttl_secs : nat64;
+};
+// Fee inputs the relayer posts. `ltc_feerate_kvb` is litoshis per 1,000 vB, the Ethereum fees
+// are wei per gas, and `proving` is the litoshis one order spends on teeVM and cycles.
+type FeeInputs = record {
+  eth_priority_fee_per_gas : nat;
+  litoshis_per_eth : nat64;
+  eth_max_fee_per_gas : nat;
+  ltc_feerate_kvb : nat64;
+  proving : nat64;
+};
+type FeeState = record {
+  bounds : opt FeeBounds;
+  totals : FeeTotals;
+  posted : opt Posted;
+};
+// Running totals of what orders charged and what the canister authorized, in litoshis.
+type FeeTotals = record {
+  ltc_miner : nat64;
+  dust : nat64;
+  fees : nat64;
+  cancel_gas : nat64;
+  eth_gas : nat64;
+};
+// `finality_litecoin.certify_final` input.
+type FinalityProof = record {
+  // Consensus-encoded raw transaction.
+  tx : blob;
+  tx_index : nat32;
+  // Internal byte order.
+  block_hash : blob;
+  // Sibling hashes from leaf to root, internal byte order.
+  merkle_branch : vec blob;
+};
+type GasEntry = record { tx : EthTxRef; nonce : nat64 };
+type GasLimits = record {
+  claim : nat64;
+  placeholder : nat64;
+  beam_out_base : nat64;
+  beam_out_per_input : nat64;
+};
+type HeldDeposit = record { id : DepositId; amount : nat64 };
+// The proxy's ERC-1967 implementation slot at a finalized block.
+type ImplementationProof = record { slot : blob; block : nat64 };
+// The bridge configuration in Candid form: the install argument and the `config` reply. Fields
+// added after the first release are `opt`, so install arguments written before them still decode.
 type InitArgs = record {
   ecdsa_key_name : text;
   scrolls_ethereum : principal;
-  litecoin_network : LitecoinNetwork;
+  litecoin_network : Network;
+  implementation : opt text;
   charms_proxy : text;
   zkltc_identity : opt blob;
+  v16_falcon_pubkey : opt blob;
   finality_litecoin : principal;
+  spell_vk : opt blob;
   ethereum_chain_id : nat64;
   zkltc_vk : blob;
 };
-type LitecoinNetwork = variant { Mainnet; Regtest; Testnet };
-service : (InitArgs) -> { config : () -> (InitArgs) query }
+// A Litecoin transaction `finality_litecoin` certified final.
+type LtcFinal = record { signature : blob; txid : blob; block_height : nat64 };
+// An input the canister signs: its index, its BIP-143 digest, and the threshold signature over
+// that digest once the signer returns it.
+type LtcInputSig = record { signature : opt blob; digest : blob; index : nat32 };
+// A Litecoin outpoint with its txid in internal byte order.
+type LtcOutPoint = record { txid : blob; vout : nat32 };
+// One signed variant of a Litecoin transaction. `raw` is `None` until every input in `inputs`
+// has its threshold signature.
+type LtcSigned = record {
+  raw : opt blob;
+  txid : blob;
+  signed_at : nat64;
+  inputs : vec LtcInputSig;
+  miner_fee : nat64;
+  vsize_bound : nat64;
+  scroll_inputs : vec LtcOutPoint;
+};
+// A treasury UTXO.
+type LtcUtxo = record { value : nat64; state : UtxoState };
+type Network = variant { Mainnet; Regtest; Testnet };
+type Order = record {
+  fee : nat64;
+  net : nat64;
+  opened_at : nat64;
+  step : Step;
+  authorized : Authorized;
+  signs : SignBudget;
+  gross : nat64;
+  // The fee inputs the order opened with.
+  inputs : FeeInputs;
+  deposits : vec DepositId;
+  route : blob;
+};
+type OrderView = record {
+  id : nat64;
+  order : Order;
+  deposits : vec DepositEntry;
+};
+// Fee inputs as the relayer posted them, stamped with the canister's time.
+type Posted = record { at : nat64; inputs : FeeInputs };
+type Pricing = record {
+  fee_floor : nat64;
+  min_amount : nat64;
+  total_cost : nat64;
+};
+// The fee rule a route shows for one deposit. An order that opens before `expires_at` uses
+// `inputs`.
+type Quote = record {
+  pricing : Pricing;
+  inputs : FeeInputs;
+  expires_at : nat64;
+};
+type Result = variant { Ok : SignedEth; Err : Error };
+type Result_1 = variant { Ok : Order; Err : Error };
+type Result_2 = variant { Ok : Credited; Err : Error };
+type Result_3 = variant { Ok : vec nat64; Err : Error };
+type Result_4 = variant { Ok : RouteView; Err : Error };
+type Result_5 = variant { Ok; Err : Error };
+type Result_6 = variant { Ok : EthState; Err : Error };
+type Result_7 = variant { Ok : nat64; Err : Error };
+type Result_8 = variant { Ok : blob; Err : Error };
+type Route = record {
+  dest : Destination;
+  quote : opt Quote;
+  deposit : Destination;
+  // The key behind `deposit`.
+  deposit_key : blob;
+};
+type RouteView = record {
+  id : blob;
+  destination : text;
+  deposit_address : text;
+  route : Route;
+};
+// A step starts with the default budget, and a controller reset restores it.
+type SignBudget = record { last_signed_at : nat64; variants : nat8 };
+// A signed gas wallet transaction, ready for `eth_sendRawTransaction`.
+type SignedEth = record { raw : blob; nonce : nat64 };
+type Step = variant { ToEth : ToEthStep; ToLtc : ToLtcStep };
+// EIP-1186 `storageProof` entry. `slot` is the logical key, before the trie hashes it.
+type StorageProof = record { slot : blob; address : blob; proof : vec blob };
+type StorageProofArg = record { key : blob; proof : vec blob };
+type ToEthStep = variant {
+  Lock : record {
+    // The finalized block that proved the placeholder.
+    proven_at : nat64;
+    variants : vec LtcSigned;
+    placeholder : EthUtxoRef;
+  };
+  Delivered : record {
+    claim : EthUtxoRef;
+    // The finalized block where the placeholder's head is deleted.
+    spent_at : nat64;
+  };
+  Placeholder : record { tx_id : blob; salt : blob; nonce : opt nat64 };
+  Claim : record {
+    lock : LtcFinal;
+    proven_at : nat64;
+    nonce : opt nat64;
+    placeholder : EthUtxoRef;
+    proof : opt blob;
+  };
+};
+type ToLtcStep = variant {
+  BeamOut : record {
+    tx_id : blob;
+    anchor : LtcOutPoint;
+    nonce : opt nat64;
+    spend_sig : opt blob;
+  };
+  Delivered : record { unlock : LtcFinal };
+  Unlock : record {
+    beam : EthFinal;
+    anchor : LtcOutPoint;
+    variants : vec LtcSigned;
+  };
+};
+type TreasuryEntry = record { utxo : LtcUtxo; outpoint : LtcOutPoint };
+type TreasuryView = record {
+  // The sum of every available treasury UTXO.
+  balance : nat64;
+  utxos : vec TreasuryEntry;
+};
+type UtxoState = variant {
+  // Spent by the transaction with this txid, in internal byte order.
+  Spent : blob;
+  Available;
+  Reserved : nat64;
+  // Signed into the treasury withdrawal with this txid, in internal byte order. Only a later
+  // withdrawal to the cold address can sign it again, which replaces that one.
+  Withdrawn : blob;
+};
+service : (InitArgs) -> {
+  // Up to 100 audit entries from `seq == start` on, oldest first.
+  audit_log : (nat64, nat64) -> (vec AuditEntry) query;
+  cancel_eth : (nat64) -> (Result);
+  certify_beam_out : (nat64, opt CertifyProofs) -> (Result_1);
+  config : () -> (InitArgs) query;
+  controls : () -> (Controls) query;
+  credit_eth : (EthUtxoRef, EthProofs) -> (Result_2);
+  credit_ltc : (FinalityProof, opt blob) -> (Result_2);
+  eth_state : () -> (EthStateView) query;
+  fee_state : () -> (FeeState) query;
+  gas_ledger : (nat64, nat64) -> (vec GasEntry) query;
+  // The route's held deposits, largest first, from `start` on.
+  held : (blob, opt HeldDeposit, nat64) -> (vec HeldDeposit) query;
+  open_order : (blob) -> (Result_3);
+  // Opens the route to `dest`, or returns it. An update, so the deposit address it returns is
+  // certified by consensus.
+  open_route : (DestinationArg) -> (Result_4);
+  order : (nat64) -> (opt OrderView) query;
+  orders : (nat64, nat64) -> (vec OrderView) query;
+  post_fee_inputs : (FeeInputs) -> (Result_5);
+  prove_eth : (nat64, EthProofs) -> (Result_1);
+  prove_implementation : (EthProofs) -> (Result_6);
+  prove_ltc_final : (nat64, FinalityProof) -> (Result_1);
+  reset_sign_budget : (nat64) -> (Result_5);
+  route : (blob) -> (opt RouteView) query;
+  routes : (opt blob, nat64) -> (vec RouteView) query;
+  set_cold_address : (text) -> (Result_5);
+  set_eth_checkpoint : (blob, blob) -> (Result_7);
+  set_fee_bounds : (FeeBounds) -> (Result_5);
+  set_implementation : (text) -> (Result_5);
+  set_relayers : (vec principal) -> (Result_5);
+  sign_eth : (nat64, opt blob) -> (Result);
+  sign_lock : (nat64, blob, blob) -> (Result_8);
+  sign_unlock : (nat64, blob, blob, vec blob) -> (Result_8);
+  submit_eth_updates : (vec blob, blob) -> (Result_7);
+  treasury : (opt LtcOutPoint, nat64) -> (TreasuryView) query;
+  withdraw_treasury : (vec LtcOutPoint) -> (Result_8);
+}

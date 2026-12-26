@@ -6,14 +6,51 @@ edition.workspace = true
 rust-version.workspace = true
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Test fixture builders for pocket-tests. Never enabled in the canister build.
+fixtures = [
+    "charms-client/test-support",
+    "dep:bls12_381",
+    "dep:rand_chacha",
+    "dep:sha2_v9",
+    "dep:ssz_types",
+]
 
 [dependencies]
+alloy-consensus = { version = "1.8.3", default-features = false, features = ["k256"] }
+alloy-primitives = { version = "1.5", default-features = false }
+alloy-rlp = "0.3.17"
+alloy-sol-types = { version = "1.5", default-features = false }
+alloy-trie = { version = "0.9.9", default-features = false }
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
 candid = "0.10.42"
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
+charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+ethereum_ssz = "0.9"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.2", features = ["custom"] }
+helios-consensus-core = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
 hex = "0.4.3"
 ic-cdk = "0.20.4"
 ic-stable-structures = "0.7.2"
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+tree_hash = "0.10.0"
+
+bls12_381 = { version = "0.8.0", features = ["experimental"], optional = true }
+rand_chacha = { version = "0.3.1", optional = true }
+sha2_v9 = { package = "sha2", version = "0.9", optional = true }
+ssz_types = { version = "0.11", optional = true }
 
 [dev-dependencies]
+bls12_381 = { version = "0.8.0", features = ["experimental"] }
 candid_parser = "0.4.4"
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false, features = ["test-support"] }
+proptest = "1"
+rand_chacha = "0.3.1"
+sha2_v9 = { package = "sha2", version = "0.9" }
+ssz_types = "0.11"

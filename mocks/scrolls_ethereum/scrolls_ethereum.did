@@ -1,0 +1,17 @@
+// certify_final keeps the Candid of scrolls_ethereum.did at charms 78edd763. mark_final is test control.
+
+type CertifyProofs = record {
+  storage_proofs : vec StorageProofArg;
+  updates : vec blob;
+  account_proof : vec blob;
+  finality : blob;
+};
+type Result = variant { Ok : blob; Err : text };
+type StorageProofArg = record { key : blob; proof : vec blob };
+service : {
+  // Answers `Ok` with a stand-in for the 1,280-byte Falcon-1024 signature: `eth_tx_id`
+  // zero-padded to 1,280 bytes. Nothing verifies it. The proofs are ignored.
+  certify_final : (blob, opt CertifyProofs) -> (Result);
+  // Test control: `certify_final` certifies the beam-out `eth_tx_id` (32 bytes) from now on.
+  mark_final : (blob) -> ();
+}
