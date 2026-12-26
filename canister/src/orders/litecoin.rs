@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use bitcoin::{OutPoint, ScriptBuf, Transaction, consensus, hashes::Hash};
 use futures::future::join_all;
 
@@ -261,7 +263,8 @@ pub async fn sign_lock(
 }
 
 /// Signs the unlock `tx` with its off-chain `spell` and the transactions that created its scroll
-/// inputs. A new variant must change the scroll inputs or raise the fee rate.
+/// inputs. A new variant must raise the fee rate above every recorded variant with the same set of
+/// scroll inputs.
 pub async fn sign_unlock(
     host: &impl Host,
     id: OrderId,
@@ -302,19 +305,23 @@ pub async fn sign_unlock(
             )?;
             let variant =
                 ltc::check_unlock(&rules, &tx, &spell, &scroll_txs, &pins()?).map_err(rejected)?;
-            if let Some(prev) = recorded.last() {
-                let same_scrolls = prev
-                    .scroll_inputs
-                    .iter()
-                    .copied()
-                    .map(OutPoint::from)
-                    .eq(variant.scroll_inputs.iter().copied());
-                if same_scrolls && !raises_rate(prev, &variant) {
-                    return Err(Error::Rejected(
-                        "a new unlock variant must change its scrolls or raise the fee rate"
-                            .to_string(),
-                    ));
-                }
+            let scrolls: BTreeSet<OutPoint> = variant.scroll_inputs.iter().copied().collect();
+            let outbids = recorded
+                .iter()
+                .filter(|prev| {
+                    prev.scroll_inputs
+                        .iter()
+                        .copied()
+                        .map(OutPoint::from)
+                        .collect::<BTreeSet<_>>()
+                        == scrolls
+                })
+                .all(|prev| raises_rate(prev, &variant));
+            if !outbids {
+                return Err(Error::Rejected(
+                    "a new unlock variant must raise the fee rate above every variant with its scrolls"
+                        .to_string(),
+                ));
             }
             order.signs.admit(now).map_err(waiting)?;
             let dust = order.authorized.dust;

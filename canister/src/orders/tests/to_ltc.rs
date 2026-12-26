@@ -727,6 +727,31 @@ fn unlock_variants_keep_the_anchor_and_change_scrolls_or_raise_the_rate() {
 }
 
 #[test]
+fn an_unlock_variant_outbids_every_earlier_variant_with_its_scroll_set() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_unlock(&mut b);
+    let rules = unlock_rules(&b, id, UNLOCK_FEERATE);
+    let (scroll_txs, two) = scrolls(0xa1, &[60_000_000, 50_000_000]);
+    let (tx, spell) = ltc_fx::unlock_tx(&rules, &two, 3_000);
+    sign_unlock(&b, id, &tx, &spell, &scroll_txs).unwrap();
+    b.advance(600);
+    let (one_tx, one) = scrolls(0xb1, &[120_000_000]);
+    let (rescrolled, spell) = ltc_fx::unlock_tx(&rules, &one, 2_000);
+    sign_unlock(&b, id, &rescrolled, &spell, &one_tx).unwrap();
+
+    b.advance(600);
+    let reordered: Vec<_> = two.iter().rev().copied().collect();
+    let (lower, spell) = ltc_fx::unlock_tx(&rules, &reordered, 2_900);
+    assert!(matches!(
+        sign_unlock(&b, id, &lower, &spell, &scroll_txs),
+        Err(Error::Rejected(_))
+    ));
+    let (higher, spell) = ltc_fx::unlock_tx(&rules, &reordered, 3_100);
+    sign_unlock(&b, id, &higher, &spell, &scroll_txs).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, 3_100);
+}
+
+#[test]
 fn unlock_scroll_amounts_come_from_their_creating_transactions() {
     let mut b = Bridge::new();
     let (_, id) = order_at_unlock(&mut b);
