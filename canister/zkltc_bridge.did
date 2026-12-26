@@ -1,17 +1,58 @@
+type AuditEntry = record {
+  seq : nat64;
+  // Nanoseconds since the Unix epoch.
+  time : nat64;
+  event : AuditEvent;
+  caller : principal;
+};
+// Stored entries decode through this type, so variants are only ever added and a released
+// variant's fields never change.
+type AuditEvent = variant {
+  OrderOpened : record {
+    fee : nat64;
+    net : nat64;
+    order : nat64;
+    gross : nat64;
+    route : blob;
+  };
+  ImplementationProved : record { implementation : blob; block : nat64 };
+  TreasuryCredited : record { tx_id : blob; vout : nat32; amount : nat64 };
+  // `tx_id` is in the deposit chain's byte order: internal order for Litecoin, keccak order for
+  // Ethereum.
+  DepositCredited : record {
+    tx_id : blob;
+    index : nat32;
+    amount : nat64;
+    route : blob;
+  };
+  ControllerAction : record { detail : text };
+  RouteOpened : record { route : blob };
+  // Appended before the threshold signer is called, so the digest is on record whatever the
+  // call returns.
+  SignRequested : record { order : opt nat64; digest : blob };
+  FeeInputsAccepted : record { detail : text };
+  NonceConfirmed : record { nonce : nat64; block : nat64 };
+  StepAdvanced : record { order : nat64; step : text };
+  SignReturned : record { order : opt nat64; digest : blob };
+};
 // The bridge configuration in Candid form: the install argument and the `config` reply. Fields
 // added after the first release are `opt`, so install arguments written before them still decode.
 type InitArgs = record {
   ecdsa_key_name : text;
   scrolls_ethereum : principal;
-  implementation : opt text;
   litecoin_network : LitecoinNetwork;
+  implementation : opt text;
   charms_proxy : text;
   zkltc_identity : opt blob;
+  v16_falcon_pubkey : opt blob;
   finality_litecoin : principal;
   spell_vk : opt blob;
   ethereum_chain_id : nat64;
-  v16_falcon_pubkey : opt blob;
   zkltc_vk : blob;
 };
 type LitecoinNetwork = variant { Mainnet; Regtest; Testnet };
-service : (InitArgs) -> { config : () -> (InitArgs) query }
+service : (InitArgs) -> {
+  // Up to 100 audit entries from `seq == start` on, oldest first.
+  audit_log : (nat64, nat64) -> (vec AuditEntry) query;
+  config : () -> (InitArgs) query;
+}

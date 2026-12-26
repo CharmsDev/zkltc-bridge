@@ -1,5 +1,6 @@
 //! zkLTC bridge canister: holds the bridge configuration in stable memory and serves it.
 
+pub mod audit;
 pub mod budget;
 pub mod config;
 pub mod eth;
@@ -10,9 +11,12 @@ pub mod ltc;
 pub mod memory;
 pub mod selection;
 
-use ic_cdk::{init, post_upgrade, query};
+use ic_cdk::{api::msg_caller, init, post_upgrade, query};
 
-use crate::config::{Config, InitArgs, UpgradeArgs};
+use crate::{
+    audit::{AuditEntry, AuditEvent},
+    config::{Config, InitArgs, Pin, UpgradeArgs},
+};
 
 #[init]
 fn init(args: InitArgs) {
@@ -25,13 +29,28 @@ fn init(args: InitArgs) {
 fn post_upgrade(args: Option<UpgradeArgs>) {
     // Runs even without args: it decodes the stored config, so an unreadable one rolls the
     // upgrade back.
-    config::upgrade(args.unwrap_or_default())
+    let set = config::upgrade(args.unwrap_or_default())
         .unwrap_or_else(|err| ic_cdk::trap(format!("invalid upgrade args: {err}")));
+    if !set.is_empty() {
+        let pins: Vec<String> = set.iter().map(Pin::to_string).collect();
+        audit::append(
+            msg_caller(),
+            AuditEvent::ControllerAction {
+                detail: format!("upgrade set {}", pins.join(", ")),
+            },
+        );
+    }
 }
 
 #[query]
 fn config() -> InitArgs {
     config::read(|config| InitArgs::from(config))
+}
+
+/// Up to 100 audit entries from `seq == start` on, oldest first.
+#[query]
+fn audit_log(start: u64, limit: u64) -> Vec<AuditEntry> {
+    audit::page(start, limit)
 }
 
 // A canister has no entropy source. A dependency that asks for randomness gets an error instead
