@@ -1,0 +1,28 @@
+// certify_final keeps the Candid of finality_litecoin.did at charms 78edd763. mark_final is test control.
+
+// Finality certificate returned by `certify_final`.
+type FinalityCert = record {
+  // In place of the 1,280-byte Falcon-1024 signature: the txid (internal byte order) and the
+  // big-endian block height, zero-padded to 1,280 bytes. Nothing verifies it.
+  signature : blob;
+  // Height of the finalized canonical block containing the transaction.
+  block_height : nat64;
+};
+// Input to `certify_final` across all PoW finality canisters.
+type FinalityProof = record {
+  // Consensus-encoded raw transaction bytes.
+  tx : blob;
+  // Zero-based transaction index within the block.
+  tx_index : nat32;
+  // Canonical block hash (32 bytes, internal byte order).
+  block_hash : blob;
+  // Sibling 32-byte Merkle branch hashes from leaf to root (internal byte order).
+  merkle_branch : vec blob;
+};
+type Result = variant { Ok : FinalityCert; Err : text };
+service : {
+  certify_final : (FinalityProof) -> (Result);
+  // Test control: `certify_final` certifies the transaction `txid` (32 bytes, internal byte order)
+  // at `block_height` from now on.
+  mark_final : (blob, nat64) -> ();
+}
