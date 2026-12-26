@@ -1228,6 +1228,28 @@ fn a_cancel_outbids_every_variant_at_its_nonce() {
 }
 
 #[test]
+fn a_cancel_outbids_the_cancels_before_it() {
+    let b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    let first = raised(fee_inputs(), 30);
+    b.post(gas::CANCEL_AFTER_SECS, first);
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
+    assert!(matches!(
+        block_on(engine::cancel_eth(&b.host, 0)),
+        Err(Error::Waiting(_))
+    ));
+    let over = raised(first, 10);
+    b.post(1, over);
+    assert_eq!(
+        block_on(engine::cancel_eth(&b.host, 0)).unwrap().raw,
+        gas_tx(0, &over, gas::CANCEL_GAS, gas_wallet(), vec![])
+    );
+    assert_eq!(state::gas_entry(0).unwrap().cancels.len(), 2);
+}
+
+#[test]
 fn a_nonce_its_step_no_longer_holds_takes_no_cancel() {
     let mut b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
