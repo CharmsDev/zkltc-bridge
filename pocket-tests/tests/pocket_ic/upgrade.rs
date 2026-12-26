@@ -1,8 +1,10 @@
+use harness::BRIDGE_FIXTURES_WASM;
 use zkltc_bridge::{
     api::{EthStateView, GasEntry, HeldDeposit, OrderView, RouteView, TreasuryView},
     audit::AuditEntry,
     config::InitArgs,
     model::{Controls, FeeState, LtcOutPoint, RouteId, Step, ToEthStep, ToLtcStep},
+    state::RecordCell,
 };
 
 use crate::{
@@ -75,6 +77,36 @@ fn upgrade_keeps_every_query(b: &Bridge) {
     let before = Snapshot::take(b);
     b.env.upgrade_bridge(()).expect("the upgrade succeeds");
     assert_eq!(Snapshot::take(b), before);
+}
+
+fn invert_cell(b: &Bridge, cell: RecordCell) {
+    b.call_as::<()>(b.env.controller, "fixture_invert_cell", (cell,));
+}
+
+#[test]
+fn an_upgrade_that_cannot_read_a_cell_rolls_back() {
+    let mut b = Bridge::start_with_wasm(&BRIDGE_FIXTURES_WASM);
+    b.prove_implementation();
+    let before = Snapshot::take(&b);
+    for cell in [
+        RecordCell::FeeState,
+        RecordCell::Controls,
+        RecordCell::EthState,
+        RecordCell::LightClient,
+    ] {
+        invert_cell(&b, cell);
+        let reject = b
+            .env
+            .upgrade_bridge(())
+            .expect_err("the upgrade traps on the cell");
+        assert!(
+            reject.reject_message.contains("decodes"),
+            "{cell:?}: {reject}"
+        );
+        assert_eq!(Snapshot::take(&b), before);
+        invert_cell(&b, cell);
+        upgrade_keeps_every_query(&b);
+    }
 }
 
 #[test]

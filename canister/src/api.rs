@@ -33,8 +33,9 @@ fn init(args: InitArgs) {
 
 #[post_upgrade]
 fn post_upgrade(args: Option<UpgradeArgs>) {
-    // Runs even without args: it decodes the stored config, so an unreadable one rolls the
-    // upgrade back.
+    // Runs even without args: it decodes the stored config and cells, so an unreadable one rolls
+    // the upgrade back.
+    state::read_cells();
     let set = config::upgrade(args.unwrap_or_default())
         .unwrap_or_else(|err| ic_cdk::trap(format!("invalid upgrade args: {err}")));
     if !set.is_empty() {
@@ -470,6 +471,12 @@ async fn fixture_trap_holding_order(order: OrderId) {
 #[update]
 fn fixture_fault_signatures(fault: Option<SignatureFault>) {
     SIGNATURE_FAULT.set(fault);
+}
+
+#[cfg(feature = "fixtures")]
+#[update]
+fn fixture_invert_cell(cell: state::RecordCell) {
+    state::invert_cell(cell);
 }
 
 /// The instructions the last update that ran an endpoint spent, summed over its messages.

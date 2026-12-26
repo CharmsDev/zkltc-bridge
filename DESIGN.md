@@ -123,7 +123,7 @@ A step that waits on a chain stays in place and retries. A failure never moves a
 
 ### Stable memory
 
-The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep the data in place, so there is no `pre_upgrade` serialization. Each value is a versioned encoding, so a new canister version reads old records.
+The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep the data in place, so there is no `pre_upgrade` serialization. Each value is a versioned encoding, so a new canister version reads old records. `post_upgrade` decodes the config and every record cell (fee state, controls, Ethereum state, light client), so a cell the new version cannot read rolls the upgrade back instead of trapping every later call that touches it.
 
 | `MemoryId` | Structure | Content |
 | --- | --- | --- |

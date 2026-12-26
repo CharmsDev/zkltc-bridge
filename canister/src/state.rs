@@ -2,6 +2,8 @@
 
 use std::{borrow::Cow, cell::RefCell};
 
+#[cfg(feature = "fixtures")]
+use ic_stable_structures::Memory as _;
 use ic_stable_structures::{StableBTreeMap, StableCell, Storable, storable::Bound};
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +227,45 @@ pub fn update_light<R, E>(f: impl FnOnce(&mut LightClient) -> Result<R, E>) -> R
         cell.set(client);
         Ok(result)
     })
+}
+
+/// Decodes the fee, control, Ethereum, and light client cells, which otherwise decode on first
+/// use, so an unreadable one traps here.
+pub fn read_cells() {
+    FEE_STATE.with(|_| ());
+    CONTROLS.with(|_| ());
+    ETH_STATE.with(|_| ());
+    LIGHT.with(|_| ());
+}
+
+/// A cell `read_cells` decodes.
+#[cfg(feature = "fixtures")]
+#[derive(candid::CandidType, candid::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordCell {
+    FeeState,
+    Controls,
+    EthState,
+    LightClient,
+}
+
+/// Inverts every byte of `cell`'s stored value. The decoded copy stays, so queries answer until
+/// the cell decodes again on upgrade. A second call restores the value.
+#[cfg(feature = "fixtures")]
+pub fn invert_cell(cell: RecordCell) {
+    let memory = memory::get(match cell {
+        RecordCell::FeeState => Region::FeeState,
+        RecordCell::Controls => Region::Controls,
+        RecordCell::EthState => Region::EthState,
+        RecordCell::LightClient => Region::LightClient,
+    });
+    // A `StableCell` stores a 4-byte magic and version, the value's length as a u32 LE, then
+    // the value.
+    let mut len = [0; 4];
+    memory.read(4, &mut len);
+    let mut value = vec![0; u32::from_le_bytes(len) as usize];
+    memory.read(8, &mut value);
+    value.iter_mut().for_each(|byte| *byte = !*byte);
+    memory.write(8, &value);
 }
 
 /// Stable-memory encoding of the light client. Helios headers deserialize as untagged enums, so
