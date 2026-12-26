@@ -95,10 +95,8 @@ jobs:
       - name: Install ic-wasm 1.0.0
         working-directory: ${{ runner.temp }}
         run: |
-          base=https://github.com/dfinity/ic-wasm/releases/download/1.0.0
-          curl -sSfLO "$base/ic-wasm-x86_64-unknown-linux-gnu.tar.xz"
-          curl -sSfLO "$base/ic-wasm-x86_64-unknown-linux-gnu.tar.xz.sha256"
-          sha256sum -c ic-wasm-x86_64-unknown-linux-gnu.tar.xz.sha256
+          curl -sSfLO https://github.com/dfinity/ic-wasm/releases/download/1.0.0/ic-wasm-x86_64-unknown-linux-gnu.tar.xz
+          echo "f6d40d67596fbe91a5f2c2cdbac2ace162305246dd35bcd30e34230e7f91dff8  ic-wasm-x86_64-unknown-linux-gnu.tar.xz" | sha256sum -c -
           tar -xJf ic-wasm-x86_64-unknown-linux-gnu.tar.xz
           install -D -m 755 ic-wasm-x86_64-unknown-linux-gnu/ic-wasm "$HOME/.local/bin/ic-wasm"
 
