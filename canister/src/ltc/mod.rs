@@ -14,6 +14,7 @@ mod withdrawal;
 use std::fmt;
 
 use bitcoin::{OutPoint, Txid};
+use candid::{CandidType, Deserialize};
 use charms_data::{App, B32, SCROLL, TOKEN};
 
 pub use address::{address_of, p2wpkh_script, parse_address};
@@ -51,7 +52,7 @@ pub enum SignerKey {
     Treasury,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
     Mainnet,
     Testnet,

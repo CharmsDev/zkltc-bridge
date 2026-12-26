@@ -6,7 +6,8 @@ use ic_cdk::call::Call;
 
 use crate::{
     calls::{self, CallError},
-    config::{self, EthAddress},
+    config,
+    eth::EthAddress,
 };
 
 const DOMAIN: &[u8] = b"zkltc-bridge/v1";
@@ -18,7 +19,7 @@ pub struct DerivationPath(Vec<Vec<u8>>);
 impl DerivationPath {
     /// The Litecoin deposit key for an Ethereum destination.
     pub fn ltc_deposit(destination: &EthAddress) -> Self {
-        Self::deposit(0x01, &destination.0)
+        Self::deposit(0x01, &destination.bytes())
     }
 
     /// The Ethereum deposit key for a Litecoin destination, given as its `scriptPubKey`.
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn paths_match_the_custody_table() {
-        let address = EthAddress([0xab; 20]);
+        let address = EthAddress::new([0xab; 20]).unwrap();
         let script = ScriptBuf::from_bytes(vec![0x00, 0x14, 0xcd]);
         assert_eq!(
             DerivationPath::ltc_deposit(&address).as_slice(),
@@ -162,7 +163,7 @@ mod tests {
     fn a_litecoin_and_an_ethereum_destination_with_the_same_bytes_get_different_keys() {
         let bytes = [0x11; 20];
         assert_ne!(
-            DerivationPath::ltc_deposit(&EthAddress(bytes)),
+            DerivationPath::ltc_deposit(&EthAddress::new(bytes).unwrap()),
             DerivationPath::eth_deposit(&ScriptBuf::from_bytes(bytes.to_vec()))
         );
     }

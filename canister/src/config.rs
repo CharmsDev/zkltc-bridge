@@ -6,14 +6,11 @@ use candid::{CandidType, Decode, Deserialize, Encode, Principal};
 use charms_client::pins::{FALCON_1024_PUBKEY_LEN, V16DeploymentPins};
 use ic_stable_structures::{StableCell, Storable, storable::Bound};
 
-use crate::memory::{self, Memory, Region};
-
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LitecoinNetwork {
-    Mainnet,
-    Testnet,
-    Regtest,
-}
+pub use crate::ltc::Network as LitecoinNetwork;
+use crate::{
+    eth::{self, EthAddress},
+    memory::{self, Memory, Region},
+};
 
 /// The bridge configuration in Candid form: the install argument and the `config` reply. Fields
 /// added after the first release are `opt`, so install arguments written before them still decode.
@@ -38,23 +35,6 @@ pub struct UpgradeArgs {
     pub zkltc_identity: Option<Vec<u8>>,
     pub spell_vk: Option<Vec<u8>>,
     pub v16_falcon_pubkey: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EthAddress(pub [u8; 20]);
-
-impl EthAddress {
-    pub fn parse(text: &str) -> Option<Self> {
-        let mut bytes = [0; 20];
-        hex::decode_to_slice(text.strip_prefix("0x")?, &mut bytes).ok()?;
-        Some(Self(bytes))
-    }
-}
-
-impl fmt::Display for EthAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", hex::encode(self.0))
-    }
 }
 
 /// Verification key of the zkLTC Charms app.
@@ -127,9 +107,11 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidCharmsProxy => f.write_str("charms_proxy must be 0x and 40 hex digits"),
+            Self::InvalidCharmsProxy => {
+                f.write_str("charms_proxy must be a nonzero EIP-55 address")
+            }
             Self::InvalidImplementation => {
-                f.write_str("implementation must be 0x and 40 hex digits")
+                f.write_str("implementation must be a nonzero EIP-55 address")
             }
             Self::ZkltcVkLength(len) => write!(f, "zkltc_vk must be 32 bytes, got {len}"),
             Self::ZkltcIdentityLength(len) => {
@@ -213,10 +195,10 @@ impl TryFrom<InitArgs> for Config {
 
     fn try_from(args: InitArgs) -> Result<Self, ConfigError> {
         let charms_proxy =
-            EthAddress::parse(&args.charms_proxy).ok_or(ConfigError::InvalidCharmsProxy)?;
+            eth::parse_address(&args.charms_proxy).map_err(|_| ConfigError::InvalidCharmsProxy)?;
         let implementation = args
             .implementation
-            .map(|text| EthAddress::parse(&text).ok_or(ConfigError::InvalidImplementation))
+            .map(|text| eth::parse_address(&text).map_err(|_| ConfigError::InvalidImplementation))
             .transpose()?;
         Ok(Self {
             ecdsa_key_name: args.ecdsa_key_name,
@@ -421,6 +403,10 @@ mod tests {
         }
     }
 
+    fn address(byte: u8) -> EthAddress {
+        EthAddress::new([byte; 20]).unwrap()
+    }
+
     fn falcon_key(seed: u64) -> Vec<u8> {
         keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(seed)).1
     }
@@ -449,7 +435,7 @@ mod tests {
                 ecdsa_key_name: "key_1".to_string(),
                 litecoin_network: LitecoinNetwork::Mainnet,
                 ethereum_chain_id: 1,
-                charms_proxy: "0x7f7ab9224782de7a20e89e6fc0de52ff6b48d8f0".to_string(),
+                charms_proxy: "0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0".to_string(),
                 finality_litecoin: Principal::from_text("jgsgy-rqaaa-aaaay-aagka-cai").unwrap(),
                 scrolls_ethereum: Principal::from_text("j2w4j-gqaaa-aaaay-aagia-cai").unwrap(),
                 zkltc_vk: hex::decode(ZKLTC_VK).unwrap(),
@@ -473,14 +459,8 @@ mod tests {
                 .map(FalconPubkey::as_bytes),
             Some(falcon_key(16).as_slice())
         );
-        assert_eq!(config.implementation, Some(EthAddress([0x11; 20])));
-        assert_eq!(
-            InitArgs::from(&config),
-            InitArgs {
-                charms_proxy: "0x7f7ab9224782de7a20e89e6fc0de52ff6b48d8f0".to_string(),
-                ..pinned_args()
-            }
-        );
+        assert_eq!(config.implementation, Some(address(0x11)));
+        assert_eq!(InitArgs::from(&config), pinned_args());
     }
 
     #[test]
@@ -489,6 +469,8 @@ mod tests {
             "7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0",
             "0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8",
             "0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8zz",
+            "0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8F0",
+            "0x0000000000000000000000000000000000000000",
         ] {
             let args = InitArgs {
                 charms_proxy: proxy.to_string(),
@@ -713,14 +695,8 @@ mod tests {
     #[test]
     fn controller_changes_the_implementation() {
         installed(pinned_args());
-        assert_eq!(
-            set_implementation(EthAddress([0x22; 20])),
-            Some(EthAddress([0x11; 20]))
-        );
-        assert_eq!(
-            read(|config| config.implementation),
-            Some(EthAddress([0x22; 20]))
-        );
+        assert_eq!(set_implementation(address(0x22)), Some(address(0x11)));
+        assert_eq!(read(|config| config.implementation), Some(address(0x22)));
     }
 
     #[test]
