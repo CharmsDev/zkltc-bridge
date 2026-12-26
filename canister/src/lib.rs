@@ -7,36 +7,18 @@ pub mod fees;
 pub mod gas;
 pub mod light;
 pub mod ltc;
+pub mod memory;
 pub mod selection;
 
-use std::cell::RefCell;
-
 use ic_cdk::{init, post_upgrade, query};
-use ic_stable_structures::{
-    DefaultMemoryImpl, StableCell,
-    memory_manager::{MemoryId, MemoryManager, VirtualMemory},
-};
 
 use crate::config::{Config, InitArgs};
-
-const CONFIG_MEMORY: MemoryId = MemoryId::new(0);
-
-thread_local! {
-    static MEMORY_MANAGER: MemoryManager<DefaultMemoryImpl> =
-        MemoryManager::init(DefaultMemoryImpl::default());
-
-    static CONFIG: RefCell<StableCell<Option<Config>, VirtualMemory<DefaultMemoryImpl>>> =
-        RefCell::new(StableCell::init(
-            MEMORY_MANAGER.with(|manager| manager.get(CONFIG_MEMORY)),
-            None,
-        ));
-}
 
 #[init]
 fn init(args: InitArgs) {
     let config = Config::try_from(args)
         .unwrap_or_else(|err| ic_cdk::trap(format!("invalid init args: {err}")));
-    CONFIG.with_borrow_mut(|cell| cell.set(Some(config)));
+    config::set(config);
 }
 
 #[post_upgrade]
@@ -47,7 +29,7 @@ fn post_upgrade() {
 
 #[query]
 fn config() -> InitArgs {
-    CONFIG.with_borrow(|cell| InitArgs::from(cell.get().as_ref().expect("config is set at init")))
+    config::read(|config| InitArgs::from(config))
 }
 
 // A canister has no entropy source. A dependency that asks for randomness gets an error instead

@@ -1,9 +1,11 @@
 //! The bridge configuration: install arguments, their parsed form, and its stable-memory encoding.
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, cell::RefCell, fmt};
 
 use candid::{CandidType, Decode, Deserialize, Encode, Principal};
-use ic_stable_structures::{Storable, storable::Bound};
+use ic_stable_structures::{StableCell, Storable, storable::Bound};
+
+use crate::memory::{self, Memory, Region};
 
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LitecoinNetwork {
@@ -199,6 +201,19 @@ impl Storable for Config {
         let stored = Decode!(&bytes, StoredConfig).expect("stored config decodes");
         Self::try_from(stored).expect("stored config was valid when written")
     }
+}
+
+thread_local! {
+    static CONFIG: RefCell<StableCell<Option<Config>, Memory>> =
+        RefCell::new(StableCell::init(memory::get(Region::Config), None));
+}
+
+pub fn set(config: Config) {
+    CONFIG.with_borrow_mut(|cell| cell.set(Some(config)));
+}
+
+pub fn read<R>(f: impl FnOnce(&Config) -> R) -> R {
+    CONFIG.with_borrow(|cell| f(cell.get().as_ref().expect("config is set at init")))
 }
 
 #[cfg(test)]
