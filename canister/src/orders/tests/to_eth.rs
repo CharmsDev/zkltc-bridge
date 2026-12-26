@@ -499,17 +499,14 @@ fn steps_advance_only_on_proofs_of_the_pinned_implementation() {
     ));
 }
 
-/// Signs the placeholder, cancels it when `cancel`, and lets its nonce pass without the
-/// placeholder. Returns the order's authorized gas and the gas total before and after the nonce
-/// clears.
-fn clear_placeholder_nonce(cancel: bool) -> [(u64, u64); 2] {
+/// Signs the placeholder, runs `cancel`, and lets its nonce pass without the placeholder. Returns
+/// the order's authorized gas and the gas total before and after the nonce clears.
+fn clear_placeholder_nonce(cancel: impl FnOnce(&Bridge)) -> [(u64, u64); 2] {
     let mut b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
     sign(&b, id).unwrap();
-    if cancel {
-        b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
-        block_on(engine::cancel_eth(&b.host, 0)).unwrap();
-    }
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
+    cancel(&b);
     let gas = |b: &Bridge| {
         (
             b.order(id).authorized.eth_litoshis,
@@ -539,14 +536,31 @@ fn placeholder_gas() -> u64 {
 
 #[test]
 fn a_cleared_nonce_with_a_cancel_refunds_its_gas_once() {
-    let [before, after] = clear_placeholder_nonce(true);
+    let [before, after] = clear_placeholder_nonce(|b| {
+        block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    });
     assert_eq!(before, (placeholder_gas(), placeholder_gas()));
     assert_eq!(after, (0, 0));
 }
 
 #[test]
 fn a_cleared_nonce_without_a_cancel_keeps_its_gas() {
-    let [before, after] = clear_placeholder_nonce(false);
+    let [before, after] = clear_placeholder_nonce(|_| {});
+    assert_eq!(before, (placeholder_gas(), placeholder_gas()));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_cleared_nonce_whose_cancel_never_signed_keeps_its_gas() {
+    let [before, after] = clear_placeholder_nonce(|b| {
+        b.host.signatures_left.set(Some(0));
+        assert!(matches!(
+            block_on(engine::cancel_eth(&b.host, 0)),
+            Err(Error::Call(_))
+        ));
+        b.host.signatures_left.set(None);
+        assert_eq!(state::gas_entry(0).unwrap().cancels[0].raw, None);
+    });
     assert_eq!(before, (placeholder_gas(), placeholder_gas()));
     assert_eq!(after, before);
 }
