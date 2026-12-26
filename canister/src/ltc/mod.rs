@@ -4,10 +4,16 @@
 //! pins, and the clamped fee rate, and gets back what to sign or the rule that failed.
 
 mod address;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures;
+mod sign;
 
 use std::fmt;
 
 pub use address::{address_of, p2wpkh_script, parse_address};
+pub use sign::{
+    P2WPKH_WITNESS_WEIGHT, der_low_s, dust_limit, p2wpkh_sighash, set_p2wpkh_witness, vsize_bound,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
@@ -22,6 +28,9 @@ pub enum LtcError {
     AddressNetwork,
     MwebAddress,
     UnsupportedAddress,
+    InputIndex(usize),
+    NotP2wpkh,
+    Signature,
 }
 
 impl fmt::Display for LtcError {
@@ -31,6 +40,9 @@ impl fmt::Display for LtcError {
             Self::AddressNetwork => f.write_str("address is for another network"),
             Self::MwebAddress => f.write_str("MWEB addresses cannot receive a normal output"),
             Self::UnsupportedAddress => f.write_str("unsupported witness version or program"),
+            Self::InputIndex(index) => write!(f, "transaction has no input {index}"),
+            Self::NotP2wpkh => f.write_str("script is not P2WPKH"),
+            Self::Signature => f.write_str("signature scalars are out of range"),
         }
     }
 }
