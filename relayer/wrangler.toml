@@ -16,8 +16,5 @@ enabled = true
 head_sampling_rate = 1
 
 [vars]
-# Internet Computer HTTP API host (https://icp-api.io or https://ic0.app).
-IC_HOST = "https://icp-api.io"
-
 # Bridge canister principal. Leave empty to disable the relayer.
 BRIDGE_CANISTER_ID = ""
