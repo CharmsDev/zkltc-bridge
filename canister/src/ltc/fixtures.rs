@@ -3,21 +3,22 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     sync::OnceLock,
 };
 
 use bitcoin::{
-    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
+    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
     absolute::LockTime,
     consensus::serialize,
     hashes::{Hash, hash160, sha256d},
-    secp256k1::{Message, PublicKey, Secp256k1, SecretKey, ecdsa::Signature},
+    secp256k1::{Message, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey, ecdsa::Signature},
     transaction::Version,
 };
 use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction,
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
-    scrolls::scrolls_p2tr_script_pubkey,
+    scrolls::{scrolls_p2tr_script_pubkey, scrolls_witness},
     tx::{Chain, to_serialized_pv},
     utxo_id_hash,
     utxo_tx::{spell_commitment_op_return, spell_ins_for_spell},
@@ -26,7 +27,7 @@ use charms_data::{Data, NativeOutput, TxId, UtxoId, util};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
 use super::{
-    LockRules, SpellPins, ZkltcApps,
+    LockRules, SpellPins, UnlockRules, ZkltcApps,
     check::{SCROLL_INDEX, TOKEN_INDEX},
     p2wpkh_script,
 };
@@ -116,11 +117,21 @@ pub fn seal(tx: &mut Transaction, carried: &NormalizedSpell) -> Vec<u8> {
     spell
 }
 
+fn scroll_key(seed: u8) -> XOnlyPublicKey {
+    let secp = Secp256k1::signing_only();
+    PublicKey::from_secret_key(&secp, &secret_key(&[seed; 32]))
+        .x_only_public_key()
+        .0
+}
+
 /// The P2TR script of a scroll keyed by the x-only public key of secret `[seed; 32]`.
 pub fn scroll_script(seed: u8) -> ScriptBuf {
-    let secp = Secp256k1::signing_only();
-    let (key, _) = PublicKey::from_secret_key(&secp, &secret_key(&[seed; 32])).x_only_public_key();
-    scrolls_p2tr_script_pubkey(&key)
+    scrolls_p2tr_script_pubkey(&scroll_key(seed))
+}
+
+/// A witness the size of a real spend of [`scroll_script`]`(seed)`, with an all-zero signature.
+pub fn scroll_witness(seed: u8) -> Witness {
+    scrolls_witness(&[0; 64], &scroll_key(seed))
 }
 
 fn pay(value: u64, script: &ScriptBuf) -> TxOut {
@@ -220,6 +231,103 @@ pub fn lock() -> LockFixture {
     };
     let (tx, spell) = lock_tx(&rules, LOCK_MINER_FEE);
     LockFixture { rules, tx, spell }
+}
+
+/// `spells/unlock.yaml`: no charms on any output, so the zkLTC on the anchor burns, and with
+/// `rest` the scrolls' surplus stays in a new scroll on output 2.
+pub fn unlock_spell(rules: &UnlockRules, rest: bool) -> NormalizedSpell {
+    let tx = match rest {
+        true => NormalizedTransaction {
+            outs: vec![
+                NormalizedCharms::new(),
+                NormalizedCharms::new(),
+                NormalizedCharms::from([(SCROLL_INDEX, Data::empty())]),
+            ],
+            scrolls: Some(BTreeSet::from([2])),
+            ..NormalizedTransaction::default()
+        },
+        false => NormalizedTransaction {
+            outs: vec![NormalizedCharms::new()],
+            ..NormalizedTransaction::default()
+        },
+    };
+    zkltc_spell(&rules.apps, tx)
+}
+
+/// An unlock of `rules` spending `scrolls`, each an outpoint and its value, that pays
+/// `miner_fee` to miners, with its sealed spell.
+pub fn unlock_tx(
+    rules: &UnlockRules,
+    scrolls: &[(OutPoint, u64)],
+    miner_fee: u64,
+) -> (Transaction, Vec<u8>) {
+    let (anchor, anchor_value) = rules.anchor;
+    let rest = scrolls.iter().map(|(_, value)| value).sum::<u64>() - rules.gross;
+    let mut output = vec![
+        pay(rules.net, &rules.dest),
+        pay(anchor_value + rules.fee - miner_fee, &rules.treasury),
+    ];
+    if rest > 0 {
+        output.push(pay(rest, &scroll_script(0x5e)));
+    }
+    output.push(commitment_slot());
+    let mut tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: iter::once(anchor)
+            .chain(scrolls.iter().map(|(outpoint, _)| *outpoint))
+            .map(unsigned_input)
+            .collect(),
+        output,
+    };
+    let spell = seal(&mut tx, &unlock_spell(rules, rest > 0));
+    (tx, spell)
+}
+
+pub struct UnlockFixture {
+    pub rules: UnlockRules,
+    pub tx: Transaction,
+    pub spell: Vec<u8>,
+    pub scroll_txs: Vec<Vec<u8>>,
+}
+
+/// The miner fee of [`unlock`], exactly the cap its fee rate allows for two scrolls and a rest.
+pub const UNLOCK_MINER_FEE: u64 = 3_810;
+
+/// Scrolls of 0.6 and 0.5 LTC (from two creating transactions) release 1 LTC for a 0.5% fee and
+/// keep 0.1 LTC in a rest scroll, at 10,000 litoshis per kvB.
+pub fn unlock() -> UnlockFixture {
+    let first = payment(0xa1, vec![pay(60_000_000, &scroll_script(1))]);
+    let second = payment(
+        0xa2,
+        vec![
+            pay(5_000, &p2wpkh_script(&public_key(&[0x66; 32]))),
+            pay(50_000_000, &scroll_script(2)),
+        ],
+    );
+    let scrolls = [
+        (OutPoint::new(first.compute_txid(), 0), 60_000_000),
+        (OutPoint::new(second.compute_txid(), 1), 50_000_000),
+    ];
+    let rules = UnlockRules {
+        anchor: (OutPoint::new(Txid::from_byte_array([0xa0; 32]), 2), 10_000),
+        treasury: p2wpkh_script(&public_key(&TREASURY_KEY)),
+        dest: p2wpkh_script(&public_key(&[0x55; 32])),
+        gross: 100_000_000,
+        net: 99_500_000,
+        fee: 500_000,
+        fee_remaining: 400_000,
+        feerate_kvb: 10_000,
+        apps: apps(),
+        max_scroll_inputs: 16,
+    };
+    let (tx, spell) = unlock_tx(&rules, &scrolls, UNLOCK_MINER_FEE);
+    UnlockFixture {
+        rules,
+        tx,
+        spell,
+        scroll_txs: vec![serialize(&first), serialize(&second)],
+    }
 }
 
 fn secret_key(secret: &[u8; 32]) -> SecretKey {

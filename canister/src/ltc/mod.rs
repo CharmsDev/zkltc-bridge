@@ -16,7 +16,7 @@ use bitcoin::{OutPoint, Txid};
 use charms_data::{App, B32, SCROLL, TOKEN};
 
 pub use address::{address_of, p2wpkh_script, parse_address};
-pub use check::{LockRules, check_lock};
+pub use check::{LockRules, UnlockRules, check_lock, check_unlock};
 pub use sign::{
     P2WPKH_WITNESS_WEIGHT, der_low_s, dust_limit, p2wpkh_sighash, set_p2wpkh_witness, vsize_bound,
 };
@@ -123,6 +123,10 @@ pub enum LtcError {
     SpellOuts,
     SpellBeams,
     SpellScrolls,
+    ScrollInputCount(usize),
+    ScrollTxs,
+    ScrollInput(usize),
+    UnlockAmount,
 }
 
 impl fmt::Display for LtcError {
@@ -163,6 +167,12 @@ impl fmt::Display for LtcError {
             Self::SpellOuts => f.write_str("spell output charms do not match the order"),
             Self::SpellBeams => f.write_str("spell beams do not match the order"),
             Self::SpellScrolls => f.write_str("spell scroll outputs do not match the order"),
+            Self::ScrollInputCount(count) => write!(f, "unlock spends {count} scrolls"),
+            Self::ScrollTxs => {
+                f.write_str("scroll transactions are not exactly one per scroll input's txid")
+            }
+            Self::ScrollInput(index) => write!(f, "input {index} does not spend a P2TR output"),
+            Self::UnlockAmount => f.write_str("scrolls less the rest scroll do not release gross"),
         }
     }
 }
