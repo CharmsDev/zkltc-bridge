@@ -64,7 +64,7 @@ impl EthUtxoRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EthSpell(pub(super) Spell);
+pub struct EthSpell(Spell);
 
 /// One empty output owned by the gas wallet, so `transact` takes it as a placeholder.
 pub fn placeholder_spell(gas_wallet: EthAddress) -> EthSpell {
@@ -267,7 +267,7 @@ pub fn check_claim_proof(
 /// `SpellCodec.publicValues`: CBOR of `(spell_vk, Chain::Ethereum, spell)` with the spell CBOR
 /// spliced in. A v16 Falcon proof of an Ethereum spell signs these bytes.
 pub(super) fn public_values(spell_vk: &[u8; 32], spell_cbor: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(spell_cbor.len() + 76);
+    let mut out = Vec::new();
     head(&mut out, ARRAY, 3);
     b32(&mut out, spell_vk);
     text(&mut out, "ethereum");
@@ -432,7 +432,7 @@ mod tests {
     use crate::eth::{
         fixtures::claim_proof,
         vectors::{
-            Json, PROVED_CLAIM_CALL, PROVED_CLAIM_CBOR, SPELLS_JSON, V16_CLAIM_CBOR, hex_file,
+            self, Json, PROVED_CLAIM_CALL, PROVED_CLAIM_CBOR, SPELLS_JSON, V16_CLAIM_CBOR, hex_file,
         },
     };
 
@@ -493,7 +493,7 @@ mod tests {
         let mut v16 = 0;
         for vector in vectors {
             let name = vector.get("name").str();
-            let spell = EthSpell(crate::eth::vectors::spell(vector.get("spell")));
+            let spell = EthSpell(vectors::spell(vector.get("spell")));
             let cbor = spell.cbor();
             assert_eq!(cbor, vector.get("spellCbor").bytes(), "{name}");
             if spell.0.version == SPELL_VERSION {
