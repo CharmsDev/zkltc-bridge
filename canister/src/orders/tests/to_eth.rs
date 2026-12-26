@@ -1264,6 +1264,31 @@ fn a_cancel_outbids_the_cancels_before_it() {
 }
 
 #[test]
+fn cancels_at_a_nonce_convert_at_the_orders_rate() {
+    let b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    let first = raised(fee_inputs(), 30);
+    b.post(gas::CANCEL_AFTER_SECS, first);
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    let second = FeeInputs {
+        litoshis_per_eth: fee_inputs().litoshis_per_eth * 2,
+        ..raised(first, 10)
+    };
+    b.post(gas::CANCEL_AFTER_SECS, second);
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    assert_eq!(state::gas_entry(0).unwrap().cancels.len(), 2);
+    assert_eq!(
+        state::fee_state().totals.cancel_gas,
+        fees::eth_cost_litoshis(
+            gas::CANCEL_GAS,
+            second.eth_max_fee_per_gas,
+            fee_inputs().litoshis_per_eth
+        )
+    );
+}
+
+#[test]
 fn a_nonce_its_step_no_longer_holds_takes_no_cancel() {
     let mut b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);

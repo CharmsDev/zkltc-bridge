@@ -383,8 +383,8 @@ fn commit_raw(nonce: u64, digest: [u8; 32], raw: &[u8]) {
 }
 
 /// Signs a cancel for an unconfirmed nonce: a zero-value transfer from the gas wallet to itself.
-/// The treasury, not the order, pays for it. A controller's cancel may pass `MAX_CANCELS` and is
-/// audited.
+/// The treasury, not the order, pays for it, at the order's frozen `litoshis_per_eth`. A
+/// controller's cancel may pass `MAX_CANCELS` and is audited.
 pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error> {
     require_relayer(host)?;
     let order = state::gas_entry(nonce)
@@ -399,7 +399,8 @@ pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error
     if nonce < state::eth_state().confirmed_nonce {
         return Err(Error::Rejected(format!("nonce {nonce} is confirmed")));
     }
-    if step_nonce(&mut load_order(order)?.step).copied() != Some(Some(nonce)) {
+    let mut holder = load_order(order)?;
+    if step_nonce(&mut holder.step).copied() != Some(Some(nonce)) {
         return Err(Error::Rejected(format!(
             "order {order} no longer holds nonce {nonce}"
         )));
@@ -426,10 +427,11 @@ pub async fn cancel_eth(host: &impl Host, nonce: u64) -> Result<SignedEth, Error
             let fees = gas::cancel_fees(&stuck, &EthFees::from(&inputs)).map_err(waiting)?;
             let tx = tx_for(&fees);
             let digest = tx.signing_hash();
+            let rate = holder.inputs.litoshis_per_eth;
             let mut all: Vec<EthFees> = entry.cancels.iter().map(|cancel| cancel.fees).collect();
-            let before = gas::authorized(CANCEL_GAS, &all, inputs.litoshis_per_eth);
+            let before = gas::authorized(CANCEL_GAS, &all, rate);
             all.push(fees);
-            let after = gas::authorized(CANCEL_GAS, &all, inputs.litoshis_per_eth);
+            let after = gas::authorized(CANCEL_GAS, &all, rate);
             entry.cancels.push(EthVariant {
                 fees,
                 digest,
