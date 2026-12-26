@@ -120,7 +120,8 @@ fn controller_methods_refuse_relayers() {
         )));
         assert!(unauthorized(engine::set_implementation(
             host,
-            implementation().to_string()
+            implementation().to_string(),
+            verifier_pubkey()
         )));
         assert!(unauthorized(engine::set_cold_address(
             host,
@@ -154,7 +155,7 @@ fn every_controller_change_is_audited() {
             engine::set_eth_checkpoint(host, bootstrap, root.to_vec()),
             Ok(5_000)
         );
-        engine::set_implementation(host, implementation().to_string()).unwrap();
+        engine::set_implementation(host, implementation().to_string(), verifier_pubkey()).unwrap();
         engine::set_cold_address(host, cold_address().1).unwrap();
         engine::reset_sign_budget(host, id).unwrap();
     });
@@ -190,7 +191,7 @@ fn controller_methods_leave_destinations_and_amounts_alone() {
     b.as_controller(|host| {
         engine::set_relayers(host, vec![]).unwrap();
         engine::set_fee_bounds(host, bounds()).unwrap();
-        engine::set_implementation(host, user().to_string()).unwrap();
+        engine::set_implementation(host, user().to_string(), verifier_pubkey()).unwrap();
         engine::set_cold_address(host, cold_address().1).unwrap();
         engine::reset_sign_budget(host, id).unwrap();
     });

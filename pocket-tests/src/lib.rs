@@ -117,6 +117,7 @@ pub fn test_init_args(finality_litecoin: Principal, scrolls_ethereum: Principal)
         spell_vk: None,
         v16_falcon_pubkey: None,
         implementation: None,
+        eth_verifier_pubkey: None,
     }
 }
 

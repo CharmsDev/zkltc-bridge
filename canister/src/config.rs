@@ -8,7 +8,7 @@ use ic_stable_structures::{StableCell, Storable, storable::Bound};
 
 pub use crate::ltc::Network as LitecoinNetwork;
 use crate::{
-    eth::{self, EthAddress},
+    eth::{self, EthAddress, VerifierKey},
     memory::{self, Memory, Region},
 };
 
@@ -27,6 +27,8 @@ pub struct InitArgs {
     pub spell_vk: Option<Vec<u8>>,
     pub v16_falcon_pubkey: Option<Vec<u8>>,
     pub implementation: Option<String>,
+    /// The BIP-340 x-only `ETH_VERIFIER_PUBKEY` of `implementation`. Set with it or not at all.
+    pub eth_verifier_pubkey: Option<Vec<u8>>,
 }
 
 /// The `post_upgrade` argument. Each field sets a write-once pin that is still unset.
@@ -72,7 +74,16 @@ pub struct Config {
     pub spell_vk: Option<SpellVk>,
     pub v16_falcon_pubkey: Option<FalconPubkey>,
     /// The Charms implementation the proxy must run. The one value a controller may change.
-    pub implementation: Option<EthAddress>,
+    pub implementation: Option<Implementation>,
+}
+
+/// A Charms implementation and the immutable `ETH_VERIFIER_PUBKEY` in its bytecode, which a
+/// storage proof cannot read. They change together, so a claim proof is checked under the key of
+/// the implementation it will run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Implementation {
+    pub address: EthAddress,
+    pub eth_verifier_pubkey: VerifierKey,
 }
 
 /// A write-once value that an upgrade argument may set.
@@ -97,6 +108,8 @@ impl fmt::Display for Pin {
 pub enum ConfigError {
     InvalidCharmsProxy,
     InvalidImplementation,
+    InvalidVerifierPubkey,
+    UnpairedImplementation,
     ZkltcVkLength(usize),
     ZkltcIdentityLength(usize),
     SpellVkLength(usize),
@@ -112,6 +125,12 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidImplementation => {
                 f.write_str("implementation must be a nonzero EIP-55 address")
+            }
+            Self::InvalidVerifierPubkey => f.write_str(
+                "eth_verifier_pubkey must be a 32-byte BIP-340 x-only key below the group order",
+            ),
+            Self::UnpairedImplementation => {
+                f.write_str("implementation and eth_verifier_pubkey are set together or not at all")
             }
             Self::ZkltcVkLength(len) => write!(f, "zkltc_vk must be 32 bytes, got {len}"),
             Self::ZkltcIdentityLength(len) => {
@@ -144,6 +163,17 @@ fn falcon_pubkey(bytes: Vec<u8>) -> Result<FalconPubkey, ConfigError> {
     let pins = format!(r#"{{"v16_falcon_pubkey":"{}"}}"#, hex::encode(&bytes));
     V16DeploymentPins::from_json(&pins).map_err(|_| ConfigError::InvalidFalconPubkey)?;
     Ok(FalconPubkey(bytes))
+}
+
+pub fn parse_implementation(
+    address: &str,
+    eth_verifier_pubkey: &[u8],
+) -> Result<Implementation, ConfigError> {
+    Ok(Implementation {
+        address: eth::parse_address(address).map_err(|_| ConfigError::InvalidImplementation)?,
+        eth_verifier_pubkey: VerifierKey::parse(eth_verifier_pubkey)
+            .map_err(|_| ConfigError::InvalidVerifierPubkey)?,
+    })
 }
 
 /// Sets `slot` to `value` when `slot` is empty and returns `pin` if it did.
@@ -196,10 +226,11 @@ impl TryFrom<InitArgs> for Config {
     fn try_from(args: InitArgs) -> Result<Self, ConfigError> {
         let charms_proxy =
             eth::parse_address(&args.charms_proxy).map_err(|_| ConfigError::InvalidCharmsProxy)?;
-        let implementation = args
-            .implementation
-            .map(|text| eth::parse_address(&text).map_err(|_| ConfigError::InvalidImplementation))
-            .transpose()?;
+        let implementation = match (args.implementation, args.eth_verifier_pubkey) {
+            (None, None) => None,
+            (Some(address), Some(key)) => Some(parse_implementation(&address, &key)?),
+            (Some(_), None) | (None, Some(_)) => return Err(ConfigError::UnpairedImplementation),
+        };
         Ok(Self {
             ecdsa_key_name: args.ecdsa_key_name,
             litecoin_network: args.litecoin_network,
@@ -229,7 +260,12 @@ impl From<&Config> for InitArgs {
             zkltc_identity: config.zkltc_identity.map(|id| id.0.to_vec()),
             spell_vk: config.spell_vk.map(|vk| vk.0.to_vec()),
             v16_falcon_pubkey: config.v16_falcon_pubkey.as_ref().map(|key| key.0.clone()),
-            implementation: config.implementation.map(|address| address.to_string()),
+            implementation: config
+                .implementation
+                .map(|implementation| implementation.address.to_string()),
+            eth_verifier_pubkey: config
+                .implementation
+                .map(|implementation| implementation.eth_verifier_pubkey.bytes().to_vec()),
         }
     }
 }
@@ -240,6 +276,7 @@ impl From<&Config> for InitArgs {
 enum StoredConfig {
     V1(ConfigV1),
     V2(ConfigV2),
+    V3(ConfigV3),
 }
 
 #[derive(CandidType, Deserialize)]
@@ -269,10 +306,26 @@ struct ConfigV2 {
     implementation: Option<String>,
 }
 
+#[derive(CandidType, Deserialize)]
+struct ConfigV3 {
+    ecdsa_key_name: String,
+    litecoin_network: LitecoinNetwork,
+    ethereum_chain_id: u64,
+    charms_proxy: String,
+    finality_litecoin: Principal,
+    scrolls_ethereum: Principal,
+    zkltc_vk: Vec<u8>,
+    zkltc_identity: Option<Vec<u8>>,
+    spell_vk: Option<Vec<u8>>,
+    v16_falcon_pubkey: Option<Vec<u8>>,
+    implementation: Option<String>,
+    eth_verifier_pubkey: Option<Vec<u8>>,
+}
+
 impl From<&Config> for StoredConfig {
     fn from(config: &Config) -> Self {
         let args = InitArgs::from(config);
-        Self::V2(ConfigV2 {
+        Self::V3(ConfigV3 {
             ecdsa_key_name: args.ecdsa_key_name,
             litecoin_network: args.litecoin_network,
             ethereum_chain_id: args.ethereum_chain_id,
@@ -284,6 +337,7 @@ impl From<&Config> for StoredConfig {
             spell_vk: args.spell_vk,
             v16_falcon_pubkey: args.v16_falcon_pubkey,
             implementation: args.implementation,
+            eth_verifier_pubkey: args.eth_verifier_pubkey,
         })
     }
 }
@@ -305,7 +359,10 @@ impl TryFrom<StoredConfig> for Config {
                 spell_vk: None,
                 v16_falcon_pubkey: None,
                 implementation: None,
+                eth_verifier_pubkey: None,
             },
+            // A V2 implementation has no verifier key to check claims under, so it is dropped
+            // until a controller pins both.
             StoredConfig::V2(v2) => InitArgs {
                 ecdsa_key_name: v2.ecdsa_key_name,
                 litecoin_network: v2.litecoin_network,
@@ -317,7 +374,22 @@ impl TryFrom<StoredConfig> for Config {
                 zkltc_identity: v2.zkltc_identity,
                 spell_vk: v2.spell_vk,
                 v16_falcon_pubkey: v2.v16_falcon_pubkey,
-                implementation: v2.implementation,
+                implementation: None,
+                eth_verifier_pubkey: None,
+            },
+            StoredConfig::V3(v3) => InitArgs {
+                ecdsa_key_name: v3.ecdsa_key_name,
+                litecoin_network: v3.litecoin_network,
+                ethereum_chain_id: v3.ethereum_chain_id,
+                charms_proxy: v3.charms_proxy,
+                finality_litecoin: v3.finality_litecoin,
+                scrolls_ethereum: v3.scrolls_ethereum,
+                zkltc_vk: v3.zkltc_vk,
+                zkltc_identity: v3.zkltc_identity,
+                spell_vk: v3.spell_vk,
+                v16_falcon_pubkey: v3.v16_falcon_pubkey,
+                implementation: v3.implementation,
+                eth_verifier_pubkey: v3.eth_verifier_pubkey,
             },
         })
     }
@@ -368,7 +440,7 @@ pub fn upgrade(args: UpgradeArgs) -> Result<Vec<Pin>, ConfigError> {
 }
 
 /// Pins the Charms implementation behind the proxy and returns the previous pin.
-pub fn set_implementation(implementation: EthAddress) -> Option<EthAddress> {
+pub fn set_implementation(implementation: Implementation) -> Option<Implementation> {
     CONFIG.with_borrow_mut(|cell| {
         let mut config = cell.get().clone().expect("config is set at init");
         let previous = config.implementation.replace(implementation);
@@ -383,9 +455,13 @@ mod tests {
     use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
+    use crate::model::samples::check_fixture;
 
     const ZKLTC_VK: &str = "1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3";
     const IMPLEMENTATION: &str = "0x1111111111111111111111111111111111111111";
+    /// The public key of BIP-340 test vector 1.
+    const VERIFIER_PUBKEY: &str =
+        "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659";
 
     fn mainnet_args() -> InitArgs {
         InitArgs {
@@ -400,11 +476,16 @@ mod tests {
             spell_vk: None,
             v16_falcon_pubkey: None,
             implementation: None,
+            eth_verifier_pubkey: None,
         }
     }
 
     fn address(byte: u8) -> EthAddress {
         EthAddress::new([byte; 20]).unwrap()
+    }
+
+    fn verifier_pubkey() -> VerifierKey {
+        VerifierKey::parse(&hex::decode(VERIFIER_PUBKEY).unwrap()).unwrap()
     }
 
     fn falcon_key(seed: u64) -> Vec<u8> {
@@ -417,7 +498,17 @@ mod tests {
             spell_vk: Some(vec![9; 32]),
             v16_falcon_pubkey: Some(falcon_key(16)),
             implementation: Some(IMPLEMENTATION.to_string()),
+            eth_verifier_pubkey: Some(hex::decode(VERIFIER_PUBKEY).unwrap()),
             ..mainnet_args()
+        }
+    }
+
+    /// The write-once pins of `pinned_args`, without its implementation.
+    fn pins_only() -> InitArgs {
+        InitArgs {
+            implementation: None,
+            eth_verifier_pubkey: None,
+            ..pinned_args()
         }
     }
 
@@ -443,6 +534,7 @@ mod tests {
                 spell_vk: None,
                 v16_falcon_pubkey: None,
                 implementation: None,
+                eth_verifier_pubkey: None,
             }
         );
     }
@@ -459,7 +551,13 @@ mod tests {
                 .map(FalconPubkey::as_bytes),
             Some(falcon_key(16).as_slice())
         );
-        assert_eq!(config.implementation, Some(address(0x11)));
+        assert_eq!(
+            config.implementation,
+            Some(Implementation {
+                address: address(0x11),
+                eth_verifier_pubkey: verifier_pubkey(),
+            })
+        );
         assert_eq!(InitArgs::from(&config), pinned_args());
     }
 
@@ -488,12 +586,53 @@ mod tests {
     fn rejects_bad_implementation() {
         let args = InitArgs {
             implementation: Some("0x11".to_string()),
-            ..mainnet_args()
+            ..pinned_args()
         };
         assert_eq!(
             Config::try_from(args),
             Err(ConfigError::InvalidImplementation)
         );
+    }
+
+    #[test]
+    fn rejects_a_verifier_pubkey_the_implementation_cannot_hold() {
+        // The public key of BIP-340 test vector 5, which is not on the curve.
+        let off_curve =
+            hex::decode("eefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34")
+                .unwrap();
+        let order = hex::decode("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+            .unwrap();
+        for key in [vec![0; 32], vec![0xdf; 31], off_curve, order] {
+            let args = InitArgs {
+                eth_verifier_pubkey: Some(key.clone()),
+                ..pinned_args()
+            };
+            assert_eq!(
+                Config::try_from(args),
+                Err(ConfigError::InvalidVerifierPubkey),
+                "{}",
+                hex::encode(key)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_an_implementation_without_its_verifier_pubkey() {
+        for args in [
+            InitArgs {
+                eth_verifier_pubkey: None,
+                ..pinned_args()
+            },
+            InitArgs {
+                implementation: None,
+                ..pinned_args()
+            },
+        ] {
+            assert_eq!(
+                Config::try_from(args),
+                Err(ConfigError::UnpairedImplementation)
+            );
+        }
     }
 
     #[test]
@@ -562,10 +701,15 @@ mod tests {
     }
 
     #[test]
-    fn reads_v2_records() {
+    fn reads_v2_records_without_their_implementation() {
         let record = hex::decode(include_str!("../fixtures/config_v2.hex").trim()).unwrap();
-        let expected = Config::try_from(pinned_args()).unwrap();
+        let expected = Config::try_from(pins_only()).unwrap();
         assert_eq!(Config::from_bytes(Cow::Owned(record)), expected);
+    }
+
+    #[test]
+    fn reads_v3_records() {
+        check_fixture("config_v3", Config::try_from(pinned_args()).unwrap());
     }
 
     #[test]
@@ -580,14 +724,7 @@ mod tests {
             upgrade(args),
             Ok(vec![Pin::ZkltcIdentity, Pin::SpellVk, Pin::V16FalconPubkey])
         );
-        assert_eq!(
-            read(Config::clone),
-            Config::try_from(InitArgs {
-                implementation: None,
-                ..pinned_args()
-            })
-            .unwrap()
-        );
+        assert_eq!(read(Config::clone), Config::try_from(pins_only()).unwrap());
     }
 
     #[test]
@@ -684,19 +821,25 @@ mod tests {
             config.apply_upgrade(args),
             Ok(vec![Pin::SpellVk, Pin::V16FalconPubkey])
         );
-        let expected = Config::try_from(InitArgs {
-            implementation: None,
-            ..pinned_args()
-        })
-        .unwrap();
+        let expected = Config::try_from(pins_only()).unwrap();
         assert_eq!(Config::from_bytes(config.to_bytes()), expected);
     }
 
     #[test]
-    fn controller_changes_the_implementation() {
-        installed(pinned_args());
-        assert_eq!(set_implementation(address(0x22)), Some(address(0x11)));
-        assert_eq!(read(|config| config.implementation), Some(address(0x22)));
+    fn controller_changes_the_implementation_and_its_key_together() {
+        let before = installed(pinned_args()).implementation;
+        let next = parse_implementation(
+            &address(0x22).to_string(),
+            &hex::decode("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set_implementation(next), before);
+        assert_eq!(read(|config| config.implementation), Some(next));
+        assert_ne!(
+            before.map(|pin| pin.eth_verifier_pubkey),
+            Some(next.eth_verifier_pubkey)
+        );
     }
 
     #[test]

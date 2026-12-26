@@ -275,6 +275,34 @@ fn a_claim_signs_only_with_a_valid_proof() {
     flow.sign_claim(&b);
 }
 
+/// Invariant 7: a claim proof whose BIP-340 signature the proxy would reject takes no gas nonce.
+#[test]
+fn a_claim_with_a_bad_bip340_signature_takes_no_nonce() {
+    let mut b = Bridge::start();
+    let flow = order_at_claim(&mut b);
+    let mut bad = flow.claim_proof(&b);
+    bad[40] ^= 1;
+    let requests = b.sign_requests();
+    let ledger = gas_ledger(&b);
+    let gas = b.fee_state().totals.eth_gas;
+    assert!(matches!(
+        sign_eth(&b, flow.id, Some(bad)),
+        Err(Error::Rejected(why)) if why.contains("BIP-340")
+    ));
+    assert!(matches!(
+        flow.order(&b).step,
+        Step::ToEth(ToEthStep::Claim {
+            proof: None,
+            nonce: None,
+            ..
+        })
+    ));
+    assert_eq!(b.sign_requests(), requests);
+    assert_eq!(gas_ledger(&b), ledger);
+    assert_eq!(b.fee_state().totals.eth_gas, gas);
+    flow.sign_claim(&b);
+}
+
 fn fault_signatures(b: &Bridge, fault: Option<SignatureFault>) {
     b.call_as::<()>(b.env.controller, "fixture_fault_signatures", (fault,));
 }
@@ -521,7 +549,7 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
             &b,
             sender,
             "set_implementation",
-            (relay::user().to_string(),),
+            (relay::user().to_string(), vec![0u8; 32]),
         );
         unauthorized::<()>(
             &b,

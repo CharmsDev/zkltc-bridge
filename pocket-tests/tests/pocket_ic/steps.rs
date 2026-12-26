@@ -205,6 +205,8 @@ impl ToEth {
             &self.claim_spell(b).1,
             &ltc_fx::SPELL_VK,
             &ltc_fx::falcon_keypair().0,
+            CHAIN_ID,
+            b.proxy,
         )
     }
 

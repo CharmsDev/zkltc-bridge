@@ -35,7 +35,8 @@ helios-consensus-core = { git = "https://github.com/CharmsDev/charms", rev = "78
 hex = "0.4.3"
 ic-cdk = "0.20.4"
 ic-stable-structures = "0.7.2"
-k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
+# `pkcs8` because the `serde` impls of k256 0.13's `schnorr` keys need `Secp256k1: AssociatedOid`.
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "schnorr"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11"
 sha2 = "0.10"

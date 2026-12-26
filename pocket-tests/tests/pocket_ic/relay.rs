@@ -68,6 +68,9 @@ pub fn pinned(args: InitArgs) -> InitArgs {
         spell_vk: Some(ltc_fx::SPELL_VK.to_vec()),
         v16_falcon_pubkey: Some(ltc_fx::falcon_keypair().1.clone()),
         implementation: Some(implementation().to_string()),
+        eth_verifier_pubkey: Some(
+            eth::fixtures::verifier_pubkey(&eth::fixtures::VERIFIER_SECRET).to_vec(),
+        ),
         ..args
     }
 }

@@ -11,7 +11,6 @@ use crate::{
     audit::AuditEvent,
     config,
     ecdsa::DerivationPath,
-    eth,
     fees::{FeeBounds, FeeInputs, Posted},
     light::LightError,
     ltc,
@@ -102,14 +101,24 @@ pub fn submit_eth_updates(
         .map_err(rejected)
 }
 
-pub fn set_implementation(host: &impl Host, implementation: String) -> Result<(), Error> {
+/// Pins the Charms implementation and its `ETH_VERIFIER_PUBKEY` together.
+pub fn set_implementation(
+    host: &impl Host,
+    implementation: String,
+    eth_verifier_pubkey: Vec<u8>,
+) -> Result<(), Error> {
     require_controller(host)?;
-    let implementation = eth::parse_address(&implementation).map_err(rejected)?;
+    let implementation =
+        config::parse_implementation(&implementation, &eth_verifier_pubkey).map_err(rejected)?;
     let previous = config::set_implementation(implementation);
-    let previous = previous.map_or("none".to_string(), |address| address.to_string());
+    let previous = previous.map_or("none".to_string(), |pin| pin.address.to_string());
     controller_action(
         host,
-        format!("set_implementation {previous} -> {implementation}"),
+        format!(
+            "set_implementation {previous} -> {} key {}",
+            implementation.address,
+            hex::encode(implementation.eth_verifier_pubkey.bytes())
+        ),
     );
     Ok(())
 }

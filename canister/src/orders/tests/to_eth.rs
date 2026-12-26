@@ -11,7 +11,7 @@ use super::harness::*;
 use crate::{
     audit::AuditEvent,
     config::{self, InitArgs, UpgradeArgs},
-    eth::{self, EthUtxoRef, Head, Kind},
+    eth::{self, EthAddress, EthUtxoRef, Head, Kind},
     fees::{self, BEAM_DUST, FeeInputs},
     gas,
     ltc::{LockRules, fixtures as ltc_fx},
@@ -159,7 +159,25 @@ fn claim_parts(order: &Order) -> (EthUtxoRef, eth::EthSpell) {
 }
 
 fn claim_proof(spell: &eth::EthSpell) -> Vec<u8> {
-    eth::fixtures::claim_proof(spell, &ltc_fx::SPELL_VK, &ltc_fx::falcon_keypair().0)
+    eth::fixtures::claim_proof(
+        spell,
+        &ltc_fx::SPELL_VK,
+        &ltc_fx::falcon_keypair().0,
+        config::read(|config| config.ethereum_chain_id),
+        proxy(),
+    )
+}
+
+/// `proof` with its BIP-340 part signed again by `secret`.
+fn signed_by(spell: &eth::EthSpell, proof: &[u8], secret: &[u8; 32], aux_rand: u8) -> Vec<u8> {
+    eth::fixtures::sign_claim_proof(
+        proof,
+        spell,
+        secret,
+        &[aux_rand; 32],
+        config::read(|config| config.ethereum_chain_id),
+        proxy(),
+    )
 }
 
 fn raised(inputs: FeeInputs, percent: u128) -> FeeInputs {
@@ -843,8 +861,8 @@ fn a_claim_that_reverted_signs_again_with_a_new_proof() {
     let (id, _) = order_at_claim(&mut b);
     let (placeholder, spell) = claim_parts(&b.order(id));
     let proof = claim_proof(&spell);
-    let mut reverting = proof.clone();
-    reverting[32..96].fill(1);
+    let reverting = signed_by(&spell, &proof, &eth::fixtures::VERIFIER_SECRET, 1);
+    assert_ne!(reverting, proof);
     block_on(engine::sign_eth(&b.host, id, Some(reverting.clone()))).unwrap();
 
     b.chain.set_gas_nonce(2);
@@ -872,6 +890,86 @@ fn a_claim_that_reverted_signs_again_with_a_new_proof() {
         block_on(engine::sign_eth(&b.host, id, Some(reverting))).unwrap(),
         claim
     );
+}
+
+#[test]
+fn a_claim_proof_the_proxy_would_reject_takes_no_nonce() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (_, spell) = claim_parts(&b.order(id));
+    let proof = claim_proof(&spell);
+    let mut refused: Vec<Vec<u8>> = [32, 63, 64, 95]
+        .map(|byte| {
+            let mut flipped = proof.clone();
+            flipped[byte] ^= 1;
+            flipped
+        })
+        .into();
+    refused.push(signed_by(&spell, &proof, &[0x4f; 32], 0));
+    let highest = state::highest_nonce();
+    let gas = state::fee_state().totals.eth_gas;
+    for bad in refused {
+        assert!(matches!(
+            block_on(engine::sign_eth(&b.host, id, Some(bad))),
+            Err(Error::Rejected(why)) if why.contains("BIP-340")
+        ));
+        assert!(matches!(
+            b.order(id).step,
+            Step::ToEth(ToEthStep::Claim {
+                proof: None,
+                nonce: None,
+                ..
+            })
+        ));
+        assert_eq!(state::highest_nonce(), highest);
+        assert_eq!(state::fee_state().totals.eth_gas, gas);
+    }
+}
+
+#[test]
+fn a_new_implementation_needs_a_claim_proof_under_its_key() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    let proof = claim_proof(&spell);
+    block_on(engine::sign_eth(&b.host, id, Some(proof.clone()))).unwrap();
+
+    let next_secret = [0x4f; 32];
+    let next = EthAddress::new([0xc2; 20]).unwrap();
+    b.as_controller(|host| {
+        engine::set_implementation(
+            host,
+            next.to_string(),
+            eth::fixtures::verifier_pubkey(&next_secret).to_vec(),
+        )
+        .unwrap();
+    });
+    b.chain.set_implementation(next.bytes());
+    b.chain.set_gas_nonce(2);
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Claim { nonce: None, proof: Some(stored), .. }) if stored == proof
+    ));
+    b.advance(600);
+    let highest = state::highest_nonce();
+    assert!(matches!(
+        block_on(engine::sign_eth(&b.host, id, None)),
+        Err(Error::Waiting(why)) if why.contains("new spell proof")
+    ));
+    assert!(matches!(
+        block_on(engine::sign_eth(&b.host, id, Some(proof.clone()))),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(state::highest_nonce(), highest);
+
+    let renewed = signed_by(&spell, &proof, &next_secret, 0);
+    let claim = block_on(engine::sign_eth(&b.host, id, Some(renewed.clone()))).unwrap();
+    assert_eq!(claim.nonce, 2);
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Claim { nonce: Some(2), proof: Some(stored), .. }) if stored == renewed
+    ));
 }
 
 #[test]

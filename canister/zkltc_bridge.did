@@ -193,6 +193,8 @@ type InitArgs = record {
   scrolls_ethereum : principal;
   litecoin_network : Network;
   implementation : opt text;
+  // The BIP-340 x-only ETH_VERIFIER_PUBKEY of `implementation`. Set with it or not at all.
+  eth_verifier_pubkey : opt blob;
   charms_proxy : text;
   zkltc_identity : opt blob;
   v16_falcon_pubkey : opt blob;
@@ -364,7 +366,7 @@ service : (InitArgs) -> {
   set_cold_address : (text) -> (Result_5);
   set_eth_checkpoint : (blob, blob) -> (Result_7);
   set_fee_bounds : (FeeBounds) -> (Result_5);
-  set_implementation : (text) -> (Result_5);
+  set_implementation : (text, blob) -> (Result_5);
   set_relayers : (vec principal) -> (Result_5);
   sign_eth : (nat64, opt blob) -> (Result);
   sign_lock : (nat64, blob, blob) -> (Result_8);

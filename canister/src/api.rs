@@ -359,8 +359,8 @@ fn set_eth_checkpoint(bootstrap: Vec<u8>, root: Vec<u8>) -> Result<u64, Error> {
 }
 
 #[update]
-fn set_implementation(implementation: String) -> Result<(), Error> {
-    engine::set_implementation(&IcHost::new(), implementation)
+fn set_implementation(implementation: String, eth_verifier_pubkey: Vec<u8>) -> Result<(), Error> {
+    engine::set_implementation(&IcHost::new(), implementation, eth_verifier_pubkey)
 }
 
 #[update]

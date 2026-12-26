@@ -199,6 +199,10 @@ pub fn implementation() -> EthAddress {
     EthAddress::new([0xc1; 20]).expect("nonzero")
 }
 
+pub fn verifier_pubkey() -> Vec<u8> {
+    eth::fixtures::verifier_pubkey(&eth::fixtures::VERIFIER_SECRET).to_vec()
+}
+
 pub fn payout_script() -> ScriptBuf {
     ltc::p2wpkh_script(&ltc_fx::public_key(&[0x55; 32]))
 }
@@ -239,6 +243,7 @@ pub fn init_args() -> InitArgs {
         spell_vk: Some(ltc_fx::SPELL_VK.to_vec()),
         v16_falcon_pubkey: Some(ltc_fx::falcon_keypair().1.clone()),
         implementation: Some(implementation().to_string()),
+        eth_verifier_pubkey: Some(verifier_pubkey()),
     }
 }
 

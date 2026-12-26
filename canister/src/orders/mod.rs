@@ -368,7 +368,7 @@ async fn sign_batches(
 /// then pauses them instead of keeping an old proof fresh.
 fn require_fresh_implementation(now: u64) -> Result<(), Error> {
     let paused = |why: &str| Err(Error::Paused(why.to_string()));
-    let Some(pin) = config::read(|config| config.implementation) else {
+    let Some(pin) = config::read(|config| config.implementation).map(|pin| pin.address) else {
         return paused("no implementation is pinned");
     };
     let Some(proof) = state::eth_state().implementation else {
@@ -402,7 +402,7 @@ fn require_fresh_implementation(now: u64) -> Result<(), Error> {
 fn prove_pinned(proofs: &EthProofs) -> Result<ProvenState, Error> {
     let paused = |why: &str| Err(Error::Paused(why.to_string()));
     let proven = state::light(|client| light::prove(client, proofs)).map_err(rejected)?;
-    let Some(pin) = config::read(|config| config.implementation) else {
+    let Some(pin) = config::read(|config| config.implementation).map(|pin| pin.address) else {
         return paused("no implementation is pinned");
     };
     let (_, proxy) = chain();
