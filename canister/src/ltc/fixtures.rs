@@ -1,17 +1,111 @@
 //! Deterministic keys and transactions for tests, and an independent checker for the signatures
 //! the canister returns.
 
+use std::sync::OnceLock;
+
 use bitcoin::{
-    Transaction, TxOut,
+    Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid,
+    absolute::LockTime,
     consensus::serialize,
     hashes::{Hash, hash160, sha256d},
     secp256k1::{Message, PublicKey, Secp256k1, SecretKey, ecdsa::Signature},
+    transaction::Version,
 };
+use charms_client::{
+    CURRENT_VERSION, NormalizedSpell,
+    attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
+    tx::{Chain, to_serialized_pv},
+    utxo_tx::{spell_commitment_op_return, spell_ins_for_spell},
+};
+use charms_data::{NativeOutput, util};
+use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+
+use super::{SpellPins, ZkltcApps};
 
 /// The secret key behind every deposit address in these fixtures.
 pub const DEPOSIT_KEY: [u8; 32] = [0x11; 32];
 /// The secret key behind the treasury in these fixtures.
 pub const TREASURY_KEY: [u8; 32] = [0x22; 32];
+
+pub const SPELL_VK: [u8; 32] = [0x16; 32];
+pub const ZKLTC_IDENTITY: [u8; 32] = [0x2a; 32];
+pub const ZKLTC_VK: [u8; 32] = [0x3b; 32];
+
+/// The Falcon-1024 `(secret, public)` key pair standing in for the Charms prover.
+pub fn falcon_keypair() -> &'static (Vec<u8>, Vec<u8>) {
+    static KEY: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    KEY.get_or_init(|| keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(16)))
+}
+
+pub fn pins() -> SpellPins {
+    SpellPins {
+        spell_vk: SPELL_VK,
+        falcon_pubkey: falcon_keypair().1.clone(),
+    }
+}
+
+pub fn apps() -> ZkltcApps {
+    ZkltcApps::new(ZKLTC_IDENTITY, ZKLTC_VK)
+}
+
+/// An unsigned version 2 transaction spending output 0 of a made-up transaction `[seed; 32]`.
+pub fn payment(seed: u8, output: Vec<TxOut>) -> Transaction {
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![unsigned_input(OutPoint::new(
+            Txid::from_byte_array([seed; 32]),
+            0,
+        ))],
+        output,
+    }
+}
+
+pub fn unsigned_input(previous_output: OutPoint) -> TxIn {
+    TxIn {
+        previous_output,
+        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+        ..TxIn::default()
+    }
+}
+
+/// Proves `carried` for `tx` with the fixture Falcon key, replaces the last output of `tx` with
+/// the spell's commitment, and returns the spell bytes. The proof covers the inputs and the
+/// outputs `carried.tx.outs` reaches, so it stays valid when other fields of `tx` change.
+pub fn seal(tx: &mut Transaction, carried: &NormalizedSpell) -> Vec<u8> {
+    let outs = carried.tx.outs.len();
+    assert!(
+        outs < tx.output.len(),
+        "the commitment output must lie beyond the spell's outputs"
+    );
+    let mut committed = carried.clone();
+    committed.tx.ins =
+        Some(spell_ins_for_spell(tx).expect("fixture transactions are not coinbases"));
+    committed.tx.coins = Some(
+        tx.output[..outs]
+            .iter()
+            .map(|out| NativeOutput {
+                amount: out.value.to_sat(),
+                dest: out.script_pubkey.to_bytes(),
+                content: None,
+            })
+            .collect(),
+    );
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, Chain::Litecoin, &committed);
+    let proof = sign_falcon_1024(
+        &falcon_keypair().0,
+        &public_values,
+        &mut ChaCha20Rng::seed_from_u64(1),
+    )
+    .expect("the fixture Falcon key decodes");
+    let spell = util::write(&(carried, proof)).expect("spells serialize to CBOR");
+    let last = tx.output.len() - 1;
+    tx.output[last] = TxOut {
+        value: Amount::ZERO,
+        script_pubkey: spell_commitment_op_return(&spell),
+    };
+    spell
+}
 
 fn secret_key(secret: &[u8; 32]) -> SecretKey {
     SecretKey::from_slice(secret).expect("fixture keys are valid scalars")
