@@ -11,13 +11,14 @@
     "pretypecheck": "npm run generate",
     "typecheck": "tsc",
     "pretest": "npm run generate",
-    "test": "node --test \"src/**/*.test.ts\"",
+    "test": "node --test --experimental-test-module-mocks \"src/**/*.test.ts\"",
     "prebuild": "npm run generate",
     "build": "vite build"
   },
   "devDependencies": {
     "@icp-sdk/bindgen": "0.4.1",
     "@types/node": "26.6.12",
+    "happy-dom": "21.0.4",
     "typescript": "7.1.2",
     "vite": "8.4.6"
   },
