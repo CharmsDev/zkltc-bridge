@@ -1,0 +1,510 @@
+//! The canister's Candid interface. Each update runs its `orders` endpoint with an `IcHost` that
+//! holds the caller the call arrived with.
+
+use candid::{CandidType, Deserialize, Principal};
+use ic_cdk::{api::msg_caller, init, post_upgrade, query, update};
+
+use crate::{
+    audit::{self, AuditEntry, AuditEvent},
+    calls::{self, CallError, CertifyProofs, FinalityCert, FinalityProof},
+    config::{self, Config, InitArgs, Pin, UpgradeArgs},
+    ecdsa::{self, DerivationPath},
+    eth::{self, EthUtxoRef},
+    fees::{FeeBounds, FeeInputs},
+    light::EthProofs,
+    ltc,
+    model::{
+        Controls, Deposit, DepositAddress, DepositId, Destination, EthState, EthTxRef, FeeState,
+        LtcOutPoint, LtcUtxo, Order, OrderId, Route, RouteId, UtxoState,
+    },
+    orders::{self as engine, Credited, Error, Host, SignedEth},
+    state,
+};
+
+#[init]
+fn init(args: InitArgs) {
+    let config = Config::try_from(args)
+        .unwrap_or_else(|err| ic_cdk::trap(format!("invalid init args: {err}")));
+    config::install(config);
+}
+
+#[post_upgrade]
+fn post_upgrade(args: Option<UpgradeArgs>) {
+    // Runs even without args: it decodes the stored config, so an unreadable one rolls the
+    // upgrade back.
+    let set = config::upgrade(args.unwrap_or_default())
+        .unwrap_or_else(|err| ic_cdk::trap(format!("invalid upgrade args: {err}")));
+    if !set.is_empty() {
+        let pins: Vec<String> = set.iter().map(Pin::to_string).collect();
+        audit::append(
+            msg_caller(),
+            AuditEvent::ControllerAction {
+                detail: format!("upgrade set {}", pins.join(", ")),
+            },
+        );
+    }
+}
+
+#[query]
+fn config() -> InitArgs {
+    config::read(|config| InitArgs::from(config))
+}
+
+/// Up to 100 audit entries from `seq == start` on, oldest first.
+#[query]
+fn audit_log(start: u64, limit: u64) -> Vec<AuditEntry> {
+    audit::page(start, limit)
+}
+
+pub struct IcHost {
+    caller: Principal,
+}
+
+impl IcHost {
+    fn new() -> Self {
+        Self {
+            caller: msg_caller(),
+        }
+    }
+}
+
+impl Host for IcHost {
+    fn now(&self) -> u64 {
+        ic_cdk::api::time() / 1_000_000_000
+    }
+
+    fn now_ns(&self) -> u64 {
+        ic_cdk::api::time()
+    }
+
+    fn caller(&self) -> Principal {
+        self.caller
+    }
+
+    fn is_controller(&self, principal: &Principal) -> bool {
+        ic_cdk::api::is_controller(principal)
+    }
+
+    async fn public_key(&self, path: &DerivationPath) -> Result<[u8; 33], CallError> {
+        ecdsa::public_key(path).await
+    }
+
+    async fn sign(&self, path: &DerivationPath, digest: &[u8; 32]) -> Result<[u8; 64], CallError> {
+        ecdsa::sign(path, digest).await
+    }
+
+    async fn certify_litecoin(&self, proof: &FinalityProof) -> Result<FinalityCert, CallError> {
+        calls::certify_litecoin(config::read(|config| config.finality_litecoin), proof).await
+    }
+
+    async fn certify_beam_out(
+        &self,
+        tx_id: &[u8; 32],
+        proofs: Option<&CertifyProofs>,
+    ) -> Result<Vec<u8>, CallError> {
+        calls::certify_beam_out(
+            config::read(|config| config.scrolls_ethereum),
+            tx_id,
+            proofs,
+        )
+        .await
+    }
+}
+
+/// A destination as a user writes it: an EIP-55 address or a Litecoin address.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DestinationArg {
+    Ethereum(String),
+    Litecoin(String),
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RouteView {
+    pub id: RouteId,
+    pub destination: String,
+    pub deposit_address: String,
+    pub route: Route,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositEntry {
+    pub id: DepositId,
+    pub deposit: Deposit,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HeldDeposit {
+    pub id: DepositId,
+    pub amount: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OrderView {
+    pub id: OrderId,
+    pub order: Order,
+    pub deposits: Vec<DepositEntry>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GasEntry {
+    pub nonce: u64,
+    pub tx: EthTxRef,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TreasuryEntry {
+    pub outpoint: LtcOutPoint,
+    pub utxo: LtcUtxo,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TreasuryView {
+    /// The sum of every available treasury UTXO.
+    pub balance: u64,
+    pub utxos: Vec<TreasuryEntry>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EthStateView {
+    pub state: EthState,
+    /// The light client's newest finalized execution block.
+    pub latest_block: Option<u64>,
+    /// The `start_period` of the next light client update request.
+    pub update_period: Option<u64>,
+}
+
+fn network() -> ltc::Network {
+    config::read(|config| config.litecoin_network)
+}
+
+fn parse_destination(dest: DestinationArg) -> Result<Destination, Error> {
+    let rejected = |err: String| Error::Rejected(err);
+    match dest {
+        DestinationArg::Ethereum(text) => eth::parse_address(&text)
+            .map(Destination::Ethereum)
+            .map_err(|err| rejected(err.to_string())),
+        DestinationArg::Litecoin(text) => ltc::parse_address(&text, network())
+            .map(|script| Destination::Litecoin(script.to_bytes()))
+            .map_err(|err| rejected(err.to_string())),
+    }
+}
+
+fn litecoin_address(script: &[u8]) -> String {
+    ltc::address_of(bitcoin::Script::from_bytes(script), network())
+        .unwrap_or_else(|| hex::encode(script))
+}
+
+fn route_view(id: RouteId, route: Route) -> RouteView {
+    let destination = match &route.dest {
+        Destination::Ethereum(address) => address.to_string(),
+        Destination::Litecoin(script) => litecoin_address(script),
+    };
+    let deposit_address = match &route.deposit {
+        DepositAddress::Litecoin(script) => litecoin_address(script),
+        DepositAddress::Ethereum(address) => address.to_string(),
+    };
+    RouteView {
+        id,
+        destination,
+        deposit_address,
+        route,
+    }
+}
+
+fn order_view(id: OrderId, order: Order) -> OrderView {
+    let deposits = order
+        .deposits
+        .iter()
+        .filter_map(|id| state::deposit(id).map(|deposit| DepositEntry { id: *id, deposit }))
+        .collect();
+    OrderView {
+        id,
+        order,
+        deposits,
+    }
+}
+
+/// Opens the route to `dest`, or returns it. An update, so the deposit address it returns is
+/// certified by consensus.
+#[update]
+async fn open_route(dest: DestinationArg) -> Result<RouteView, Error> {
+    let dest = parse_destination(dest)?;
+    let (id, route) = engine::open_route(&IcHost::new(), dest).await?;
+    Ok(route_view(id, route))
+}
+
+#[update]
+async fn credit_ltc(proof: FinalityProof, spell: Option<Vec<u8>>) -> Result<Credited, Error> {
+    engine::credit_ltc(&IcHost::new(), proof, spell).await
+}
+
+#[update]
+fn credit_eth(utxo: EthUtxoRef, proofs: EthProofs) -> Result<Credited, Error> {
+    engine::credit_eth(&IcHost::new(), utxo, proofs)
+}
+
+#[update]
+async fn open_order(route: RouteId) -> Result<Vec<OrderId>, Error> {
+    engine::open_order(&IcHost::new(), route).await
+}
+
+#[update]
+async fn sign_eth(order: OrderId, proof: Option<Vec<u8>>) -> Result<SignedEth, Error> {
+    engine::sign_eth(&IcHost::new(), order, proof).await
+}
+
+#[update]
+async fn cancel_eth(nonce: u64) -> Result<SignedEth, Error> {
+    engine::cancel_eth(&IcHost::new(), nonce).await
+}
+
+#[update]
+async fn prove_eth(order: OrderId, proofs: EthProofs) -> Result<Order, Error> {
+    engine::prove_eth(&IcHost::new(), order, proofs).await
+}
+
+#[update]
+async fn prove_implementation(proofs: EthProofs) -> Result<EthState, Error> {
+    engine::prove_implementation(&IcHost::new(), proofs).await
+}
+
+#[update]
+async fn sign_lock(order: OrderId, tx: Vec<u8>, spell: Vec<u8>) -> Result<Vec<u8>, Error> {
+    engine::sign_lock(&IcHost::new(), order, tx, spell).await
+}
+
+#[update]
+async fn prove_ltc_final(order: OrderId, proof: FinalityProof) -> Result<Order, Error> {
+    engine::prove_ltc_final(&IcHost::new(), order, proof).await
+}
+
+#[update]
+async fn certify_beam_out(order: OrderId, proofs: Option<CertifyProofs>) -> Result<Order, Error> {
+    engine::certify_beam_out(&IcHost::new(), order, proofs).await
+}
+
+#[update]
+async fn sign_unlock(
+    order: OrderId,
+    tx: Vec<u8>,
+    spell: Vec<u8>,
+    scroll_txs: Vec<Vec<u8>>,
+) -> Result<Vec<u8>, Error> {
+    engine::sign_unlock(&IcHost::new(), order, tx, spell, scroll_txs).await
+}
+
+#[update]
+fn post_fee_inputs(inputs: FeeInputs) -> Result<(), Error> {
+    engine::post_fee_inputs(&IcHost::new(), inputs)
+}
+
+#[update]
+fn submit_eth_updates(updates: Vec<Vec<u8>>, finality: Vec<u8>) -> Result<u64, Error> {
+    engine::submit_eth_updates(&IcHost::new(), updates, finality)
+}
+
+#[update]
+fn set_relayers(relayers: Vec<Principal>) -> Result<(), Error> {
+    engine::set_relayers(&IcHost::new(), relayers)
+}
+
+#[update]
+fn set_fee_bounds(bounds: FeeBounds) -> Result<(), Error> {
+    engine::set_fee_bounds(&IcHost::new(), bounds)
+}
+
+#[update]
+fn set_eth_checkpoint(bootstrap: Vec<u8>, root: Vec<u8>) -> Result<u64, Error> {
+    engine::set_eth_checkpoint(&IcHost::new(), bootstrap, root)
+}
+
+#[update]
+fn set_implementation(implementation: String) -> Result<(), Error> {
+    engine::set_implementation(&IcHost::new(), implementation)
+}
+
+#[update]
+fn set_cold_address(address: String) -> Result<(), Error> {
+    engine::set_cold_address(&IcHost::new(), address)
+}
+
+#[update]
+async fn withdraw_treasury(outpoints: Vec<LtcOutPoint>) -> Result<Vec<u8>, Error> {
+    engine::withdraw_treasury(&IcHost::new(), outpoints).await
+}
+
+#[update]
+fn reset_sign_budget(order: OrderId) -> Result<(), Error> {
+    engine::reset_sign_budget(&IcHost::new(), order)
+}
+
+#[query]
+fn route(id: RouteId) -> Option<RouteView> {
+    state::route(&id).map(|route| route_view(id, route))
+}
+
+#[query]
+fn routes(start: Option<RouteId>, limit: u64) -> Vec<RouteView> {
+    state::routes(start, limit)
+        .into_iter()
+        .map(|(id, route)| route_view(id, route))
+        .collect()
+}
+
+#[query]
+fn held(route: RouteId) -> Vec<HeldDeposit> {
+    state::held(&route)
+        .into_iter()
+        .map(|(id, amount)| HeldDeposit { id, amount })
+        .collect()
+}
+
+#[query]
+fn order(id: OrderId) -> Option<OrderView> {
+    state::order(id).map(|order| order_view(id, order))
+}
+
+#[query]
+fn orders(start: OrderId, limit: u64) -> Vec<OrderView> {
+    state::orders(start, limit)
+        .into_iter()
+        .map(|(id, order)| order_view(id, order))
+        .collect()
+}
+
+#[query]
+fn fee_state() -> FeeState {
+    state::fee_state()
+}
+
+#[query]
+fn eth_state() -> EthStateView {
+    let (latest_block, update_period) = state::light(|client| {
+        (
+            client.latest().map(|exec| exec.block_number),
+            client.update_period(),
+        )
+    });
+    EthStateView {
+        state: state::eth_state(),
+        latest_block,
+        update_period,
+    }
+}
+
+#[query]
+fn gas_ledger(start: u64, limit: u64) -> Vec<GasEntry> {
+    state::gas_ledger(start, limit)
+        .into_iter()
+        .map(|(nonce, tx)| GasEntry { nonce, tx })
+        .collect()
+}
+
+#[query]
+fn treasury(start: Option<LtcOutPoint>, limit: u64) -> TreasuryView {
+    let all = state::treasury();
+    let balance = all
+        .iter()
+        .filter(|(_, utxo)| utxo.state == UtxoState::Available)
+        .map(|(_, utxo)| utxo.value)
+        .fold(0u64, u64::saturating_add);
+    let utxos = all
+        .into_iter()
+        .filter(|(outpoint, _)| start.is_none_or(|start| *outpoint >= start))
+        .take(limit.min(state::PAGE_LIMIT) as usize)
+        .map(|(outpoint, utxo)| TreasuryEntry { outpoint, utxo })
+        .collect();
+    TreasuryView { balance, utxos }
+}
+
+#[query]
+fn controls() -> Controls {
+    state::controls()
+}
+
+/// Holds the order's guard across an await and then traps, so a PocketIC test can check that
+/// the trap released the guard.
+#[cfg(feature = "fixtures")]
+#[update]
+async fn fixture_trap_holding_order(order: OrderId) {
+    let _guard = engine::Guard::acquire(engine::Lock::Order(order))
+        .unwrap_or_else(|err| ic_cdk::trap(err.to_string()));
+    let _ = ic_cdk::call::Call::bounded_wait(ic_cdk::api::canister_self(), "fee_state").await;
+    ic_cdk::trap("fixture trap after an await");
+}
+
+ic_cdk::export_candid!();
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use candid::{Decode, types::FuncMode};
+    use candid_parser::{
+        parse_idl_args,
+        utils::{CandidSource, instantiate_candid},
+    };
+
+    use super::*;
+
+    #[test]
+    fn icp_yaml_init_args_install() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (init_types, (env, _)) =
+            instantiate_candid(CandidSource::File(&manifest_dir.join("zkltc_bridge.did"))).unwrap();
+        let icp_yaml = std::fs::read_to_string(manifest_dir.join("../icp.yaml")).unwrap();
+        let blocks: Vec<&str> = icp_yaml
+            .match_indices("(record {")
+            .map(|(start, _)| &icp_yaml[start..start + icp_yaml[start..].find("})").unwrap() + 2])
+            .collect();
+        assert_eq!(
+            blocks.len(),
+            2,
+            "init args for the local and ic environments"
+        );
+        for text in blocks {
+            let bytes = parse_idl_args(text)
+                .unwrap()
+                .annotate_types(true, &env, &init_types)
+                .unwrap()
+                .to_bytes_with_types(&env, &init_types)
+                .unwrap();
+            let args = Decode!(&bytes, InitArgs).unwrap();
+            Config::try_from(args).unwrap_or_else(|err| panic!("{err}:\n{text}"));
+        }
+    }
+
+    #[test]
+    fn open_route_is_an_update() {
+        let (_, (env, actor)) =
+            instantiate_candid(CandidSource::Text(&__export_service())).unwrap();
+        assert!(
+            env.get_method(&actor, "open_route")
+                .unwrap()
+                .modes
+                .is_empty()
+        );
+        assert_eq!(
+            env.get_method(&actor, "route").unwrap().modes,
+            [FuncMode::Query]
+        );
+    }
+
+    // A `fixtures` build also exports its test hooks, which the committed interface leaves out.
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    fn committed_candid_matches_interface() {
+        let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("zkltc_bridge.did");
+        candid_parser::utils::service_equal(
+            CandidSource::Text(&__export_service()),
+            CandidSource::File(&committed),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{} differs from the generated interface: {err}\n{}",
+                committed.display(),
+                __export_service()
+            )
+        });
+    }
+}
