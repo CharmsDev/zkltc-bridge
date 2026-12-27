@@ -61,6 +61,21 @@ impl<H: Http> Esplora<H> {
         let text = std::str::from_utf8(&body).with_context(|| format!("GET {path}"))?;
         hex::decode(text.trim()).with_context(|| format!("GET {path}"))
     }
+
+    async fn esplora_feerate_kvb(&self, blocks: u32) -> anyhow::Result<u64> {
+        let estimates: BTreeMap<String, f64> = self.get_json("/fee-estimates").await?;
+        let estimates = estimates
+            .into_iter()
+            .map(|(target, rate)| Ok((target.parse::<u32>()?, rate)))
+            .collect::<anyhow::Result<BTreeMap<u32, f64>>>()
+            .context("fee estimate targets")?;
+        let (_, rate) = estimates
+            .range(..=blocks)
+            .next_back()
+            .or_else(|| estimates.first_key_value())
+            .ok_or_else(|| anyhow!("no fee estimates"))?;
+        litoshis_per_kvb(*rate)
+    }
 }
 
 impl<H: Http> Litecoin for Esplora<H> {
@@ -173,18 +188,14 @@ impl<H: Http> Litecoin for Esplora<H> {
     }
 
     async fn feerate_kvb(&self, blocks: u32) -> anyhow::Result<u64> {
-        let estimates: BTreeMap<String, f64> = self.get_json("/fee-estimates").await?;
-        let estimates = estimates
-            .into_iter()
-            .map(|(target, rate)| Ok((target.parse::<u32>()?, rate)))
-            .collect::<anyhow::Result<BTreeMap<u32, f64>>>()
-            .context("fee estimate targets")?;
-        let (_, rate) = estimates
-            .range(..=blocks)
-            .next_back()
-            .or_else(|| estimates.first_key_value())
-            .ok_or_else(|| anyhow!("no fee estimates"))?;
-        litoshis_per_kvb(*rate)
+        let path = "/v1/fees/recommended";
+        let response = self.get(path).await?;
+        if response.status == 404 {
+            return self.esplora_feerate_kvb(blocks).await;
+        }
+        let fees: RecommendedFees = serde_json::from_slice(&success(response, path)?)
+            .with_context(|| format!("GET {path}"))?;
+        litoshis_per_kvb(fees.for_blocks(blocks))
     }
 }
 
@@ -302,6 +313,30 @@ struct MerkleProofJson {
 struct OutspendJson {
     spent: bool,
     txid: Option<DisplayHash>,
+}
+
+#[derive(Deserialize)]
+struct RecommendedFees {
+    #[serde(rename = "fastestFee")]
+    fastest_fee: f64,
+    #[serde(rename = "halfHourFee")]
+    half_hour_fee: f64,
+    #[serde(rename = "hourFee")]
+    hour_fee: f64,
+    #[serde(rename = "economyFee")]
+    economy_fee: f64,
+}
+
+impl RecommendedFees {
+    /// Mempool maps `fastestFee` to 1 block, `halfHourFee` to 3, and `hourFee` to 6.
+    fn for_blocks(&self, blocks: u32) -> f64 {
+        match blocks {
+            0 | 1 => self.fastest_fee,
+            2 | 3 => self.half_hour_fee,
+            4..=6 => self.hour_fee,
+            _ => self.economy_fee,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -753,5 +788,69 @@ mod tests {
             let esplora = Esplora::new(&http, BASE);
             assert!(block_on(esplora.feerate_kvb(6)).is_err(), "{body}");
         }
+    }
+
+    const RECOMMENDED_FEES: &str = r#"{"fastestFee":4,"halfHourFee":3,"hourFee":2,
+        "economyFee":1.5,"minimumFee":1}"#;
+
+    #[test]
+    fn feerate_reads_recommended_fees_for_the_confirmation_target() {
+        let http = get_routes(vec![route("/v1/fees/recommended", 200, RECOMMENDED_FEES)]);
+        let esplora = Esplora::new(&http, BASE);
+        for (blocks, expected) in [
+            (0, 4_000),
+            (1, 4_000),
+            (2, 3_000),
+            (3, 3_000),
+            (4, 2_000),
+            (6, 2_000),
+            (7, 1_500),
+        ] {
+            assert_eq!(
+                block_on(esplora.feerate_kvb(blocks)).unwrap(),
+                expected,
+                "{blocks} blocks"
+            );
+        }
+        let sent = http.sent();
+        assert!(
+            sent.iter()
+                .all(|request| request.url == url("/v1/fees/recommended")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn feerate_converts_one_sat_per_vb_to_the_canister_minimum() {
+        let body = r#"{"fastestFee":1,"halfHourFee":1,"hourFee":1,"economyFee":1,"minimumFee":1}"#;
+        let http = get_routes(vec![route("/v1/fees/recommended", 200, body)]);
+        let esplora = Esplora::new(&http, BASE);
+        assert_eq!(block_on(esplora.feerate_kvb(3)).unwrap(), 1_000);
+    }
+
+    #[test]
+    fn feerate_falls_back_to_esplora_estimates_when_recommended_is_missing() {
+        let http = get_routes(vec![
+            route("/v1/fees/recommended", 404, "not found"),
+            route("/fee-estimates", 200, FEE_ESTIMATES),
+        ]);
+        let esplora = Esplora::new(&http, BASE);
+        assert_eq!(block_on(esplora.feerate_kvb(6)).unwrap(), 20_030);
+        let sent = http.sent();
+        assert_eq!(sent[0].url, url("/v1/fees/recommended"));
+        assert_eq!(sent[1].url, url("/fee-estimates"));
+    }
+
+    #[test]
+    fn feerate_does_not_fall_back_when_recommended_fails_for_another_reason() {
+        let http = get_routes(vec![
+            route("/v1/fees/recommended", 500, "boom"),
+            route("/fee-estimates", 200, FEE_ESTIMATES),
+        ]);
+        let esplora = Esplora::new(&http, BASE);
+        assert!(block_on(esplora.feerate_kvb(6)).is_err());
+        let sent = http.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].url, url("/v1/fees/recommended"));
     }
 }
