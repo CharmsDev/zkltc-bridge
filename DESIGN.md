@@ -303,6 +303,25 @@ The relayer is a Rust Cloudflare Worker, in the style of `scrolls/header-relayer
 
 Every canister method the relayer calls is idempotent, so two relayers can run at once. Cycle-spending methods accept only allow-listed relayer principals. The relayer verifies IC response certificates as `header-relayer` does. Its secrets are the ICP identity and RPC credentials. A leak costs teeVM credit or liveness, not funds. `GET /health` reports the relayer configuration.
 
+### Destination hints
+
+The UI sends `POST /destinations` after each `open_route`, and again whenever it shows a deposit address that has not been credited yet. Sending it again is safe: it renews the hint for 30 days. The relayer calls `open_route` with the same argument and stores the route's destination under its deposit address. The response is not certified, so the UI shows the deposit address from its own `open_route` call.
+
+| | |
+| --- | --- |
+| Request | `POST /destinations`, `Content-Type: application/json`, at most 1,024 bytes: `{"Ethereum": "0x…"}` or `{"Litecoin": "ltc1…"}`, the `DestinationArg` the UI passed to `open_route` |
+| `200` | `{"deposit_address": "…", "destination": "…"}`, as `open_route` prints them |
+| `400` | The body is not one of the two shapes, or `open_route` returned `Rejected` |
+| `405` | Another method, with `Allow: POST, OPTIONS` |
+| `413` | The body is over 1,024 bytes |
+| `500` | The relayer's configuration is broken |
+| `502` | The `open_route` call or the hint store failed. Send again. |
+| `503` | `open_route` returned `Waiting`, or the relayer has no bridge configured. `Retry-After: 60`. |
+
+Every error body is `{"error": "…"}`. Every response from the path carries `Access-Control-Allow-Origin: *`, because the hint is untrusted and the endpoint needs no credentials. `OPTIONS /destinations` answers `204` with `Access-Control-Allow-Methods: POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type`, and `Access-Control-Max-Age: 86400`.
+
+Each tick handles hints last, after the orders and the gas wallet, so a flood of hints delays only first credits. It lists up to 100,000 hints and removes up to 100 of those whose route the canister now stores. It then watches the next 1,000 of the rest, a window that moves each minute, and credits their final deposits with the hinted destination. Orders those credits open are driven the next tick. A KV write can take 60 seconds to reach other locations, so the first credit can wait one more tick. Anyone can send hints, and each costs the canister an `open_route` update, so the deployment puts a Cloudflare rate limiting rule on the path.
+
 ## UI
 
 The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/static-site` recipe deploys it to a `dfinity/certified-assets` canister, so the HTTP gateway serves certified responses. The UI calls the `bridge` canister, and sends the relayer each destination it opens a route to. It needs no wallet connection.
@@ -311,7 +330,7 @@ The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/s
 
 These are real protocol or security gaps. Each has the default this design uses until someone decides otherwise.
 
-1. **Where proving runs.** The design runs the `charms` library in the Worker. At `78edd763`, `cargo check -p charms --no-default-features --target wasm32-unknown-unknown` passes, but the library's teeVM session transport compiles only for WASI p3. The relayer must implement `TeeVmTransport` (`public_keys`, `run_sealed`) over the IC HTTP API. Bundle size and Worker CPU limits are unmeasured. The fallback is the canister calling teeVM itself, which needs HPKE sealing in the canister.
+1. **Where proving runs.** The relayer runs the `charms` library in the Worker and implements `TeeVmTransport` (`public_keys`, `run_sealed`) over the IC HTTP API, because the library's own teeVM session transport compiles only for WASI p3. The release bundle is 7.9 MB, 2.9 MB gzipped, under the Workers Paid limit of 10 MB. Worker CPU per proof is unmeasured, so cron invocations get the 5 minute maximum. The fallback is the canister calling teeVM itself, which needs HPKE sealing in the canister.
 2. **Spell verification in the canister.** Invariant 7 needs `charms-client` spell verification inside the canister. At `78edd763` the crate exposes `extract_and_verify_op_return_spell_with_pins`, but its `cml-chain` dependency pulls `wasm-bindgen` imports into a `wasm32-unknown-unknown` build. One probe canister that calls that method and `eth_tx_id` (Rust 1.101.0, `opt-level = "s"`, LTO) measured 1,404,239 bytes before `ic-wasm shrink`, and a local replica refused to install it because it imports `__wbindgen_placeholder__`. With the patches in `charms/scrolls/Cargo.toml` (no-JS `getrandom` and `chrono`, stub `wasm-bindgen`) and a custom `getrandom`, the same probe measured 930,154 bytes before shrink and 726,580 after, and it installed. Each figure is one build, not a final number. Instruction cost is unmeasured. Without this check, a bad lock proof leaves LTC at a scroll address with no `s` charm. The Scrolls guest signs any valid spell that spends such an output, so anyone could take it (inferred from the Scrolls guest rules).
 3. **Host chain authentication.** The zkLTC README says not to lock mainnet LTC until Charms authenticates the host chain. Charms `78edd763` (#321) commits `host_chain` in spell proofs, so the spell checker, not the app, closes the gap. Mainnet deposits stay off until the deployed `SPELL_VK` includes #321. zkLTC still pins `charms-sdk` `344654d`, from before #321. A rebuild on a newer `charms-sdk` changes the zkLTC vk, which is why the vk is an init argument.
 4. **Shared scroll pool.** Any zkLTC holder can redeem any scroll, so the bridge cannot reserve scrolls. The inspected repositories have no scroll indexer. The bridge knows only the scrolls it created. A partial unlock must leave at least 3,300 litoshis in the new scroll. The zkLTC contract also lets anyone move a scroll with no burn, so a third party can spend an unlock variant's scrolls at the cost of a miner fee. Each loss uses one of the step's signed variants, and a controller's `reset_sign_budget` restores them.
@@ -344,3 +363,7 @@ PR #5 fixes four findings of a pre-mainnet review of the `bridge` canister. The 
 - **Route spam (Medium).** `open_route` derives the deposit address from a cached root key and writes nothing. The first credit stores the route, with the destination the relayer passes (Custody, Relayer).
 
 The review's note on embedded leaves in the Merkle Patricia proof check is not addressed. The canister refuses a storage proof that ends in a leaf embedded in its parent branch. That costs liveness, not funds. For 32-byte `keccak256` storage keys it needs at least 14 shared leading nibbles, about a 2^-56 chance.
+
+## PR #9 scope
+
+PR #9 implements the relayer against the canister API that PR #5 merged. One cron tick credits deposits, drives both flows, proves spells on teeVM, publishes them to `charms_blobs`, and keeps the gas wallet's nonces moving. `POST /destinations` takes the destination the UI opened a route to and keeps its hint in Workers KV, and the tick passes hinted destinations to the first credit of their route. Engine tests run whole ticks against fakes that apply the canister's rules, and PocketIC tests run the engine against the real canister through both flows, from the hint to delivery. Not in this PR: the UI call to `POST /destinations`, scroll consolidation, and fee bumps for a Litecoin variant stuck in the mempool.
