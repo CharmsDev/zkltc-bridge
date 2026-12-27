@@ -3,7 +3,7 @@ main = "build/index.js"
 compatibility_date = "2026-12-22"
 
 [build]
-command = "cargo install -q --locked --version '=0.10.0' worker-build && worker-build --release"
+command = "cargo install -q --locked --version '=0.9.0' worker-build && worker-build --release"
 
 [triggers]
 crons = ["*/1 * * * *"]

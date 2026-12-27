@@ -9,9 +9,46 @@ rust-version = "1.101.0"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+alloy-primitives = { version = "1.5", default-features = false }
+alloy-sol-types = { version = "1.5", default-features = false }
+anyhow = "1.0.105"
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+blake3 = "1.8.9"
 candid = "0.10.42"
+charms = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
+charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+getrandom_02 = { package = "getrandom", version = "0.2" }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+hex = "0.4.3"
+ic-cbor = "4.0.2"
+ic-certification = "4.0.2"
+ic-transport-types = "0.51.0"
+leb128 = "0.2.7"
+send_wrapper = { version = "0.6", features = ["futures"] }
 serde = { version = "1.0.230", features = ["derive"] }
-worker = { version = "0.10.0", default-features = false }
+serde_bytes = "0.11.19"
+serde_cbor_2 = "0.13.0"
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+teevm-core = "0.4.0"
+# `wasm-bindgen` 0.2.131 adds `SafeInteger` comparisons that break type inference in `ark-ff`
+# 0.6, which `charms-client` always builds. `worker` 0.10 needs 0.2.131, so it stays at 0.9.
+wasm-bindgen = "=0.2.130"
+worker = { version = "0.9.0", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+binrw = "0.15.2"
+candid_parser = "0.4.4"
+charms = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false, features = ["test-helpers"] }
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+ic-verify-bls-signature = { version = "0.6.0", default-features = false, features = ["alloc"] }
+zkltc_bridge = { path = "../canister", features = ["fixtures"] }
 
 [workspace]
 
