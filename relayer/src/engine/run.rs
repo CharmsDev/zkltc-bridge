@@ -35,8 +35,8 @@ use super::{
     decide::{self, Facts, GasPlan, Plan, VariantStatus, Wait},
     report::{Action, Entry, Outcome, Report, Stop},
     rules::{self, BudgetWait},
-    scrolls::{self, window},
-    slots,
+    scrolls, slots,
+    turns::{rotated, window},
 };
 
 /// Canister listings return at most this many entries per call.
@@ -617,8 +617,10 @@ impl<'a, P: Ports> Run<'a, P> {
     }
 
     /// Takes the next batch of hints, removes those of stored routes, then credits the first
-    /// deposits to the routes the others name. It runs last, so a flood of hints spends only the
-    /// subrequests the orders left. The orders these credits open are driven from the next tick.
+    /// deposits to the routes the others name, one hint at a time from a start that moves each
+    /// tick, so a tick that runs out of subrequests leaves a different part of the batch for the
+    /// next pass. It runs last, so a flood of hints spends only the subrequests the orders left.
+    /// The orders these credits open are driven from the next tick.
     async fn hinted(&mut self, view: &View) -> Result<(), Halt> {
         let hints = match self.ports.hints().next(self.config.hints_watched).await {
             Ok(hints) => hints,
@@ -645,32 +647,32 @@ impl<'a, P: Ports> Run<'a, P> {
                 Ok(format!("removed {removed} hints of stored routes")),
             )?;
         }
-        let mut utxos: Vec<(Payee, ScriptUtxo)> = Vec::new();
-        let mut hinted: BTreeMap<LtcOutPoint, String> = BTreeMap::new();
-        for hint in &pending {
-            let DepositAddress::Litecoin(script) = &hint.deposit else {
-                continue;
-            };
-            let Some(found) = self.watch_litecoin(script.clone()).await? else {
-                continue;
-            };
-            for utxo in found {
-                hinted.insert(utxo.outpoint, hint.destination.clone());
-                utxos.push((Payee::Deposit, utxo));
-            }
-        }
-        // An unstored route holds no deposits, so every final output to it is a candidate, even
-        // in a transaction whose other outputs the canister credited.
-        let candidates = credits::candidates(&utxos, &Known::default(), view.tip);
-        self.credit_txs(candidates, &hinted).await?;
         let known: BTreeSet<DepositId> = view.order_deposits().collect();
-        for hint in &pending {
-            let DepositAddress::Ethereum(owner) = hint.deposit else {
-                continue;
-            };
-            if let Some(utxos) = self.watch_ethereum(view, owner).await? {
-                self.credit_utxos(view, utxos, &known, Some(&hint.destination))
-                    .await?;
+        for hint in rotated(&pending, self.now / 60) {
+            match &hint.deposit {
+                DepositAddress::Litecoin(script) => {
+                    let Some(found) = self.watch_litecoin(script.clone()).await? else {
+                        continue;
+                    };
+                    let hinted: BTreeMap<LtcOutPoint, String> = found
+                        .iter()
+                        .map(|utxo| (utxo.outpoint, hint.destination.clone()))
+                        .collect();
+                    let utxos: Vec<(Payee, ScriptUtxo)> = found
+                        .into_iter()
+                        .map(|utxo| (Payee::Deposit, utxo))
+                        .collect();
+                    // An unstored route holds no deposits, so every final output to it is a
+                    // candidate, even in a transaction whose other outputs the canister credited.
+                    let candidates = credits::candidates(&utxos, &Known::default(), view.tip);
+                    self.credit_txs(candidates, &hinted).await?;
+                }
+                DepositAddress::Ethereum(owner) => {
+                    if let Some(utxos) = self.watch_ethereum(view, *owner).await? {
+                        self.credit_utxos(view, utxos, &known, Some(&hint.destination))
+                            .await?;
+                    }
+                }
             }
         }
         Ok(())

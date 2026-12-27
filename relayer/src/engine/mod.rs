@@ -9,6 +9,7 @@ mod report;
 mod rules;
 mod run;
 mod scrolls;
+mod turns;
 
 #[cfg(test)]
 pub(crate) mod fakes;

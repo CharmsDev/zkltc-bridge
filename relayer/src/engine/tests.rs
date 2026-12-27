@@ -1076,3 +1076,52 @@ fn reaches_a_hint_behind_a_full_batch_on_the_next_tick() {
     );
     assert!(fakes.world.borrow().stores(TO_ETH));
 }
+
+/// Hints that were never paid lead the batch and use up every tick's subrequests, as a flood of
+/// unpaid registrations would. Each tick starts the batch somewhere else, so the paid hint
+/// behind them is still credited.
+#[test]
+fn reaches_a_paid_hint_behind_unpaid_ones_that_use_up_each_tick() {
+    let world = |unpaid: u8| {
+        let mut world = hinted_to_eth();
+        // These scripts sort before the paid deposit's `0014…` one.
+        for n in 0..unpaid {
+            world.hints.insert(
+                DepositAddress::Litecoin(vec![0x00, 0x13, n]),
+                HINTED_DEST.to_string(),
+            );
+        }
+        let txid = world.pay(
+            1,
+            &[(deposit_script(), DEPOSIT)],
+            Seen::Confirmed(LTC_TIP - 30),
+        );
+        world.open_steps.push_back(placeholder_step(None));
+        world.script_reads_left = Some(u32::MAX);
+        (world, txid)
+    };
+    let (mut unhinted, _) = world(0);
+    unhinted.hints.clear();
+    let unhinted = Fakes::new(unhinted);
+    run(&unhinted);
+    let before_hints = u32::MAX - unhinted.world.borrow().script_reads_left.unwrap();
+
+    let (world, txid) = world(20);
+    let fakes = Fakes::new(world);
+    for _ in 0..20 {
+        fakes.world.borrow_mut().script_reads_left = Some(before_hints + 5);
+        let report = fakes.tick();
+        if !calls(&fakes, "credit_ltc").is_empty() {
+            break;
+        }
+        assert!(report.ended_early);
+        fakes.world.borrow_mut().now += 60;
+    }
+    assert_eq!(
+        calls(&fakes, "credit_ltc"),
+        [format!(
+            "credit_ltc {} naming {HINTED_DEST}",
+            display_hex(&txid)
+        )]
+    );
+}

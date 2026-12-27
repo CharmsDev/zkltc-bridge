@@ -149,6 +149,8 @@ pub struct World {
     pub ltc_feerate: u64,
     /// The error every Litecoin read fails with.
     pub ltc_down: Option<String>,
+    /// How many more script reads succeed before each one fails as over the subrequest limit.
+    pub script_reads_left: Option<u32>,
 
     pub eth_utxos: BTreeMap<EthAddress, Vec<(EthUtxoRef, u64)>>,
     /// Raw Ethereum transactions the node refuses to relay.
@@ -289,6 +291,7 @@ impl World {
             ltc_refused: BTreeSet::new(),
             ltc_feerate: inputs.ltc_feerate_kvb,
             ltc_down: None,
+            script_reads_left: None,
             eth_utxos: BTreeMap::new(),
             eth_refused: BTreeSet::new(),
             eth_landed: BTreeSet::new(),
@@ -1543,9 +1546,13 @@ impl Canister for Fake {
 
 impl Litecoin for Fake {
     async fn script_utxos(&self, script: &[u8]) -> anyhow::Result<Vec<ScriptUtxo>> {
-        let world = self.0.borrow();
+        let mut world = self.0.borrow_mut();
         if let Some(err) = &world.ltc_down {
             anyhow::bail!("{err}");
+        }
+        if let Some(left) = &mut world.script_reads_left {
+            anyhow::ensure!(*left > 0, "Too many subrequests.");
+            *left -= 1;
         }
         let mut utxos = Vec::new();
         for (txid, tx, seen) in world.visible() {
