@@ -33,12 +33,16 @@
             <p id="chosen-text"></p>
             <button id="change" type="button" aria-label="Change where you receive">Change</button>
           </div>
+          <div id="link-cue" class="link-cue" hidden>
+            <p id="link-cue-text" class="notice">Verify this is your destination address. A link filled it in, and the bridge delivers only to it.</p>
+            <button id="confirm" type="button" aria-describedby="link-cue-text">Yes, this is my address</button>
+          </div>
         </li>
 
         <li id="deposit-step" class="inactive">
           <h2>Deposit address</h2>
           <p id="send-to"></p>
-          <div class="address-row">
+          <div id="address-row" class="address-row">
             <code id="deposit-address"></code>
             <button id="copy" type="button" aria-label="Copy the deposit address">Copy</button>
           </div>
