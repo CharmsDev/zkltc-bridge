@@ -192,6 +192,7 @@ describe("openRoute", () => {
         feeFloor: 100_000n,
         tier1Threshold: 20_000_000n,
         tier2Threshold: 40_000_000n,
+        minNet: 3_300n,
         expiresAt: 1_800_000_000_000,
       },
     });
@@ -347,14 +348,16 @@ describe("helpers", () => {
     feeFloor: 100_000n,
     tier1Threshold: 20_000_000n,
     tier2Threshold: 40_000_000n,
+    minNet: 3_300n,
     expiresAt: 1_000,
   };
 
-  test("shortfall is what the held amount lacks to cover the fee", () => {
-    assert.equal(shortfall(50_000n, live), 50_001n);
-    assert.equal(shortfall(0n, live), 100_001n);
-    assert.equal(shortfall(100_000n, live), 1n);
-    assert.equal(shortfall(100_001n, live), 0n);
+  test("shortfall is what the held amount lacks to cover the fee and dust", () => {
+    assert.equal(shortfall(50_000n, live), 53_300n);
+    assert.equal(shortfall(0n, live), 103_300n);
+    assert.equal(shortfall(100_000n, live), 3_300n);
+    assert.equal(shortfall(103_299n, live), 1n);
+    assert.equal(shortfall(103_300n, live), 0n);
     assert.equal(shortfall(50_000n, undefined), 0n);
   });
 

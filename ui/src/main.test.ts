@@ -23,6 +23,7 @@ const route = (destination: string): Route => ({
     feeFloor: 10_000n,
     tier1Threshold: 2_000_000n,
     tier2Threshold: 4_000_000n,
+    minNet: 3_300n,
     expiresAt: Date.now() + 20_000,
   },
 });

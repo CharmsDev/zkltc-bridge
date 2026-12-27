@@ -485,6 +485,12 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_cost_can_charge_the_whole_amount() {
+        let p = pricing(0);
+        assert_eq!(fee(1, &p), Some(1));
+    }
+
+    #[test]
     fn prices_a_lock_order() {
         // 232 vB at 10 lit/vB, the dust, 400,000 gas at 2 gwei and 40 LTC/ETH, and proving.
         assert_eq!(
@@ -1007,7 +1013,7 @@ mod tests {
 
         #[test]
         fn accepted_fees_are_strictly_below_the_amount_when_net_is_positive(
-            cost in 0..=u64::MAX / 10,
+            cost in 1..=u64::MAX / 10,
             extra in 1..=1_000_000_000u64,
         ) {
             let p = pricing(cost);
