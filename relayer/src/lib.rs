@@ -17,6 +17,7 @@ pub mod finality;
 pub mod http;
 pub mod ic;
 pub mod litecoin;
+pub mod prover;
 
 use serde::Serialize;
 use worker::{
