@@ -3,6 +3,8 @@ Litecoin–Ethereum (LTC &lt;-> zkLTC) bridge powered by Charms v16 and ICP thre
 
 The bridge is not live. This repository holds the design and a buildable scaffold. No component holds keys or moves funds yet. [DESIGN.md](DESIGN.md) describes the bridge this scaffold grows into.
 
+The user pays one fee out of the bridged amount. Let `c` be the order's `total_cost`. Below `1000*c` the fee is `5*c`. From `1000*c` through `2000*c` the fee is 0.5% of the amount. Above `2000*c` the fee is `10*c` plus 0.25% of the excess. There is no minimum amount. An order opens when the amount covers the fee and leaves the payout dust.
+
 ## Layout
 
 | Path | Contents |

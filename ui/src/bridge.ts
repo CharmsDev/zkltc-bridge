@@ -16,8 +16,11 @@ import type {
 
 export type Chain = "ethereum" | "litecoin";
 export interface Quote {
-  minAmount: bigint;
+  totalCost: bigint;
   feeFloor: bigint;
+  tier1Threshold: bigint;
+  tier2Threshold: bigint;
+  minNet: bigint;
   expiresAt: number;
 }
 export interface Route {
@@ -120,11 +123,16 @@ function stageOf(step: Step): Stage {
   return "ToEth" in step ? lookup(toEthStages, step.ToEth) : lookup(toLtcStages, step.ToLtc);
 }
 
+const MIN_NET = 3_300n;
+
 function parseQuote(quote: CandidQuote | undefined): Quote | undefined {
   return (
     quote && {
-      minAmount: quote.pricing.min_amount,
+      totalCost: quote.pricing.total_cost,
       feeFloor: quote.pricing.fee_floor,
+      tier1Threshold: quote.pricing.tier1_threshold,
+      tier2Threshold: quote.pricing.tier2_threshold,
+      minNet: MIN_NET,
       expiresAt: Number(quote.expires_at) * 1000,
     }
   );
@@ -253,5 +261,9 @@ export function quoteIsLive(quote: Quote | undefined, nowMs: number): boolean {
 }
 
 export function shortfall(held: bigint, quote: Quote | undefined): bigint {
-  return quote && held < quote.minAmount ? quote.minAmount - held : 0n;
+  if (!quote) {
+    return 0n;
+  }
+  const need = quote.feeFloor + quote.minNet;
+  return held < need ? need - held : 0n;
 }

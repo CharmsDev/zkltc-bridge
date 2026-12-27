@@ -504,7 +504,7 @@ mod tests {
         }
     }
 
-    /// Deposits of 0.6 and 0.45 LTC locked for a 0.5% fee at 10,000 litoshis per kvB.
+    /// Deposits of 0.6 and 0.45 LTC locked for a 525,000 litoshi fee at 10,000 litoshis per kvB.
     fn lock_plan() -> (LockPlan, LockRules) {
         let deposit = p2wpkh_script(&public_key(&DEPOSIT_KEY));
         let treasury = p2wpkh_script(&public_key(&TREASURY_KEY));
@@ -623,7 +623,7 @@ mod tests {
         assert!(error.to_string().contains("placeholder"), "{error}");
     }
 
-    /// Releases 1 LTC from the lock's scroll for a 0.5% fee. The lock's change is the anchor,
+    /// Releases 1 LTC from the lock's scroll for a 500,000 litoshi fee. The lock's change is the anchor,
     /// and a claim's zkLTC beamed out to it.
     #[test]
     fn unlock_passes_the_canister_check_with_signed_scrolls() {

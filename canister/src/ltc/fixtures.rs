@@ -204,7 +204,7 @@ pub struct LockFixture {
 /// The miner fee of [`lock`], exactly the cap its fee rate allows for two deposits.
 pub const LOCK_MINER_FEE: u64 = 3_000;
 
-/// Deposits of 0.6 and 0.45 LTC locked for a 0.5% fee at 10,000 litoshis per kvB.
+/// Deposits of 0.6 and 0.45 LTC locked for a 525,000 litoshi fee at 10,000 litoshis per kvB.
 pub fn lock() -> LockFixture {
     let deposit = p2wpkh_script(&public_key(&DEPOSIT_KEY));
     let rules = LockRules {
@@ -294,8 +294,8 @@ pub struct UnlockFixture {
 /// The miner fee of [`unlock`], exactly the cap its fee rate allows for two scrolls and a rest.
 pub const UNLOCK_MINER_FEE: u64 = 3_810;
 
-/// Scrolls of 0.6 and 0.5 LTC (from two creating transactions) release 1 LTC for a 0.5% fee and
-/// keep 0.1 LTC in a rest scroll, at 10,000 litoshis per kvB.
+/// Scrolls of 0.6 and 0.5 LTC (from two creating transactions) release 1 LTC for a 500,000
+/// litoshi fee and keep 0.1 LTC in a rest scroll, at 10,000 litoshis per kvB.
 pub fn unlock() -> UnlockFixture {
     let first = payment(0xa1, vec![pay(60_000_000, &scroll_script(1))]);
     let second = payment(

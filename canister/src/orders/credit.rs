@@ -332,16 +332,14 @@ fn open_next(
         .into_iter()
         .map(|(id, amount)| Candidate { id, amount })
         .collect();
-    let Some(selection) = selection::select(&held, direction, &inputs, &bounds.gas) else {
-        return Ok(None);
-    };
     let net_dust = match &route.dest {
         Destination::Ethereum(_) => SCROLL_DUST,
         Destination::Litecoin(script) => ltc::dust_limit(Script::from_bytes(script)),
     };
-    if selection.net < net_dust {
+    let Some(selection) = selection::select(&held, direction, &inputs, &bounds.gas, net_dust)
+    else {
         return Ok(None);
-    }
+    };
     let id = state::next_order_id();
     let (chain_id, proxy) = chain();
     let step = match direction {

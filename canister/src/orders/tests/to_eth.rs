@@ -210,7 +210,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     let order = b.order(id);
     assert_eq!(
         (order.gross, order.fee, order.net),
-        (105_000_000, 525_000, 104_475_000)
+        (105_000_000, 384_700, 104_615_300)
     );
     assert_eq!(
         order.deposits,
@@ -271,7 +271,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     assert_eq!(
         state::treasury_utxo(&outpoint(&lock, 2)),
         Some(LtcUtxo {
-            value: 525_000 - BEAM_DUST - 2_500,
+            value: 384_700 - BEAM_DUST - 2_500,
             state: UtxoState::Available,
         })
     );
@@ -308,7 +308,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     );
 
     let totals = state::fee_state().totals;
-    assert_eq!(totals.fees, 525_000);
+    assert_eq!(totals.fees, 384_700);
     assert_eq!(totals.ltc_miner, 2_500);
     assert_eq!(totals.dust, BEAM_DUST);
     assert_eq!(totals.eth_gas, placeholder_cost(10_000_000) + 9_000);
@@ -359,10 +359,10 @@ fn only_charmless_outputs_to_a_deposit_address_credit() {
             deposit.clone(),
         )],
         treasury: deposit.clone(),
-        net: 4_000_000,
-        fee: 600_000,
+        net: 4_984_060,
+        fee: 15_940,
         dust: BEAM_DUST,
-        fee_remaining: 600_000,
+        fee_remaining: 15_940,
         feerate_kvb: LOCK_FEERATE,
         placeholder: UtxoId(TxId([0x77; 32]), 0),
         apps: ltc_fx::apps(),
@@ -382,10 +382,7 @@ fn only_charmless_outputs_to_a_deposit_address_credit() {
     assert_eq!(credited.deposits, [DepositId::Ltc(outpoint(&tx, 2))]);
     assert_eq!(
         held(&route_id),
-        [(
-            DepositId::Ltc(outpoint(&tx, 2)),
-            600_000 - BEAM_DUST - 3_000
-        )]
+        [(DepositId::Ltc(outpoint(&tx, 2)), 10_000)]
     );
 
     let foreign = payment(0xd2, &payout_script(), &[60_000_000]);
@@ -1697,7 +1694,7 @@ fn an_order_selects_from_its_largest_held_deposits_what_a_full_read_would() {
     let route = route_to_user(&b);
     let route_id = route.dest.route_id();
     let script = deposit_script(&route);
-    let amounts: Vec<u64> = (0..40).map(|i| 1_000_000 + i * 1_000).collect();
+    let amounts: Vec<u64> = (0..40).map(|i| 3_000 + i).collect();
     for tx in [
         payment(0xd1, &script, &[50; 150]),
         payment(0xd2, &script, &amounts),
@@ -1737,6 +1734,7 @@ fn an_order_selects_from_its_largest_held_deposits_what_a_full_read_would() {
         fees::Direction::ToEth,
         &order.inputs,
         &bounds().gas,
+        fees::SCROLL_DUST,
     )
     .expect("the full read selects an order");
     assert_eq!(order.deposits.len(), MAX_ORDER_DEPOSITS);
@@ -1744,14 +1742,14 @@ fn an_order_selects_from_its_largest_held_deposits_what_a_full_read_would() {
 }
 
 #[test]
-fn deposits_below_the_minimum_stay_held_until_fees_fall() {
+fn deposits_that_cannot_pay_the_fee_stay_held_until_fees_fall() {
     let b = Bridge::new();
     let route = route_to_user(&b);
-    let tx = payment(0xd1, &deposit_script(&route), &[10_000_000]);
+    let tx = payment(0xd1, &deposit_script(&route), &[50_000]);
     assert_eq!(b.credit_ltc(&tx).unwrap().orders, Vec::<OrderId>::new());
     assert_eq!(
         held(&route.dest.route_id()),
-        [(DepositId::Ltc(outpoint(&tx, 0)), 10_000_000)]
+        [(DepositId::Ltc(outpoint(&tx, 0)), 50_000)]
     );
     b.post(
         600,

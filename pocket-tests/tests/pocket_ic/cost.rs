@@ -177,7 +177,7 @@ fn held_dust_leaves_the_cost_of_crediting_flat() {
     let route = b.open_route(DestinationArg::Ethereum(relay::user().to_string()));
     let script = verify::p2wpkh(&route.route.deposit_key);
     let credit_below_the_minimum = |seed| {
-        let credited = b.credit_final_ltc(&payment(seed, &script, &[1_000_000]));
+        let credited = b.credit_final_ltc(&payment(seed, &script, &[50_000]));
         assert!(credited.orders.is_empty());
         b.query::<u64>("fixture_update_instructions", ())
     };

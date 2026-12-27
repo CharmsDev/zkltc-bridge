@@ -47,7 +47,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     let order = flow.order(&b);
     assert_eq!(
         (order.gross, order.fee, order.net),
-        (105_000_000, 525_000, 104_475_000),
+        (105_000_000, 384_700, 104_615_300),
         "half a percent of the gross, above five times the cost"
     );
     assert_eq!(
@@ -97,7 +97,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
         deposit_states(&b, flow.id),
         [DepositState::Settled(flow.id); 2]
     );
-    let treasury_cut = 525_000 - BEAM_DUST - 2_500;
+    let treasury_cut = 384_700 - BEAM_DUST - 2_500;
     assert_eq!(
         b.treasury(),
         TreasuryView {
@@ -123,7 +123,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     assert_eq!(
         b.fee_state().totals,
         FeeTotals {
-            fees: 525_000,
+            fees: 384_700,
             ltc_miner: 2_500,
             dust: BEAM_DUST,
             eth_gas: 4_500 + 9_000,
@@ -151,7 +151,7 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
     let order = flow.order(&b);
     assert_eq!(
         (order.gross, order.fee, order.net),
-        (100_000_000, 500_000, 99_500_000)
+        (100_000_000, 332_150, 99_667_850)
     );
     assert_eq!(order.deposits, [DepositId::Eth(flow.deposit)]);
     assert_eq!(
@@ -200,7 +200,7 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
         ),
         "{order:?}"
     );
-    let treasury_cut = 10_000 + 500_000 - ltc_fx::UNLOCK_MINER_FEE;
+    let treasury_cut = 10_000 + 332_150 - ltc_fx::UNLOCK_MINER_FEE;
     assert_eq!(
         b.treasury(),
         TreasuryView {
@@ -224,7 +224,7 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
     assert_eq!(
         b.fee_state().totals,
         FeeTotals {
-            fees: 500_000,
+            fees: 332_150,
             ltc_miner: ltc_fx::UNLOCK_MINER_FEE,
             dust: 0,
             eth_gas: 7_500,

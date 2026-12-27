@@ -21,14 +21,15 @@ pub struct Selection<K> {
     pub pricing: Pricing,
 }
 
-/// The longest largest-first prefix of `held`, up to `MAX_ORDER_DEPOSITS`, whose sum reaches the
-/// minimum for its own input count. Ties go to the smaller `id`. A Litecoin output worth no more
-/// than the fee to spend it stays out.
+/// The longest largest-first prefix of `held`, up to `MAX_ORDER_DEPOSITS`, whose sum pays the
+/// tiered fee for its own input count and leaves at least `min_net`. Ties go to the smaller `id`.
+/// A Litecoin output worth no more than the fee to spend it stays out.
 pub fn select<K: Ord + Clone>(
     held: &[Candidate<K>],
     direction: Direction,
     inputs: &FeeInputs,
     gas: &GasLimits,
+    min_net: u64,
 ) -> Option<Selection<K>> {
     let spend_fee = fees::ltc_fee(fees::P2WPKH_INPUT_VSIZE, inputs.ltc_feerate_kvb);
     let mut candidates: Vec<&Candidate<K>> = held
@@ -51,11 +52,12 @@ pub fn select<K: Ord + Clone>(
         let n = last + 1;
         let pricing = fees::pricing(fees::total_cost(direction, n, inputs, gas));
         let fee = fees::fee(gross, &pricing)?;
-        Some(Selection {
+        let net = gross - fee;
+        (net >= min_net).then_some(Selection {
             ids: candidates[..n].iter().map(|c| c.id.clone()).collect(),
             gross,
             fee,
-            net: gross - fee,
+            net,
             pricing,
         })
     })
@@ -68,7 +70,7 @@ mod tests {
     use super::*;
 
     /// A spend fee of 680 litoshis per Litecoin input and 1 litoshi per gas. A lock prices
-    /// `4,580 + 680 n` and an unlock `4,930 + 100 n`, so its minimum is `4,930,000 + 100,000 n`.
+    /// `4,580 + 680 n` and an unlock `4,930 + 100 n`.
     const INPUTS: FeeInputs = FeeInputs {
         ltc_feerate_kvb: 10_000,
         eth_max_fee_per_gas: 1_000_000_000,
@@ -92,7 +94,7 @@ mod tests {
     }
 
     fn ids(amounts: &[u64], direction: Direction) -> Option<Vec<u32>> {
-        select(&held(amounts), direction, &INPUTS, &GAS).map(|s| s.ids)
+        select(&held(amounts), direction, &INPUTS, &GAS, 0).map(|s| s.ids)
     }
 
     #[test]
@@ -104,61 +106,72 @@ mod tests {
             ..INPUTS
         };
         assert_eq!(
-            select(&held(&[100_000_000]), Direction::ToLtc, &inputs, &GAS),
+            select(&held(&[100_000_000]), Direction::ToLtc, &inputs, &GAS, 0),
             Some(Selection {
                 ids: vec![0],
                 gross: 100_000_000,
-                fee: 500_000,
-                net: 99_500_000,
+                fee: 350_000,
+                net: 99_650_000,
                 pricing: Pricing {
                     total_cost: 20_000,
                     fee_floor: 100_000,
-                    min_amount: 20_000_000,
+                    tier1_threshold: 20_000_000,
+                    tier2_threshold: 40_000_000,
                 },
             })
         );
     }
 
     #[test]
-    fn takes_the_longest_prefix_that_meets_its_own_minimum() {
-        // Three deposits sum to 5,150,000, short of 5,230,000. Two reach 5,130,000.
+    fn takes_the_longest_prefix_that_still_pays_its_own_fee() {
         assert_eq!(
             select(
                 &held(&[5_100_000, 40_000, 10_000]),
                 Direction::ToLtc,
                 &INPUTS,
-                &GAS
+                &GAS,
+                0
             ),
             Some(Selection {
-                ids: vec![0, 1],
-                gross: 5_140_000,
-                fee: 25_700,
-                net: 5_114_300,
-                pricing: fees::pricing(5_130),
+                ids: vec![0, 1, 2],
+                gross: 5_150_000,
+                fee: 26_150,
+                net: 5_123_850,
+                pricing: fees::pricing(5_230),
             })
         );
     }
 
     #[test]
-    fn opens_nothing_below_the_minimum() {
+    fn opens_nothing_that_cannot_pay_the_fee() {
         assert_eq!(ids(&[], Direction::ToLtc), None);
-        assert_eq!(ids(&[5_029_999], Direction::ToLtc), None);
-        assert_eq!(ids(&[5_030_000], Direction::ToLtc), Some(vec![0]));
+        assert_eq!(ids(&[25_149], Direction::ToLtc), None);
+        assert_eq!(ids(&[25_150], Direction::ToLtc), Some(vec![0]));
     }
 
     #[test]
-    fn small_deposits_cannot_raise_the_minimum() {
-        let mut amounts = vec![5_030_000];
+    fn small_deposits_cannot_raise_the_fee_past_the_gross() {
+        let mut amounts = vec![25_150];
         amounts.extend([1; 31]);
         assert_eq!(ids(&amounts, Direction::ToLtc), Some(vec![0]));
-        let mut amounts = vec![5_260_000];
+        let mut amounts = vec![26_300];
         amounts.extend([681; 31]);
         assert_eq!(ids(&amounts, Direction::ToEth), Some(vec![0]));
     }
 
     #[test]
     fn spends_the_largest_first() {
-        assert_eq!(ids(&[1, 5_030_000], Direction::ToLtc), Some(vec![1]));
+        assert_eq!(ids(&[1, 25_150], Direction::ToLtc), Some(vec![1]));
+    }
+
+    #[test]
+    fn skips_a_prefix_whose_net_falls_below_dust() {
+        let held = held(&[30_000, 100]);
+        let both = select(&held, Direction::ToLtc, &INPUTS, &GAS, 0).unwrap();
+        assert_eq!(both.ids, vec![0, 1]);
+        let shorter = select(&held, Direction::ToLtc, &INPUTS, &GAS, both.net + 1).unwrap();
+        assert_eq!(shorter.ids, vec![0]);
+        assert!(shorter.net > both.net);
     }
 
     #[test]
@@ -171,7 +184,7 @@ mod tests {
                     amount: 1_000_000,
                 })
                 .collect();
-            let selection = select(&held, direction, &INPUTS, &GAS).unwrap();
+            let selection = select(&held, direction, &INPUTS, &GAS, 0).unwrap();
             assert_eq!(
                 selection.ids,
                 (0..32).collect::<Vec<u32>>(),
@@ -210,15 +223,15 @@ mod tests {
             (held, shuffled) in held_and_shuffled(),
             direction in direction(),
         ) {
-            let selection = select(&held, direction, &INPUTS, &GAS);
-            prop_assert_eq!(&selection, &select(&shuffled, direction, &INPUTS, &GAS));
+            let selection = select(&held, direction, &INPUTS, &GAS, 0);
+            prop_assert_eq!(&selection, &select(&shuffled, direction, &INPUTS, &GAS, 0));
             let Some(s) = selection else { return Ok(()) };
             prop_assert!(s.ids.len() <= MAX_ORDER_DEPOSITS);
             let amount = |id: &u32| held[*id as usize].amount;
             prop_assert_eq!(s.gross, s.ids.iter().map(amount).sum::<u64>());
             prop_assert_eq!(s.net, s.gross - s.fee);
             prop_assert!(s.fee >= s.pricing.fee_floor);
-            prop_assert!(s.gross >= s.pricing.min_amount);
+            prop_assert!(s.fee <= s.gross);
             prop_assert_eq!(
                 s.pricing,
                 fees::pricing(fees::total_cost(direction, s.ids.len(), &INPUTS, &GAS))

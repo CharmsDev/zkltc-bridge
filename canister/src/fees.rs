@@ -65,7 +65,8 @@ pub enum Direction {
 pub struct Pricing {
     pub total_cost: u64,
     pub fee_floor: u64,
-    pub min_amount: u64,
+    pub tier1_threshold: u64,
+    pub tier2_threshold: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,9 +95,12 @@ pub const UNLOCK_FEE_SCROLLS: usize = 2;
 
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const FLOOR_PER_COST: u64 = 5;
-const FEE_PER_MILLE: u128 = 5;
+const TIER2_FEE_PER_MILLE: u128 = 5;
+const TIER3_FEE_PER_MYRIAD: u128 = 25;
 /// The amount whose 0.5% fee equals the floor.
-const MIN_AMOUNT_PER_COST: u64 = 1_000;
+const TIER1_PER_COST: u64 = 1_000;
+/// The amount whose 0.5% fee equals twice the floor.
+const TIER2_PER_COST: u64 = 2_000;
 
 /// Outpoint, empty `scriptSig`, and sequence.
 const INPUT_BASE_WU: u128 = 4 * (36 + 1 + 4);
@@ -282,19 +286,34 @@ pub fn pricing(total_cost: u64) -> Pricing {
     Pricing {
         total_cost,
         fee_floor: total_cost.saturating_mul(FLOOR_PER_COST),
-        min_amount: total_cost.saturating_mul(MIN_AMOUNT_PER_COST),
+        tier1_threshold: total_cost.saturating_mul(TIER1_PER_COST),
+        tier2_threshold: total_cost.saturating_mul(TIER2_PER_COST),
     }
 }
 
-/// `max(fee_floor, ceil(amount * 0.5%))`, or `None` below `min_amount` or when the fee would
-/// exceed the amount.
+/// Tiered fee for gross `amount`. Below `tier1_threshold` the fee is the flat floor. From
+/// `tier1_threshold` through `tier2_threshold` it is `ceil(amount * 0.5%)`. Above
+/// `tier2_threshold` it is twice the floor plus `ceil((amount - tier2_threshold) * 0.25%)`.
+/// Every accepted fee is at least the floor. `None` when the fee would exceed the amount.
 pub fn fee(amount: u64, p: &Pricing) -> Option<u64> {
-    if amount < p.min_amount {
-        return None;
-    }
-    let share = saturate((u128::from(amount) * FEE_PER_MILLE).div_ceil(1_000));
-    let fee = share.max(p.fee_floor);
+    let scheduled = if amount < p.tier1_threshold {
+        p.fee_floor
+    } else if amount <= p.tier2_threshold {
+        ceil_share(amount, TIER2_FEE_PER_MILLE, 1_000)
+    } else {
+        let excess = amount.saturating_sub(p.tier2_threshold);
+        p.fee_floor.saturating_mul(2).saturating_add(ceil_share(
+            excess,
+            TIER3_FEE_PER_MYRIAD,
+            10_000,
+        ))
+    };
+    let fee = scheduled.max(p.fee_floor);
     (fee <= amount).then_some(fee)
+}
+
+fn ceil_share(amount: u64, numerator: u128, denominator: u128) -> u64 {
+    saturate((u128::from(amount) * numerator).div_ceil(denominator))
 }
 
 fn positive(field: &'static str, value: u128) -> Result<(), FeeError> {
@@ -405,29 +424,43 @@ mod tests {
             Pricing {
                 total_cost: 20_000,
                 fee_floor: 100_000,
-                min_amount: 20_000_000,
+                tier1_threshold: 20_000_000,
+                tier2_threshold: 40_000_000,
             }
         );
-        assert_eq!(fee(100_000_000, &p), Some(500_000));
+        assert_eq!(fee(100_000_000, &p), Some(350_000));
+        assert_eq!(fee(20_000_000, &p), Some(100_000));
+        assert_eq!(fee(40_000_000, &p), Some(200_000));
+        assert_eq!(fee(10_000_000, &p), Some(100_000));
     }
 
     #[test]
-    fn rejects_amounts_below_the_minimum() {
+    fn charges_the_flat_floor_below_the_first_tier() {
         let p = pricing(20_000);
-        assert_eq!(fee(19_999_999, &p), None);
-        assert_eq!(fee(20_000_000, &p), Some(100_000));
+        assert_eq!(fee(99_999, &p), None);
+        assert_eq!(fee(100_000, &p), Some(100_000));
+        assert_eq!(fee(19_999_999, &p), Some(100_000));
+    }
+
+    #[test]
+    fn is_continuous_at_both_breakpoints() {
+        let p = pricing(20_000);
+        assert_eq!(fee(p.tier1_threshold - 1, &p), fee(p.tier1_threshold, &p));
+        assert_eq!(fee(p.tier2_threshold, &p), Some(200_000));
+        assert_eq!(fee(p.tier2_threshold + 1, &p), Some(200_001));
     }
 
     #[test]
     fn rounds_the_share_up() {
-        assert_eq!(fee(100_000_001, &pricing(20_000)), Some(500_001));
+        assert_eq!(fee(20_000_001, &pricing(20_000)), Some(100_001));
+        assert_eq!(fee(40_000_001, &pricing(20_000)), Some(200_001));
     }
 
     #[test]
     fn charges_the_floor_when_it_exceeds_the_share() {
-        // A saturated minimum admits u64::MAX, whose 0.5% share is below a floor of u64::MAX / 2.
+        // A saturated tier admits u64::MAX, whose 0.5% share is below a floor of u64::MAX / 2.
         let p = pricing(u64::MAX / 10);
-        assert_eq!(p.min_amount, u64::MAX);
+        assert_eq!(p.tier1_threshold, u64::MAX);
         assert_eq!(fee(u64::MAX, &p), Some(p.fee_floor));
         assert!(p.fee_floor > u64::MAX / 200 + 1);
     }
@@ -437,10 +470,24 @@ mod tests {
         let p = Pricing {
             total_cost: 0,
             fee_floor: 1_001,
-            min_amount: 0,
+            tier1_threshold: u64::MAX,
+            tier2_threshold: u64::MAX,
         };
         assert_eq!(fee(1_000, &p), None);
         assert_eq!(fee(1_001, &p), Some(1_001));
+    }
+
+    #[test]
+    fn accepts_an_amount_below_the_old_minimum() {
+        let p = pricing(20_000);
+        assert!(p.tier1_threshold > 10_000_000);
+        assert_eq!(fee(10_000_000, &p), Some(p.fee_floor));
+    }
+
+    #[test]
+    fn a_zero_cost_can_charge_the_whole_amount() {
+        let p = pricing(0);
+        assert_eq!(fee(1, &p), Some(1));
     }
 
     #[test]
@@ -493,7 +540,8 @@ mod tests {
             Pricing {
                 total_cost: u64::MAX,
                 fee_floor: u64::MAX,
-                min_amount: u64::MAX,
+                tier1_threshold: u64::MAX,
+                tier2_threshold: u64::MAX,
             }
         );
         assert_eq!(fee(u64::MAX, &p), Some(u64::MAX));
@@ -949,25 +997,66 @@ mod tests {
         #[test]
         fn fee_meets_the_floor_and_leaves_the_net(
             cost in small_or_any_u64(),
-            above_min in small_or_any_u64(),
+            extra in small_or_any_u64(),
         ) {
             let p = pricing(cost);
-            let amount = p.min_amount.saturating_add(above_min);
-            let fee = fee(amount, &p).expect("an amount at the minimum pays a fee");
+            let amount = p.fee_floor.saturating_add(extra);
+            let Some(fee) = fee(amount, &p) else {
+                prop_assert!(p.fee_floor > amount);
+                return Ok(());
+            };
             prop_assert!(fee >= p.fee_floor);
-            prop_assert!(u128::from(fee) * 1_000 >= u128::from(amount) * 5);
+            prop_assert!(fee <= amount);
             let net = amount.checked_sub(fee).expect("the fee is within the amount");
             prop_assert_eq!(net + fee, amount);
         }
 
         #[test]
-        fn amounts_below_the_minimum_pay_nothing(
+        fn accepted_fees_are_strictly_below_the_amount_when_net_is_positive(
+            cost in 1..=u64::MAX / 10,
+            extra in 1..=1_000_000_000u64,
+        ) {
+            let p = pricing(cost);
+            let amount = p.fee_floor.saturating_add(extra);
+            let fee = fee(amount, &p).expect("an amount above the floor pays a fee");
+            prop_assert!(fee < amount);
+        }
+
+        #[test]
+        fn amounts_below_the_floor_pay_nothing(
             cost in small_or_any_u64(),
             below in 1..=u64::MAX,
         ) {
             let p = pricing(cost);
-            prop_assume!(p.min_amount > 0);
-            prop_assert_eq!(fee(p.min_amount.saturating_sub(below), &p), None);
+            prop_assume!(p.fee_floor > 0);
+            prop_assert_eq!(fee(p.fee_floor.saturating_sub(below), &p), None);
+        }
+
+        #[test]
+        fn amounts_below_the_old_minimum_can_still_pay(
+            cost in 1..=1_000_000u64,
+        ) {
+            let p = pricing(cost);
+            prop_assume!(p.fee_floor < p.tier1_threshold);
+            let amount = p.tier1_threshold - 1;
+            prop_assert_eq!(fee(amount, &p), Some(p.fee_floor));
+        }
+
+        #[test]
+        fn fee_is_continuous_at_the_breakpoints(
+            cost in 1..=u64::MAX / 2_000,
+        ) {
+            let p = pricing(cost);
+            prop_assert_eq!(fee(p.tier1_threshold - 1, &p), fee(p.tier1_threshold, &p));
+            prop_assert_eq!(fee(p.tier1_threshold, &p), Some(p.fee_floor));
+            prop_assert_eq!(
+                fee(p.tier2_threshold, &p),
+                Some(p.fee_floor.saturating_mul(2))
+            );
+            prop_assert_eq!(
+                fee(p.tier2_threshold + 1, &p),
+                Some(p.fee_floor.saturating_mul(2).saturating_add(1))
+            );
         }
 
         #[test]
@@ -977,11 +1066,24 @@ mod tests {
             b in small_or_any_u64(),
         ) {
             let p = pricing(cost);
-            let (low, high) = (
-                p.min_amount.saturating_add(a.min(b)),
-                p.min_amount.saturating_add(a.max(b)),
-            );
-            prop_assert!(fee(low, &p) <= fee(high, &p));
+            let (low, high) = (a.min(b), a.max(b));
+            match (fee(low, &p), fee(high, &p)) {
+                (Some(low_fee), Some(high_fee)) => prop_assert!(low_fee <= high_fee),
+                (Some(_), None) => prop_assert!(false, "a larger amount dropped a payable fee"),
+                (None, _) => {}
+            }
+        }
+
+        #[test]
+        fn accepted_margin_is_at_least_eighty_percent(
+            cost in small_or_any_u64(),
+            amount in small_or_any_u64(),
+        ) {
+            let p = pricing(cost);
+            if let Some(fee) = fee(amount, &p) {
+                prop_assert!(fee >= p.fee_floor);
+                prop_assert!(fee >= cost.saturating_mul(5) || p.fee_floor == u64::MAX);
+            }
         }
 
         #[test]

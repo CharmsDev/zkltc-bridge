@@ -32,7 +32,7 @@ One zkLTC unit is one litoshi. All amounts in this document are litoshis.
 The inspected repositories do not define a user flow, so this design defines these four steps.
 
 1. Choose a direction and enter the destination address. LTC to zkLTC takes an Ethereum address. zkLTC to LTC takes a Litecoin address.
-2. Get a quote and a deposit address. The quote shows the fee rule and the minimum amount at the current fee inputs, and when to ask again.
+2. Get a quote and a deposit address. The quote shows the fee tiers at the current fee inputs, and when to ask again.
 3. Send LTC, or send zkLTC with an ERC-20 `transfer`, to the deposit address from any wallet.
 4. Track the status until the bridge delivers zkLTC or LTC to the destination.
 
@@ -108,7 +108,7 @@ struct Withdrawal { to: LtcScript }                               // the cold sc
 
 struct EthTxRef { order: OrderId, call: Vec<u8>, gas_limit: u64, variants: Vec<EthVariant>, cancels: Vec<EthVariant> } // keyed by nonce
 struct EthVariant { fees: EthFees, digest: [u8; 32], raw: Option<Vec<u8>>, signed_at: u64 }
-struct Quote { inputs: FeeInputs, pricing: Pricing, expires_at: u64 } // Pricing { total_cost, fee_floor, min_amount }, never stored
+struct Quote { inputs: FeeInputs, pricing: Pricing, expires_at: u64 } // Pricing { total_cost, fee_floor, tier1_threshold, tier2_threshold }, never stored
 struct Controls { relayers: Vec<Principal>, cold: Option<LtcScript>, root_key: Option<RootKey> }
 struct RootKey { public_key: PublicKey, chain_code: [u8; 32] }   // the threshold key at the empty path
 struct Implementation { address: EthAddress, eth_verifier_pubkey: [u8; 32] } // the config's one controller-set value
@@ -216,7 +216,7 @@ The relayer is untrusted for custody. Each relayer input is either evidence that
 1. **Destination binding.** A route's funds go only to that route's destination. That means the claim output owner for LTC to zkLTC and the payout `scriptPubKey` for zkLTC to LTC. No method, including a controller method, redirects them.
 2. **Finality first.** The canister credits a Litecoin deposit only after `finality_litecoin` certifies it. It credits an Ethereum deposit only after it checks a proof of the deposit's `head` record against a finalized state root. It signs a lock only after it proves that the placeholder exists, a claim only after `finality_litecoin` certified the lock, and an unlock only after `scrolls_ethereum` certified the beam-out. Neither a relayer claim nor an RPC answer counts as evidence.
 3. **Exact amounts.** For LTC to zkLTC, minted zkLTC and scroll litoshis both equal `net`. For zkLTC to LTC, burned zkLTC equals `gross` and the payout equals `net`. The canister takes every input amount from the raw creating transaction and checks that its hash equals the outpoint's txid. It never takes an amount from the relayer.
-4. **Fee bounds.** `fee >= fee_floor` and `gross >= min_amount`. A Litecoin transaction's miner fee is at most `min(fee_remaining, ceil(vsize * ltc_feerate))`. `fee_remaining` is the order's fee minus the network fees already authorized for it. `vsize` is the canister's upper bound on the signed transaction's virtual size. `ltc_feerate` is the clamped fee input. The treasury output is exact: `fee - dust - miner_fee` in a lock and `anchor_value + fee - miner_fee` in an unlock, so the miner fee never draws on the anchor. The transaction has no outputs besides the ones its flow names. An Ethereum transaction's `max_fee_per_gas` and `gas_limit` are at most the clamped fee inputs, and a same-nonce replacement counts once. A cleared nonce keeps its gas, so an order's Ethereum gas never passes its fee.
+4. **Fee bounds.** `fee >= fee_floor` and `fee <= gross`. A Litecoin transaction's miner fee is at most `min(fee_remaining, ceil(vsize * ltc_feerate))`. `fee_remaining` is the order's fee minus the network fees already authorized for it. `vsize` is the canister's upper bound on the signed transaction's virtual size. `ltc_feerate` is the clamped fee input. The treasury output is exact: `fee - dust - miner_fee` in a lock and `anchor_value + fee - miner_fee` in an unlock, so the miner fee never draws on the anchor. The transaction has no outputs besides the ones its flow names. An Ethereum transaction's `max_fee_per_gas` and `gas_limit` are at most the clamped fee inputs, and a same-nonce replacement counts once. A cleared nonce keeps its gas, so an order's Ethereum gas never passes its fee.
 5. **No replay or double spend.** Each order reserves its canister-owned inputs, including the beam anchor, and every variant the canister signs for that order spends those same inputs. Only scroll inputs may change between variants, when another redemption spends a scroll first. Each placeholder salt comes from the order id, and the Charms contract rejects a reused anchor with `AnchorUsed`. A `Spend(txId)` signature binds one `ethTxId`, which commits to the chain id and the proxy.
 6. **Fixed transaction shapes.** The canister signs six shapes only: the Litecoin lock, the Litecoin unlock, the placeholder, the claim, the beam-out, and the gas wallet cancel. A controller can also withdraw treasury LTC to a configured cold address. Gas wallet transactions call `transact` on the proxy with `value = 0` and the pinned chain id. The one exception is the cancel, a 0-value transfer to the gas wallet itself with empty data and 21,000 gas, signed only for a nonce stuck past its timeout.
 7. **Valid spells.** The canister verifies the v16 Falcon-1024 proof of every Litecoin spell it co-signs, with the pinned spell vk and Falcon public key. The spell's apps are exactly the pinned zkLTC `t` and `s` pair. Every scroll output is in `tx.scrolls` and not in `beamed_outs`. In a lock, `beamed_outs` names only the order's placeholder. A claim signs only with a proof whose BIP-340 and Falcon-1024 parts verify under the pinned keys.
@@ -231,20 +231,24 @@ The relayer is untrusted for custody. Each relayer input is either evidence that
 The user pays one fee, taken from the bridged amount. The fee covers the Litecoin transaction fees, the Ethereum gas, and teeVM proving and signing for the order.
 
 ```text
-total_cost  = ltc_fees + eth_gas + proving       (litoshis, for one order)
-fee_floor   = 5 * total_cost                      (cost is 20% of the floor: 80% gross margin)
-min_amount  = fee_floor / 0.005 = 1000 * total_cost
-fee(amount) = max(fee_floor, ceil(amount * 5 / 1000))   for amount >= min_amount
-net         = amount - fee
+total_cost       = ltc_fees + eth_gas + proving       (litoshis, for one order)
+fee_floor        = 5 * total_cost                      (cost is 20% of the floor: 80% gross margin)
+tier1_threshold  = 1000 * total_cost
+tier2_threshold  = 2000 * total_cost
+fee(amount)      = fee_floor                                          if amount < tier1_threshold
+                 = ceil(amount * 5 / 1000)                            if tier1_threshold <= amount <= tier2_threshold
+                 = 2 * fee_floor + ceil((amount - tier2_threshold) * 25 / 10000)  if amount > tier2_threshold
+net              = amount - fee
 ```
 
 - `ltc_fees` is the miner fee of the bridge's Litecoin transaction for the order, plus the dust the lock leaves on the beamed output. It grows with the number of inputs, so the canister computes it for the inputs an order selects.
 - `eth_gas` is the gas of the order's Ethereum transactions times `max_fee_per_gas`, converted at the LTC/ETH rate. LTC to zkLTC pays for the placeholder and the claim. zkLTC to LTC pays for the beam-out.
 - `proving` is the teeVM charge for the order's runs, plus the cycles the canister spends on threshold signatures and finality certificates (`certify_final` charges 5,000,000,000 cycles).
-- Above the minimum, `amount * 0.005 >= fee_floor`, so the fee is 0.5% of the amount. The `max` keeps `fee >= fee_floor` under rounding.
-- The math is integer math in `u128` with ceiling division.
+- There is no minimum amount. An order opens when `amount` pays the fee and `net` reaches the dust of the output that pays it.
+- The schedule is continuous at both breakpoints and non-decreasing in `amount`. Every accepted fee is at least `fee_floor`, so the gross margin stays at least 80%.
+- The math is integer math in `u128` with ceiling division and saturating products.
 
-An example with assumed inputs: if `total_cost` is 20,000 litoshis, then `fee_floor` is 100,000 litoshis and `min_amount` is 20,000,000 litoshis (0.2 LTC). A 1 LTC deposit pays 500,000 litoshis and receives 99,500,000.
+An example with assumed inputs: if `total_cost` is 20,000 litoshis, then `fee_floor` is 100,000 litoshis, `tier1_threshold` is 20,000,000 litoshis (0.2 LTC), and `tier2_threshold` is 40,000,000 litoshis (0.4 LTC). A 1 LTC deposit is above the second breakpoint, pays 350,000 litoshis, and receives 99,650,000.
 
 A quote shows what one deposit pays at the current fee inputs, and `expires_at` says when to ask again. It binds nothing. An order uses the inputs current when it opens, so inputs posted after a quote change what the deposit pays. A route stores no quote, which keeps `open_route` free of writes. The relayer posts fee inputs. The canister clamps each input to controller-set bounds and rejects stale inputs. It refuses bounds whose minimum Litecoin fee rate, `max_fee_per_gas`, or LTC/ETH rate is zero, and gas limits of zero, because a zero would price a network fee at nothing. If gas rises above an order's budget, the order waits without taking a gas wallet nonce.
 
@@ -253,18 +257,18 @@ A quote shows what one deposit pays at the current fee inputs, and `expires_at` 
 An order spends at most 32 deposits. That cap keeps a beam-out under the `MAX_ITEMS = 64` input limit in `CharmsApply._checkShape`, with room for gas, and keeps a lock far below Litecoin's 100 kvB standard transaction size.
 
 - The canister indexes a route's held deposits largest first and reads only the first 32, so dust sent to a deposit address cannot raise the cost of crediting or opening. It skips any Litecoin output worth no more than the fee to spend it, `68 vB * ltc_feerate`. A skipped output stays at the address. Skipped outputs are the smallest, so the first 32 hold every deposit a full read would select.
-- `total_cost`, `fee_floor`, and `min_amount` depend on the input count. The canister opens an order with the longest largest-first prefix, up to 32 deposits, whose sum reaches `min_amount` for that prefix's input count. A quote shows `min_amount` for one deposit.
-- The order's `net` must also reach the dust limit of the output that pays it: the lock's P2TR scroll (3,300 litoshis) or the unlock's payout to the destination script. The lock and unlock checks refuse a dust scroll or payout too.
+- `total_cost`, `fee_floor`, and the two thresholds depend on the input count. The canister opens an order with the longest largest-first prefix, up to 32 deposits, whose sum pays that prefix's fee and leaves at least the dust of the output that pays `net`. A quote shows the tiers for one deposit.
+- The dust limit is the lock's P2TR scroll (3,300 litoshis) or the unlock's payout to the destination script. The lock and unlock checks refuse a dust scroll or payout too.
 - Deposits outside the order stay held for a later order.
 
-So spam deposits cannot raise a route's minimum or push an order past a size limit. The largest deposits fill an order first, and a smaller deposit joins only if the order still meets its own minimum.
+So spam deposits cannot raise a route's fee past its gross or push an order past a size limit. The largest deposits fill an order first, and a smaller deposit joins only if the longer prefix still pays its own fee and clears dust.
 
-## Under-minimum deposits
+## Held deposits
 
-The canister holds a deposit below the minimum. It never refunds one automatically, and it never burns one.
+The canister holds a deposit that cannot yet fill a valid order. It never refunds one automatically, and it never burns one.
 
 - A credited deposit stays `Held` on its route until an order selects it.
-- The canister runs order selection again when a deposit is credited and when the fee inputs change, because the minimum can fall and a skipped output can become worth spending.
+- The canister runs order selection again when a deposit is credited and when the fee inputs change, because the fee can fall and a skipped output can become worth spending.
 - The UI shows the held balance and the amount still needed.
 - The canister spends a held deposit only in an order for its own route.
 - A refund needs proof that the requester controls the destination, because the sender of a Litecoin transaction or an ERC-20 transfer can be an exchange or a contract. A refund path that requires a signature from the destination key is a follow-up.

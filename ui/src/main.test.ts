@@ -18,7 +18,14 @@ const route = (destination: string): Route => ({
   id: new Uint8Array(32).fill(1),
   destination,
   depositAddress: DEPOSIT,
-  quote: { minAmount: 1_000_000n, feeFloor: 10_000n, expiresAt: Date.now() + 20_000 },
+  quote: {
+    totalCost: 2_000n,
+    feeFloor: 10_000n,
+    tier1Threshold: 2_000_000n,
+    tier2Threshold: 4_000_000n,
+    minNet: 3_300n,
+    expiresAt: Date.now() + 20_000,
+  },
 });
 
 let failedOpens = 0;
