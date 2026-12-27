@@ -8,6 +8,16 @@ command = "cargo install -q --locked --version '=0.9.0' worker-build && worker-b
 [triggers]
 crons = ["*/1 * * * *"]
 
+# Charms proving runs in the Worker. Cron invocations may use up to five minutes of CPU on
+# Workers Paid; the 30 second default is too short for a spell.
+[limits]
+cpu_ms = 300_000
+
+# Destination hints from POST /destinations, kept until the route's first credit. Deploy
+# creates the namespace on first use.
+[[kv_namespaces]]
+binding = "HINTS"
+
 [observability]
 enabled = true
 
@@ -15,6 +25,24 @@ enabled = true
 enabled = true
 head_sampling_rate = 1
 
+# Secrets, set with `wrangler secret put`:
+# - RELAYER_IDENTITY: hex Ed25519 seed of the relayer's ICP identity. GET /health shows its
+#   principal, which the bridge's controller allow-lists.
+# - ETHEREUM_RPC_URL: an execution node with eth_getProof and eth_getLogs, key included.
+# - BEACON_API_URL: a consensus node serving the light client API.
+#
+# Optional vars, with their defaults:
+# - IC_URL = "https://icp-api.io", IC_ROOT_KEY = mainnet's (hex DER, for a local replica)
+# - LITECOIN_ESPLORA_URL = "https://litecoinspace.org/api"
+# - PRICE_API_URL = "https://api.coinbase.com"
+# - TEEVM_LEDGER_ID = "thdmq-qqaaa-aaaay-aae4a-cai"
+# - CHARMS_BLOBS_CANISTER_ID = "jknlo-iqaaa-aaaak-qzqgq-cai"
+# - CYCLES_WALLET_ID: the wallet that pays charms_blobs; required with ZKLTC_APP_WASM_URL
+# - BLOBS_CYCLES = "20_000_000_000", the most cycles one blob put attaches
+# - ZKLTC_APP_WASM_URL: the zkLTC app's wasm; unset, the relayer proves nothing
+# - CHARMS_V16_PINS: JSON pins overriding the compiled Charms pins
+# - PROVING_FEE = "0", the proving fee input in litoshis per order
+# - MAX_SUBREQUESTS = "9_000"
 [vars]
 # Bridge canister principal. Leave empty to disable the relayer.
 BRIDGE_CANISTER_ID = ""
