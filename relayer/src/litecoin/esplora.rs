@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::{Broadcast, Litecoin, ScriptUtxo, TxStatus, display_hex};
 use crate::{
     bridge::types::{FinalityProof, LtcOutPoint},
-    http::{Http, Request, Response, success},
+    http::{Http, Request, Response, host, success},
 };
 
 /// Substrings of node errors that mean the transaction is already in the mempool or a block.
@@ -44,7 +44,7 @@ impl<H: Http> Esplora<H> {
         self.http
             .send(Request::get(&url))
             .await
-            .with_context(|| format!("GET {url}"))
+            .with_context(|| format!("GET {}", host(&url)))
     }
 
     async fn get_ok(&self, path: &str) -> anyhow::Result<Vec<u8>> {
@@ -168,7 +168,7 @@ impl<H: Http> Litecoin for Esplora<H> {
             .http
             .send(request)
             .await
-            .with_context(|| format!("POST {url}"))?;
+            .with_context(|| format!("POST {}", host(&url)))?;
         broadcast_outcome(response)
     }
 
@@ -315,7 +315,7 @@ mod tests {
     use super::*;
     use crate::{
         fake_http::{FakeHttp, get_routes, reply},
-        http::Method,
+        http::{HttpError, Method},
     };
 
     const BASE: &str = "https://litecoinspace.org/api";
@@ -703,6 +703,19 @@ mod tests {
         let http = FakeHttp::new(|_: &Request| Err(crate::http::HttpError("reset".to_string())));
         let esplora = Esplora::new(&http, BASE);
         assert!(block_on(esplora.broadcast(&[1, 2, 3])).is_err());
+    }
+
+    #[test]
+    fn transport_errors_name_the_host_not_the_url() {
+        let http = FakeHttp::new(|_: &Request| Err(HttpError("reset".to_string())));
+        let esplora = Esplora::new(&http, "https://esplora.example/v1/secret-key");
+        let err = format!("{:#}", block_on(esplora.feerate_kvb(1)).unwrap_err());
+        assert!(err.contains("esplora.example"), "{err}");
+        assert!(!err.contains("secret-key"), "{err}");
+        assert!(!err.contains("/v1/"), "{err}");
+        let err = format!("{:#}", block_on(esplora.broadcast(&[1, 2, 3])).unwrap_err());
+        assert!(err.contains("esplora.example"), "{err}");
+        assert!(!err.contains("secret-key"), "{err}");
     }
 
     const FEE_ESTIMATES: &str = r#"{"1":87.882,"2":87.882,"3":87.882,"4":64.336,"5":43.128,

@@ -1,8 +1,70 @@
 //! The relayer's outbound HTTP seam.
 
-use std::{cell::Cell, fmt, future::Future};
+use std::{cell::Cell, fmt, future::Future, pin::pin};
+
+use futures::{Stream, TryStreamExt as _};
 
 pub use fetch::FetchHttp;
+
+/// The largest outbound response body, in bytes.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Host of `url`, without userinfo, path, query, or fragment.
+pub fn host(url: &str) -> &str {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority)
+}
+
+/// `text` with every `http(s)` URL replaced by its host, so path and query secrets stay out of
+/// logs.
+pub fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = next_url(rest) {
+        out.push_str(&rest[..at]);
+        let url = &rest[at..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | '>' | '<'))
+            .unwrap_or(url.len());
+        out.push_str(host(&url[..end]));
+        rest = &url[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn next_url(text: &str) -> Option<usize> {
+    match (text.find("https://"), text.find("http://")) {
+        (Some(https), Some(http)) => Some(https.min(http)),
+        (Some(https), None) => Some(https),
+        (None, Some(http)) => Some(http),
+        (None, None) => None,
+    }
+}
+
+/// The body whose chunks `chunks` yields, or `Err` as soon as more than `max` bytes arrive,
+/// without reading the rest.
+pub async fn read_capped<E>(
+    chunks: impl Stream<Item = Result<Vec<u8>, E>>,
+    max: usize,
+) -> Result<Result<Vec<u8>, HttpError>, E> {
+    let mut chunks = pin!(chunks);
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.try_next().await? {
+        if body.len() + chunk.len() > max {
+            return Ok(Err(HttpError(format!("response body is over {max} bytes"))));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Ok(body))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -130,7 +192,9 @@ impl<H: Http> Http for Budget<H> {
 mod fetch {
     use worker::{Fetch, Headers, RequestInit, js_sys::Uint8Array};
 
-    use super::{Http, HttpError, Method, Request, Response};
+    use super::{
+        Http, HttpError, MAX_RESPONSE_BYTES, Method, Request, Response, read_capped, redact_urls,
+    };
 
     /// [`Http`] over the Workers `fetch` API.
     pub struct FetchHttp;
@@ -152,21 +216,54 @@ mod fetch {
             }
             let fetch = worker::Request::new_with_init(&request.url, &init).map_err(error)?;
             let mut response = Fetch::Request(fetch).send().await.map_err(error)?;
+            if let Some(length) = content_length(&response)?
+                && length > MAX_RESPONSE_BYTES
+            {
+                return Err(too_large());
+            }
+            let body = match response.stream() {
+                Ok(stream) => match read_capped(stream, MAX_RESPONSE_BYTES).await {
+                    Ok(Ok(body)) => body,
+                    Ok(Err(err)) => return Err(err),
+                    Err(err) => return Err(error(err)),
+                },
+                Err(_) => {
+                    let body = response.bytes().await.map_err(error)?;
+                    if body.len() > MAX_RESPONSE_BYTES {
+                        return Err(too_large());
+                    }
+                    body
+                }
+            };
             Ok(Response {
                 status: response.status_code(),
-                body: response.bytes().await.map_err(error)?,
+                body,
             })
         }
     }
 
+    fn content_length(response: &worker::Response) -> Result<Option<usize>, HttpError> {
+        Ok(response
+            .headers()
+            .get("Content-Length")
+            .map_err(error)?
+            .and_then(|length| length.parse().ok()))
+    }
+
+    fn too_large() -> HttpError {
+        HttpError(format!("response body is over {MAX_RESPONSE_BYTES} bytes"))
+    }
+
     fn error(err: worker::Error) -> HttpError {
-        HttpError(err.to_string())
+        HttpError(redact_urls(&err.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use futures::executor::block_on;
+    use std::cell::Cell;
+
+    use futures::{StreamExt as _, executor::block_on, stream};
 
     use super::*;
 
@@ -218,5 +315,50 @@ mod tests {
         litecoin.get().unwrap();
         assert!(ic.get().is_err());
         assert_eq!(node.sent.get(), 3);
+    }
+
+    #[test]
+    fn host_drops_userinfo_path_and_query() {
+        assert_eq!(host("https://eth.example/v2/secret?key=abc"), "eth.example");
+        assert_eq!(
+            host("http://user:pass@rpc.example:8545/path"),
+            "rpc.example:8545"
+        );
+        assert_eq!(host("https://beacon.example"), "beacon.example");
+    }
+
+    #[test]
+    fn redact_urls_keeps_the_host_and_drops_secrets() {
+        let text = "fetch failed: https://eth.example/v2/secret-key?token=abc (reset)";
+        let redacted = redact_urls(text);
+        assert_eq!(redacted, "fetch failed: eth.example (reset)");
+        assert!(!redacted.contains("secret-key"));
+        assert!(!redacted.contains("token=abc"));
+    }
+
+    #[test]
+    fn read_capped_stops_once_the_body_passes_the_limit() {
+        let read = |chunks: Vec<Vec<u8>>, max: usize| {
+            block_on(read_capped(stream::iter(chunks).map(Ok::<_, ()>), max)).unwrap()
+        };
+        assert_eq!(
+            read(vec![b"ab".to_vec(), b"c".to_vec()], 3),
+            Ok(b"abc".to_vec())
+        );
+        assert_eq!(read(vec![], 3), Ok(Vec::new()));
+        assert_eq!(
+            read(vec![vec![b'q'; 3], vec![b'q']], 3),
+            Err(HttpError("response body is over 3 bytes".to_string()))
+        );
+
+        let pulled = Cell::new(0);
+        let endless = stream::repeat_with(|| {
+            pulled.set(pulled.get() + 1);
+            Ok::<_, ()>(vec![b'q'; 100])
+        });
+        assert!(block_on(read_capped(endless, 250)).unwrap().is_err());
+        assert_eq!(pulled.get(), 3);
+        let failing = stream::iter([Ok(b"{".to_vec()), Err("reset")]);
+        assert_eq!(block_on(read_capped(failing, 16)), Err("reset"));
     }
 }

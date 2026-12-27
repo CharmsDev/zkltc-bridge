@@ -5,7 +5,7 @@ use std::future::Future;
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 
-use crate::http::{Http, Request, success};
+use crate::http::{Http, Request, host, success};
 
 const LITOSHIS_PER_LTC: u64 = 100_000_000;
 
@@ -53,8 +53,8 @@ impl<H: Http> Prices for Coinbase<H> {
             .http
             .send(Request::get(&url))
             .await
-            .with_context(|| format!("GET {url}"))?;
-        let body = success(response, &format!("GET {url}"))?;
+            .with_context(|| format!("GET {}", host(&url)))?;
+        let body = success(response, &format!("GET {}", host(&url)))?;
         let rates: RatesJson = serde_json::from_slice(&body).context("exchange rates")?;
         ensure!(
             rates.data.currency == "ETH",
@@ -145,5 +145,15 @@ mod tests {
         let http = FakeHttp::new(|_: &Request| Err(HttpError("timeout".to_string())));
         let prices = Coinbase::new(&http, "https://api.coinbase.com");
         assert!(block_on(prices.litoshis_per_eth()).is_err());
+    }
+
+    #[test]
+    fn transport_errors_name_the_host_not_the_url() {
+        let http = FakeHttp::new(|_: &Request| Err(HttpError("timeout".to_string())));
+        let prices = Coinbase::new(&http, "https://api.coinbase.com/secret-key");
+        let err = format!("{:#}", block_on(prices.litoshis_per_eth()).unwrap_err());
+        assert!(err.contains("api.coinbase.com"), "{err}");
+        assert!(!err.contains("secret-key"), "{err}");
+        assert!(!err.contains("currency=ETH"), "{err}");
     }
 }
