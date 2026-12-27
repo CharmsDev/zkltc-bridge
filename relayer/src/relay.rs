@@ -28,6 +28,7 @@ use crate::{
     },
     litecoin::{Litecoin, esplora::Esplora},
     prover::{CharmsProver, ClaimPlan, Deployment, LockPlan, Prover, SpellTx, TeeVm, UnlockPlan},
+    unsigned::{KvUnsigned, Unsigned},
 };
 
 /// What one invocation did.
@@ -38,7 +39,7 @@ pub struct Invocation {
 }
 
 /// Runs one tick at `now_ns`, Unix nanoseconds, with every request going through `http` and
-/// destination hints in `kv`.
+/// destination hints and unsigned variants in `kv`.
 pub async fn invoke<H: Http>(
     live: &Live,
     http: H,
@@ -82,6 +83,7 @@ pub async fn invoke<H: Http>(
                 max_cycles: live.blobs_cycles,
             }),
         ),
+        unsigned: KvUnsigned::new(kv.clone(), &http),
         hints: KvHints::new(kv, &http),
     };
     let tick = TickConfig {
@@ -130,7 +132,7 @@ fn pins(overrides: Option<&str>) -> anyhow::Result<V16DeploymentPins> {
     }
 }
 
-struct Wired<C, L, E, B, P, R, S, K> {
+struct Wired<C, L, E, B, P, R, S, K, U> {
     bridge: BridgeClient<C>,
     litecoin: L,
     ethereum: E,
@@ -139,9 +141,10 @@ struct Wired<C, L, E, B, P, R, S, K> {
     prover: R,
     spells: S,
     hints: K,
+    unsigned: U,
 }
 
-impl<C, L, E, B, P, R, S, K> Ports for Wired<C, L, E, B, P, R, S, K>
+impl<C, L, E, B, P, R, S, K, U> Ports for Wired<C, L, E, B, P, R, S, K, U>
 where
     C: Canister,
     L: Litecoin,
@@ -151,6 +154,7 @@ where
     R: Prover,
     S: SpellStore,
     K: Hints,
+    U: Unsigned,
 {
     type Ic = C;
     type Litecoin = L;
@@ -160,6 +164,7 @@ where
     type Prover = R;
     type Spells = S;
     type Hints = K;
+    type Unsigned = U;
 
     fn bridge(&self) -> &BridgeClient<C> {
         &self.bridge
@@ -191,6 +196,10 @@ where
 
     fn hints(&self) -> &K {
         &self.hints
+    }
+
+    fn unsigned(&self) -> &U {
+        &self.unsigned
     }
 }
 

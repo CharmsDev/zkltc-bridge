@@ -1,6 +1,6 @@
 # zkLTC bridge relayer
 
-A Rust Cloudflare Worker that moves evidence and signed transactions between Litecoin, Ethereum, teeVM, and the `bridge` canister. It holds no keys that move funds and no bridge state beyond untrusted destination hints in Workers KV: every cron tick rebuilds its view from the canister and the chains, and the canister checks everything the relayer sends before it signs. Every canister method the relayer calls is idempotent, so two relayers can run at once.
+A Rust Cloudflare Worker that moves evidence and signed transactions between Litecoin, Ethereum, teeVM, and the `bridge` canister. It holds no keys that move funds, and its only state is two caches in Workers KV: untrusted destination hints, and the unsigned bytes of each Litecoin variant it builds. Every cron tick rebuilds its view from the canister and the chains, and the canister checks everything the relayer sends before it signs. Every canister method the relayer calls is idempotent, so two relayers can run at once.
 
 ## One tick
 
@@ -9,7 +9,7 @@ A Rust Cloudflare Worker that moves evidence and signed transactions between Lit
 1. Read the canister's config, controls, light client, fees, routes, orders, and treasury, and the Litecoin tip from `finality_litecoin`.
 2. Submit beacon light client updates, prove the proxy's implementation slot when the canister needs it, and post fee inputs when none are posted, the posted ones are past half their maximum age, or one has moved by 10%.
 3. Credit final deposits: Litecoin outputs at route and treasury addresses (Esplora), and zkLTC UTXOs at Ethereum deposit addresses (`utxosOf` at the light client's block, with `eth_getProof`). Open orders for held deposits that now reach the minimum.
-4. Drive every order one step: sign and broadcast placeholders, claims, and beam-outs; prove what landed with `prove_eth`; build, prove, and publish lock and unlock spells, get them signed, and broadcast them; submit finality proofs; certify beam-outs.
+4. Drive every order one step: sign and broadcast placeholders, claims, and beam-outs; prove what landed with `prove_eth`; build, prove, and publish lock and unlock spells, keep their unsigned bytes, get them signed, and broadcast them; finish signing a partly signed variant from its kept bytes; submit finality proofs; certify beam-outs.
 5. Walk the gas wallet's unconfirmed nonces: rebroadcast each one's newest transaction, sign a replacement once current fees outbid the stuck ones by the canister's margin, and cancel a nonce stuck for 30 minutes that cannot be replaced.
 6. Read the destination hints. Remove those of routes the canister now stores, then watch the next 1,000 deposit addresses of the rest and credit their final deposits with the hinted destination, which stores the route. Orders those credits open are driven next tick.
 
@@ -22,6 +22,8 @@ curl -X POST https://<worker host>/destinations -H 'Content-Type: application/js
   -d '{"Ethereum": "0x..."}'
 # {"deposit_address":"ltc1q...","destination":"0x..."}
 ```
+
+The same namespace keeps the unsigned bytes of each Litecoin variant the relayer builds, under `tx:<txid>`, for 30 days. The canister signs a variant's inputs in batches, so when a tick ends partway, the next tick sends the same bytes and the canister signs only what is missing.
 
 Spells are proven on teeVM with the `charms` library and the relayer's ICP identity, and published to `charms_blobs` through a cycles wallet. The zkLTC app's wasm is downloaded from `ZKLTC_APP_WASM_URL` only when a tick proves, and must hash to the bridge's `zkltc_vk`.
 

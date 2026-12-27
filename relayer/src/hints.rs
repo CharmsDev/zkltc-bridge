@@ -186,6 +186,7 @@ mod tests {
             Ports,
             fakes::{Fakes, TO_ETH, World},
         },
+        unsigned,
     };
 
     const DEST: &str = "0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
@@ -264,7 +265,8 @@ mod tests {
 
     #[test]
     fn foreign_keys_are_not_hints() {
-        for key in ["", "ltc", "ltc:zz", "eth:00", "eth:", "btc:00"] {
+        let unsigned = unsigned::key(&[0xab; 32]);
+        for key in ["", "ltc", "ltc:zz", "eth:00", "eth:", "btc:00", &unsigned] {
             assert_eq!(parse_key(key), None, "{key}");
         }
     }

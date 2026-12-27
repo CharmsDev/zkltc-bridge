@@ -33,6 +33,7 @@ use crate::{
     ic::{Canister, IcError},
     litecoin::{self, Litecoin, ScriptUtxo, TxStatus, display_hex},
     prover::{ClaimPlan, LockPlan, LtcTx as PrevTx, Prover, SpellTx, UnlockPlan},
+    unsigned::{Unsigned, UnsignedTx},
 };
 
 use super::{Ports, Report, TickConfig, tick};
@@ -103,7 +104,8 @@ pub struct Built {
 pub struct World {
     pub now: u64,
     /// Every effect, in order: bridge updates by method name, then chain, prover, and store
-    /// calls with a `ltc.`, `eth.`, `beacon.`, `prover.`, or `spells.` prefix.
+    /// calls with a `ltc.`, `eth.`, `beacon.`, `prover.`, `spells.`, `hints.`, or `unsigned.`
+    /// prefix.
     pub calls: Vec<String>,
     /// Calls the canister refuses for breaking one of its rules.
     pub violations: Vec<String>,
@@ -120,6 +122,8 @@ pub struct World {
     pub hints: BTreeMap<DepositAddress, String>,
     /// The error every hint store call fails with.
     pub hints_down: Option<String>,
+    /// The relayer's unsigned variants, by txid.
+    pub unsigned: BTreeMap<[u8; 32], UnsignedTx>,
     pub orders: BTreeMap<OrderId, OrderView>,
     pub treasury: Vec<TreasuryEntry>,
     pub held: BTreeMap<RouteId, Vec<HeldDeposit>>,
@@ -130,6 +134,9 @@ pub struct World {
     pub open_steps: VecDeque<Step>,
     /// Errors `sign_lock` and `sign_unlock` return, in turn, before they sign.
     pub sign_errors: VecDeque<BridgeError>,
+    /// `sign_lock` and `sign_unlock` calls, in turn, that record the variant, then fail with a
+    /// signer error before its last input is signed.
+    pub partial_signs: u32,
     /// The beam-out each `Unlock` order certified.
     pub beam_outs: BTreeMap<OrderId, [u8; 32]>,
 
@@ -261,6 +268,7 @@ impl World {
             unstored: Vec::new(),
             hints: BTreeMap::new(),
             hints_down: None,
+            unsigned: BTreeMap::new(),
             orders: BTreeMap::new(),
             treasury: Vec::new(),
             held: BTreeMap::new(),
@@ -269,6 +277,7 @@ impl World {
             next_order: 1,
             open_steps: VecDeque::new(),
             sign_errors: VecDeque::new(),
+            partial_signs: 0,
             beam_outs: BTreeMap::new(),
             ltc_tip: LTC_TIP,
             ltc: BTreeMap::new(),
@@ -1196,61 +1205,86 @@ impl World {
             return Err(self.violation("sign before the spell was published".to_string()));
         }
         let txid = txid_of(&tx);
-        if let Some(variant) = variants.iter().find(|variant| variant.txid == txid) {
-            return Ok(ByteBuf::from(variant.raw.clone().expect("signed")));
-        }
-        let mut signs = self.budget(id);
-        signs
-            .admit(self.now)
-            .map_err(|err| BridgeError::Waiting(err.to_string()))?;
-        let raises = |prev: &LtcSigned| {
-            u128::from(built.miner_fee) * u128::from(prev.vsize_bound)
-                > u128::from(prev.miner_fee) * u128::from(built.vsize)
-        };
-        let mut same = built.scrolls.clone();
-        same.sort();
-        let outbid = if unlock {
-            variants
+        if variants.iter().all(|variant| variant.txid != txid) {
+            let mut signs = self.budget(id);
+            signs
+                .admit(self.now)
+                .map_err(|err| BridgeError::Waiting(err.to_string()))?;
+            let raises = |prev: &LtcSigned| {
+                u128::from(built.miner_fee) * u128::from(prev.vsize_bound)
+                    > u128::from(prev.miner_fee) * u128::from(built.vsize)
+            };
+            let mut same = built.scrolls.clone();
+            same.sort();
+            let outbid = if unlock {
+                variants
+                    .iter()
+                    .filter(|prev| {
+                        let mut theirs = prev.scroll_inputs.clone();
+                        theirs.sort();
+                        theirs == same
+                    })
+                    .all(raises)
+            } else {
+                variants.last().is_none_or(raises)
+            };
+            if !outbid {
+                return Err(
+                    self.violation(format!("variant of order {id} does not raise the rate"))
+                );
+            }
+            let created: BTreeSet<[u8; 32]> = scroll_txs.iter().map(|raw| txid_of(raw)).collect();
+            if built
+                .scrolls
                 .iter()
-                .filter(|prev| {
-                    let mut theirs = prev.scroll_inputs.clone();
-                    theirs.sort();
-                    theirs == same
-                })
-                .all(raises)
-        } else {
-            variants.last().is_none_or(raises)
-        };
-        if !outbid {
-            return Err(self.violation(format!("variant of order {id} does not raise the rate")));
+                .any(|scroll| !created.contains(&scroll.txid))
+            {
+                return Err(self.violation("a scroll without its creating transaction".to_string()));
+            }
+            let mut step = order.step.clone();
+            let recorded = LtcSigned {
+                txid,
+                raw: None,
+                inputs: Vec::new(),
+                miner_fee: built.miner_fee,
+                vsize_bound: built.vsize,
+                scroll_inputs: built.scrolls,
+                signed_at: self.now,
+            };
+            match &mut step {
+                Step::ToEth(ToEthStep::Lock { variants, .. })
+                | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants.push(recorded),
+                _ => unreachable!("checked above"),
+            }
+            self.set_step(id, step);
+            signs.record(self.now);
+            self.set_budget(id, signs);
         }
-        let created: BTreeSet<[u8; 32]> = scroll_txs.iter().map(|raw| txid_of(raw)).collect();
-        if built
-            .scrolls
-            .iter()
-            .any(|scroll| !created.contains(&scroll.txid))
-        {
-            return Err(self.violation("a scroll without its creating transaction".to_string()));
+        if self.partial_signs > 0 {
+            self.partial_signs -= 1;
+            return Err(BridgeError::Call("a signer call timed out".to_string()));
         }
-        let mut step = order.step.clone();
-        let signed = LtcSigned {
-            txid,
-            raw: Some(tx.clone()),
-            inputs: Vec::new(),
-            miner_fee: built.miner_fee,
-            vsize_bound: built.vsize,
-            scroll_inputs: built.scrolls,
-            signed_at: self.now,
-        };
-        match &mut step {
+        let mut step = self.orders[&id].order.step.clone();
+        let raw = match &mut step {
             Step::ToEth(ToEthStep::Lock { variants, .. })
-            | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants.push(signed),
-            _ => unreachable!("checked above"),
-        }
+            | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants
+                .iter_mut()
+                .find(|variant| variant.txid == txid)
+                .expect("a recorded variant")
+                .raw
+                .get_or_insert(tx)
+                .clone(),
+            Step::ToEth(
+                ToEthStep::Placeholder { .. }
+                | ToEthStep::Claim { .. }
+                | ToEthStep::Delivered { .. },
+            )
+            | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => {
+                unreachable!("checked above")
+            }
+        };
         self.set_step(id, step);
-        signs.record(self.now);
-        self.set_budget(id, signs);
-        Ok(ByteBuf::from(tx))
+        Ok(ByteBuf::from(raw))
     }
 
     fn prove_ltc_final(
@@ -1350,6 +1384,7 @@ impl Ports for Fakes {
     type Prover = Fake;
     type Spells = Fake;
     type Hints = Fake;
+    type Unsigned = Fake;
 
     fn bridge(&self) -> &BridgeClient<Fake> {
         &self.bridge
@@ -1381,6 +1416,29 @@ impl Ports for Fakes {
 
     fn hints(&self) -> &Fake {
         &self.fake
+    }
+
+    fn unsigned(&self) -> &Fake {
+        &self.fake
+    }
+}
+
+impl Unsigned for Fake {
+    async fn get(&self, txid: &[u8; 32]) -> anyhow::Result<Option<UnsignedTx>> {
+        let mut world = self.0.borrow_mut();
+        world
+            .calls
+            .push(format!("unsigned.get {}", display_hex(txid)));
+        Ok(world.unsigned.get(txid).cloned())
+    }
+
+    async fn put(&self, txid: &[u8; 32], tx: &UnsignedTx) -> anyhow::Result<()> {
+        let mut world = self.0.borrow_mut();
+        world
+            .calls
+            .push(format!("unsigned.put {}", display_hex(txid)));
+        world.unsigned.insert(*txid, tx.clone());
+        Ok(())
     }
 }
 

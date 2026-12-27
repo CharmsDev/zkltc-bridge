@@ -1,6 +1,6 @@
 //! Cloudflare Worker that drives zkLTC bridge orders. The bridge canister is the source of
-//! truth; the relayer's only state is a destination hint per deposit address, in Workers KV,
-//! until the canister stores the route.
+//! truth; the relayer keeps only caches in Workers KV: a destination hint per deposit address
+//! until the canister stores the route, and the unsigned bytes of each Litecoin variant it builds.
 //!
 //! Exposes:
 //! - Cron Trigger (`#[event(scheduled)]`): runs one tick, which credits deposits, drives every
@@ -25,6 +25,7 @@ pub mod ic;
 pub mod litecoin;
 pub mod prover;
 pub mod relay;
+pub mod unsigned;
 
 use serde::Serialize;
 use worker::{
@@ -39,7 +40,7 @@ use crate::{
     ic::agent::principal_of,
 };
 
-/// The Workers KV namespace that holds destination hints.
+/// The Workers KV namespace that holds destination hints and unsigned variants.
 const HINTS: &str = "HINTS";
 
 #[derive(Serialize)]

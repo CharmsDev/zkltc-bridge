@@ -4,13 +4,15 @@
 use crate::{
     beacon::FinalityUpdate,
     bridge::types::{
-        BridgeError, DepositAddress, DepositId, EthFees, EthUtxoRef, HeldDeposit, LtcOutPoint,
-        LtcSigned, OrderId, RouteId, SignBudget, Step, ToEthStep, ToLtcStep, UtxoState,
+        BridgeError, DepositAddress, DepositId, EthFees, EthFinal, EthUtxoRef, HeldDeposit,
+        LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget, Step, ToEthStep, ToLtcStep,
+        UtxoState,
     },
     finality::FINAL_DEPTH,
+    litecoin::display_hex,
 };
 
-use super::{Action, Outcome, Plan, Report, Wait, fakes::*};
+use super::{Action, Outcome, Plan, Report, TickConfig, Wait, fakes::*};
 
 const PLACEHOLDER: [u8; 32] = [0xb0; 32];
 const DEPOSIT: u64 = 5_000_000;
@@ -72,6 +74,13 @@ fn plan_of(report: &Report, id: OrderId) -> Option<Plan> {
     })
 }
 
+fn outcome_of(report: &Report, id: OrderId) -> Option<Outcome> {
+    report.entries.iter().find_map(|entry| match &entry.action {
+        Action::Order { id: order, .. } if *order == id => Some(entry.outcome.clone()),
+        _ => None,
+    })
+}
+
 /// A world with a final Litecoin deposit and an order spending it at `step`.
 fn to_eth_order(step: Step) -> (World, OrderId) {
     let mut world = World::new();
@@ -95,6 +104,57 @@ fn lock_order() -> (World, OrderId) {
         proven_at: ETH_BLOCK,
         variants: Vec::new(),
     }))
+}
+
+/// An order at the unlock step, after its beam-out was certified, with an earlier lock's scroll
+/// to release it from.
+fn unlock_order() -> (World, OrderId) {
+    let mut world = World::new();
+    let earlier_lock = world.pay(
+        3,
+        &[
+            (treasury_script(), 2_940),
+            (scroll_script(), 6_000_000),
+            (treasury_script(), 100_000),
+        ],
+        Seen::Confirmed(LTC_TIP - 100),
+    );
+    world.add_treasury(
+        LtcOutPoint {
+            txid: earlier_lock,
+            vout: 2,
+        },
+        100_000,
+        UtxoState::Available,
+    );
+    let anchor = LtcOutPoint {
+        txid: world.pay(
+            4,
+            &[(treasury_script(), 50_000)],
+            Seen::Confirmed(LTC_TIP - 90),
+        ),
+        vout: 0,
+    };
+    let utxo = EthUtxoRef {
+        tx_id: [0xd1; 32],
+        index: 0,
+    };
+    let id = world.add_order(
+        TO_LTC,
+        &[(DepositId::Eth(utxo), DEPOSIT)],
+        Step::ToLtc(ToLtcStep::Unlock {
+            anchor,
+            beam: EthFinal {
+                signature: b"beam".to_vec(),
+            },
+            variants: Vec::new(),
+        }),
+    );
+    world.add_treasury(anchor, 50_000, UtxoState::Reserved(id));
+    world
+        .beam_outs
+        .insert(id, beam_out_tx_id(&[(utxo, DEPOSIT)], &anchor));
+    (world, id)
 }
 
 /// An order whose placeholder holds nonce 0, signed `age` seconds ago at `fees`.
@@ -528,6 +588,85 @@ fn retries_a_busy_sign_lock_with_the_same_transaction() {
     assert_eq!(calls(&fakes, "sign_lock").len(), 2);
     assert_eq!(calls(&fakes, "prover.lock").len(), 1);
     assert_eq!(variants(&fakes, id).len(), 1);
+}
+
+/// A tick whose every `sign_lock` or `sign_unlock` call left the new variant partly signed.
+fn tick_leaving_a_partial_variant(fakes: &Fakes, id: OrderId) -> [u8; 32] {
+    fakes.world.borrow_mut().partial_signs = TickConfig::default().sign_attempts;
+    let report = fakes.tick();
+    assert!(
+        matches!(outcome_of(&report, id), Some(Outcome::Failed(_))),
+        "{report:#?}"
+    );
+    let partial = variants(fakes, id);
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].raw, None);
+    assert!(calls(fakes, "ltc.broadcast").is_empty());
+    partial[0].txid
+}
+
+#[test]
+fn finishes_a_partly_signed_lock_at_unchanged_fees() {
+    let (world, id) = lock_order();
+    let fakes = Fakes::new(world);
+    let txid = tick_leaving_a_partial_variant(&fakes, id);
+    assert_eq!(calls(&fakes, "sign_lock").len(), 3);
+
+    let report = run(&fakes);
+    assert_eq!(plan_of(&report, id), Some(Plan::FinishVariant { txid }));
+    assert_eq!(calls(&fakes, "sign_lock").len(), 4);
+    assert_eq!(calls(&fakes, "prover.lock").len(), 1);
+    assert_eq!(
+        calls(&fakes, "ltc.broadcast"),
+        [format!("ltc.broadcast {}", display_hex(&txid))]
+    );
+    assert!(variants(&fakes, id)[0].raw.is_some());
+    assert_eq!(fakes.world.borrow().ltc[&txid].seen, Seen::Mempool);
+}
+
+#[test]
+fn finishes_a_partly_signed_unlock_at_unchanged_fees() {
+    let (world, id) = unlock_order();
+    let fakes = Fakes::new(world);
+    let txid = tick_leaving_a_partial_variant(&fakes, id);
+    assert_eq!(calls(&fakes, "sign_unlock").len(), 3);
+
+    let report = run(&fakes);
+    assert_eq!(plan_of(&report, id), Some(Plan::FinishVariant { txid }));
+    assert_eq!(calls(&fakes, "sign_unlock").len(), 4);
+    assert_eq!(calls(&fakes, "prover.unlock").len(), 1);
+    assert_eq!(fakes.world.borrow().ltc[&txid].seen, Seen::Mempool);
+}
+
+#[test]
+fn a_partly_signed_variant_whose_bytes_were_lost_waits_for_the_budget() {
+    let (world, id) = lock_order();
+    let fakes = Fakes::new(world);
+    let txid = tick_leaving_a_partial_variant(&fakes, id);
+    fakes.world.borrow_mut().unsigned.clear();
+
+    let report = run(&fakes);
+    assert_eq!(plan_of(&report, id), Some(Plan::FinishVariant { txid }));
+    let outcome = outcome_of(&report, id);
+    assert!(
+        matches!(&outcome, Some(Outcome::Idle(text)) if text.contains("not kept")),
+        "{outcome:?}"
+    );
+    assert_eq!(calls(&fakes, "sign_lock").len(), 3);
+    assert_eq!(calls(&fakes, "prover.lock").len(), 1);
+
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.ltc_feerate *= 2;
+        world.now += 700;
+    }
+    run(&fakes);
+    let signed = variants(&fakes, id);
+    assert_eq!(signed.len(), 2);
+    assert_eq!(
+        fakes.world.borrow().ltc[&signed[1].txid].seen,
+        Seen::Mempool
+    );
 }
 
 #[test]

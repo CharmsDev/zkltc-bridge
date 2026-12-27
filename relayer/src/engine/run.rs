@@ -25,6 +25,7 @@ use crate::{
     ic::IcError,
     litecoin::{self, Litecoin, ScriptUtxo, TxStatus, display_hex},
     prover::{ClaimPlan, EthRecord, LockPlan, LtcTx, Prover, Scroll, UnlockPlan},
+    unsigned::{Unsigned, UnsignedTx},
 };
 
 use super::{
@@ -930,6 +931,23 @@ impl<'a, P: Ports> Run<'a, P> {
                     }
                 }
             }
+            Plan::FinishVariant { txid } => match self.ports.unsigned().get(txid).await? {
+                Some(unsigned) => {
+                    let raw = self.sign_ltc(id, &order.order.step, &unsigned).await?;
+                    let sent = self.broadcast_ltc(&raw).await?;
+                    Ok(format!("finished signing; {sent}"))
+                }
+                None => match rules::sign_due(&order.order.signs, self.now) {
+                    Ok(()) => {
+                        let replaced = self.new_variant(id, order, view, drive).await?;
+                        Ok(format!("the unsigned variant was not kept; {replaced}"))
+                    }
+                    Err(wait) => Err(Stop::Idle(format!(
+                        "the unsigned variant was not kept, and {}",
+                        Wait::SignBudget(wait)
+                    ))),
+                },
+            },
             Plan::NewVariant => self.new_variant(id, order, view, drive).await,
         }
     }
@@ -968,9 +986,7 @@ impl<'a, P: Ports> Run<'a, P> {
     }
 
     async fn broadcast_ltc(&self, raw: &[u8]) -> Result<String, Stop> {
-        let txid = consensus::deserialize::<Transaction>(raw)?
-            .compute_txid()
-            .to_byte_array();
+        let txid = txid_of(raw)?;
         match self.ports.litecoin().broadcast(raw).await? {
             litecoin::Broadcast::Accepted => Ok(format!("broadcast {}", display_hex(&txid))),
             litecoin::Broadcast::Known => {
@@ -1162,14 +1178,16 @@ impl<'a, P: Ports> Run<'a, P> {
         };
         let built = self.ports.prover().lock(&plan).await?;
         self.ports.spells().publish(&built.spell).await?;
-        let raw = self
-            .with_retries(async || {
-                self.ports
-                    .bridge()
-                    .sign_lock(id, built.tx.clone(), built.spell.clone())
-                    .await
-            })
+        let unsigned = UnsignedTx {
+            tx: built.tx,
+            spell: built.spell,
+            scroll_txs: Vec::new(),
+        };
+        self.ports
+            .unsigned()
+            .put(&txid_of(&unsigned.tx)?, &unsigned)
             .await?;
+        let raw = self.sign_ltc(id, &order.order.step, &unsigned).await?;
         let sent = self.broadcast_ltc(&raw).await?;
         Ok(format!("lock at {miner_fee} lit miner fee; {sent}"))
     }
@@ -1260,19 +1278,16 @@ impl<'a, P: Ports> Run<'a, P> {
         };
         let built = self.ports.prover().unlock(&plan).await?;
         self.ports.spells().publish(&built.spell).await?;
-        let raw = self
-            .with_retries(async || {
-                self.ports
-                    .bridge()
-                    .sign_unlock(
-                        id,
-                        built.tx.clone(),
-                        built.spell.clone(),
-                        scroll_txs.clone(),
-                    )
-                    .await
-            })
+        let unsigned = UnsignedTx {
+            tx: built.tx,
+            spell: built.spell,
+            scroll_txs,
+        };
+        self.ports
+            .unsigned()
+            .put(&txid_of(&unsigned.tx)?, &unsigned)
             .await?;
+        let raw = self.sign_ltc(id, &order.order.step, &unsigned).await?;
         for outpoint in &outpoints {
             drive.reserved.insert(*outpoint, id);
         }
@@ -1336,6 +1351,41 @@ impl<'a, P: Ports> Run<'a, P> {
             ))
         })?;
         Ok(picked.into_iter().map(|i| found[i].clone()).collect())
+    }
+
+    /// `sign_lock` or `sign_unlock` of `unsigned`, as the order's step takes it.
+    async fn sign_ltc(
+        &self,
+        id: OrderId,
+        step: &Step,
+        unsigned: &UnsignedTx,
+    ) -> Result<Vec<u8>, Stop> {
+        let bridge = self.ports.bridge();
+        let UnsignedTx {
+            tx,
+            spell,
+            scroll_txs,
+        } = unsigned;
+        match step {
+            Step::ToEth(ToEthStep::Lock { .. }) => Ok(self
+                .with_retries(async || bridge.sign_lock(id, tx.clone(), spell.clone()).await)
+                .await?),
+            Step::ToLtc(ToLtcStep::Unlock { .. }) => Ok(self
+                .with_retries(async || {
+                    bridge
+                        .sign_unlock(id, tx.clone(), spell.clone(), scroll_txs.clone())
+                        .await
+                })
+                .await?),
+            Step::ToEth(
+                ToEthStep::Placeholder { .. }
+                | ToEthStep::Claim { .. }
+                | ToEthStep::Delivered { .. },
+            )
+            | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => Err(
+                Stop::Refused(format!("{} has no Litecoin variants", step_name(step))),
+            ),
+        }
     }
 
     /// Calls `sign` again on `Busy`, a failed signer call, or a timeout, up to
@@ -1464,6 +1514,12 @@ fn step_nonce(step: &Step) -> Option<u64> {
         Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Delivered { .. })
         | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => None,
     }
+}
+
+fn txid_of(raw: &[u8]) -> Result<[u8; 32], Stop> {
+    Ok(consensus::deserialize::<Transaction>(raw)?
+        .compute_txid()
+        .to_byte_array())
 }
 
 fn step_name(step: &Step) -> &'static str {

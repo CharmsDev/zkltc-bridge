@@ -66,6 +66,11 @@ pub enum Plan {
         txid: [u8; 32],
         replace: bool,
     },
+    /// Sign the partly signed newest variant `txid` again with its kept unsigned bytes, then
+    /// broadcast it.
+    FinishVariant {
+        txid: [u8; 32],
+    },
     /// Build, publish, sign, and broadcast a new lock or unlock variant.
     NewVariant,
 }
@@ -152,9 +157,9 @@ fn eth_step(order: &Order, nonce: Option<u64>, facts: &Facts, sign: Plan, prove:
     }
 }
 
-/// A Litecoin step: prove a final variant, wait on a confirmed one, rebroadcast a pending one or a
-/// dropped one, replacing a dropped one when the budget admits it, and otherwise sign a new
-/// variant when the budget admits it.
+/// A Litecoin step: prove a final variant, wait on a confirmed one, rebroadcast a pending one,
+/// finish signing a partly signed newest one, rebroadcast a dropped one, replacing it when the
+/// budget admits it, and otherwise sign a new variant when the budget admits it.
 fn ltc_step(order: &Order, variants: &[LtcSigned], facts: &Facts) -> Plan {
     let statuses = || variants.iter().zip(facts.variants).rev();
     if let Some((variant, height)) = statuses().find_map(|(variant, status)| match status {
@@ -180,6 +185,9 @@ fn ltc_step(order: &Order, variants: &[LtcSigned], facts: &Facts) -> Plan {
             txid,
             replace: false,
         };
+    }
+    if let Some((variant, VariantStatus::Partial)) = statuses().next() {
+        return Plan::FinishVariant { txid: variant.txid };
     }
     let budget = rules::sign_due(&order.signs, facts.now);
     if let Some(txid) = newest(VariantStatus::Dropped) {
@@ -269,6 +277,7 @@ impl fmt::Display for Plan {
                 }
                 Ok(())
             }
+            Self::FinishVariant { txid } => write!(f, "finish signing {}", display_hex(txid)),
             Self::NewVariant => f.write_str("sign a new variant"),
         }
     }
@@ -580,13 +589,34 @@ mod tests {
                 "partial variant, budget due",
                 vec![Partial],
                 DUE,
-                Plan::NewVariant,
+                Plan::FinishVariant { txid: txid(0) },
             ),
             (
-                "partial variant, too soon",
+                "partial variant, budget spent",
                 vec![Partial],
+                SPENT,
+                Plan::FinishVariant { txid: txid(0) },
+            ),
+            (
+                "partial newest variant beats dropped",
+                vec![Dropped, Partial],
+                TOO_SOON,
+                Plan::FinishVariant { txid: txid(1) },
+            ),
+            (
+                "an older partial variant is left",
+                vec![Partial, Dead],
                 TOO_SOON,
                 Plan::Wait(Wait::SignBudget(BudgetWait::TooSoon { at: NOW + 1 })),
+            ),
+            (
+                "mempool beats partial",
+                vec![Mempool, Partial],
+                DUE,
+                Plan::Rebroadcast {
+                    txid: txid(0),
+                    replace: false,
+                },
             ),
             (
                 "dead variant, budget due",

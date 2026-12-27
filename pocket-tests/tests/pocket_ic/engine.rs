@@ -43,6 +43,7 @@ use zkltc_bridge_relayer::{
     ic::{Canister, IcError},
     litecoin::{self as litecoin_port, ScriptUtxo, TxStatus},
     prover::{ClaimPlan, LockPlan, Prover, SpellTx, UnlockPlan},
+    unsigned::{Unsigned, UnsignedTx},
 };
 
 use crate::{
@@ -142,6 +143,8 @@ struct World {
     spells: RefCell<BTreeMap<[u8; 32], Vec<u8>>>,
     /// The relayer's Workers KV hints.
     hints: RefCell<BTreeMap<mirror::DepositAddress, String>>,
+    /// The relayer's Workers KV unsigned variants, by txid.
+    unsigned: RefCell<BTreeMap<[u8; 32], UnsignedTx>>,
 }
 
 impl World {
@@ -164,6 +167,7 @@ impl World {
             }),
             spells: RefCell::new(BTreeMap::new()),
             hints: RefCell::new(BTreeMap::new()),
+            unsigned: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -619,7 +623,7 @@ impl SpellStore for Spells {
     }
 }
 
-/// The relayer's hint store.
+/// The relayer's Workers KV namespace.
 struct Kv(Rc<World>);
 
 impl Hints for Kv {
@@ -651,6 +655,17 @@ impl Hints for Kv {
     }
 }
 
+impl Unsigned for Kv {
+    async fn get(&self, txid: &[u8; 32]) -> anyhow::Result<Option<UnsignedTx>> {
+        Ok(self.0.unsigned.borrow().get(txid).cloned())
+    }
+
+    async fn put(&self, txid: &[u8; 32], tx: &UnsignedTx) -> anyhow::Result<()> {
+        self.0.unsigned.borrow_mut().insert(*txid, tx.clone());
+        Ok(())
+    }
+}
+
 /// Every port over one simulated world.
 struct Sim {
     world: Rc<World>,
@@ -672,6 +687,7 @@ impl Ports for Sim {
     type Prover = FixtureProver;
     type Spells = Spells;
     type Hints = Kv;
+    type Unsigned = Kv;
 
     fn bridge(&self) -> &BridgeClient<Pic> {
         &self.bridge
@@ -702,6 +718,10 @@ impl Ports for Sim {
     }
 
     fn hints(&self) -> &Kv {
+        &self.hints
+    }
+
+    fn unsigned(&self) -> &Kv {
         &self.hints
     }
 }

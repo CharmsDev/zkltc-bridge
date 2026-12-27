@@ -1,6 +1,6 @@
 //! One relayer tick. Every tick rebuilds its view of each order from the canister and the chains,
-//! so only destination hints outlive a tick, and every canister method it calls is idempotent, so
-//! two relayers can run at once.
+//! so only destination hints and unsigned variants outlive a tick, and every canister method it
+//! calls is idempotent, so two relayers can run at once.
 
 mod beam;
 mod credits;
@@ -25,6 +25,7 @@ use crate::{
     ic::Canister,
     litecoin::Litecoin,
     prover::Prover,
+    unsigned::Unsigned,
 };
 
 pub use decide::{GasPlan, Plan, Wait};
@@ -41,6 +42,7 @@ pub trait Ports {
     type Prover: Prover;
     type Spells: SpellStore;
     type Hints: Hints;
+    type Unsigned: Unsigned;
 
     fn bridge(&self) -> &BridgeClient<Self::Ic>;
     fn litecoin(&self) -> &Self::Litecoin;
@@ -50,6 +52,7 @@ pub trait Ports {
     fn prover(&self) -> &Self::Prover;
     fn spells(&self) -> &Self::Spells;
     fn hints(&self) -> &Self::Hints;
+    fn unsigned(&self) -> &Self::Unsigned;
 }
 
 /// The relayer's own settings for a tick.
