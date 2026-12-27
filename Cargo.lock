@@ -5627,7 +5627,6 @@ dependencies = [
  "getrandom 0.2.16",
  "helios-consensus-core",
  "hex",
- "hmac",
  "ic-cdk",
  "ic-secp256k1",
  "ic-stable-structures",

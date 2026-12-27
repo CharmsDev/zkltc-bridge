@@ -184,7 +184,7 @@ The canister holds every key through threshold ECDSA (`key_1` on mainnet). It de
 | Gas wallet | `["zkltc-bridge/v1", "eth-gas"]` | Sends every Ethereum transaction and owns placeholders |
 | Treasury | `["zkltc-bridge/v1", "ltc-treasury"]` | Receives fees and holds beam anchors |
 
-The destination bytes are canonical. An Ethereum destination is its 20 bytes. A Litecoin destination is its `scriptPubKey`, so two encodings of one address map to one key. The canister fetches its root key, the public key and chain code at the empty path, once, together with the gas wallet key. It caches the root only if deriving the gas wallet path from it gives the key the management canister returned, which checks the canister's derivation against the real key. It derives every other public key from the root as the management canister does (`ckd_pub` per path element, HMAC-SHA512 keyed by the chain code), so a route costs no call. A stored route keeps its deposit key.
+The destination bytes are canonical. An Ethereum destination is its 20 bytes. A Litecoin destination is its `scriptPubKey`, so two encodings of one address map to one key. The canister fetches its root key, the public key and chain code at the empty path, once, together with the gas wallet key. It caches the root only if deriving the gas wallet path from it gives the key the management canister returned, which checks the canister's derivation against the real key. It derives every other public key from the root with DFINITY's `ic-secp256k1`, as the management canister does, so a route costs no call. A stored route keeps its deposit key.
 
 The canister controllers can upgrade the code, so they can do anything the code can do. The controller set is the root of trust.
 

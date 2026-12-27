@@ -2,17 +2,7 @@
 
 use bitcoin::Script;
 use candid::{CandidType, Deserialize, Principal};
-use hmac::{Hmac, Mac};
 use ic_cdk::call::Call;
-use k256::{
-    AffinePoint, EncodedPoint, ProjectivePoint, Scalar,
-    elliptic_curve::{
-        Group, PrimeField,
-        ops::MulByGenerator,
-        sec1::{FromEncodedPoint, ToEncodedPoint},
-    },
-};
-use sha2::Sha512;
 
 use crate::{
     calls::{self, CallError},
@@ -63,12 +53,9 @@ impl DerivationPath {
     pub fn as_slice(&self) -> &[Vec<u8>] {
         &self.0
     }
-}
 
-#[cfg(test)]
-impl DerivationPath {
-    /// The same path for `ic_secp256k1`, the reference derivation.
-    pub fn reference(&self) -> ic_secp256k1::DerivationPath {
+    /// The same path for `ic_secp256k1`.
+    pub fn to_ic_secp256k1(&self) -> ic_secp256k1::DerivationPath {
         ic_secp256k1::DerivationPath::new(
             self.0
                 .iter()
@@ -136,8 +123,8 @@ pub async fn public_key(path: &DerivationPath) -> Result<RootKey, CallError> {
     let public_key: [u8; 33] = reply.public_key.try_into().map_err(|key: Vec<u8>| {
         CallError::Reply(format!("public key has {} bytes, not 33", key.len()))
     })?;
-    point(&public_key)
-        .ok_or_else(|| CallError::Reply("public key is no curve point".to_string()))?;
+    ic_secp256k1::PublicKey::deserialize_sec1(&public_key)
+        .map_err(|_| CallError::Reply("public key is no curve point".to_string()))?;
     let chain_code = reply.chain_code.try_into().map_err(|code: Vec<u8>| {
         CallError::Reply(format!("chain code has {} bytes, not 32", code.len()))
     })?;
@@ -147,67 +134,17 @@ pub async fn public_key(path: &DerivationPath) -> Result<RootKey, CallError> {
     })
 }
 
-/// The key at `path` below `root`, as the management canister derives it: one `ckd_pub` step
-/// per path element, each an HMAC-SHA512 keyed by the chain code over the compressed point and
-/// the element. `root` must hold a curve point, as [`public_key`] returns.
+/// The key at `path` below `root`, derived as the management canister does, with DFINITY's
+/// `ic-secp256k1`. `root` must hold a curve point, as [`public_key`] returns.
 pub fn derive(root: &RootKey, path: &DerivationPath) -> PublicKey {
-    let mut key = point(&root.public_key.0).expect("a root key is a curve point");
-    let mut chain_code = root.chain_code;
-    for index in path.as_slice() {
-        (chain_code, key) = ckd_pub(index, key, &chain_code);
-    }
-    PublicKey(compressed(&key))
-}
-
-fn ckd_pub(
-    index: &[u8],
-    key: ProjectivePoint,
-    chain_code: &[u8; 32],
-) -> ([u8; 32], ProjectivePoint) {
-    let mut input = compressed(&key);
-    loop {
-        let (next_chain_code, offset) = ckd(index, &input, chain_code);
-        let next = key + ProjectivePoint::mul_by_generator(&offset);
-        if !bool::from(next.is_identity()) {
-            return (next_chain_code, next);
-        }
-        input[0] = 0x01;
-        input[1..].copy_from_slice(&next_chain_code);
-    }
-}
-
-/// The next chain code and key offset. SLIP-10 retries with `0x01 || chain code` while the
-/// offset is not below the group order.
-fn ckd(index: &[u8], input: &[u8; 33], chain_code: &[u8; 32]) -> ([u8; 32], Scalar) {
-    let mut input = *input;
-    loop {
-        let mut mac = Hmac::<Sha512>::new_from_slice(chain_code).expect("HMAC takes any key");
-        mac.update(&input);
-        mac.update(index);
-        let output = mac.finalize().into_bytes();
-        let (offset, next_chain_code) = output.split_at(32);
-        let next_chain_code: [u8; 32] = next_chain_code.try_into().expect("32 bytes");
-        let offset: [u8; 32] = offset.try_into().expect("32 bytes");
-        if let Some(offset) = Option::<Scalar>::from(Scalar::from_repr(offset.into())) {
-            return (next_chain_code, offset);
-        }
-        input[0] = 0x01;
-        input[1..].copy_from_slice(&next_chain_code);
-    }
-}
-
-fn point(key: &[u8; 33]) -> Option<ProjectivePoint> {
-    let encoded = EncodedPoint::from_bytes(key).ok()?;
-    Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&encoded))
-        .map(ProjectivePoint::from)
-}
-
-fn compressed(key: &ProjectivePoint) -> [u8; 33] {
-    key.to_affine()
-        .to_encoded_point(true)
-        .as_bytes()
-        .try_into()
-        .expect("a compressed point has 33 bytes")
+    let (key, _) = ic_secp256k1::PublicKey::deserialize_sec1(&root.public_key.0)
+        .expect("a root key is a curve point")
+        .derive_subkey_with_chain_code(&path.to_ic_secp256k1(), &root.chain_code);
+    PublicKey(
+        key.serialize_sec1(true)
+            .try_into()
+            .expect("a compressed point has 33 bytes"),
+    )
 }
 
 /// The `(r, s)` signature of `digest` by the key at `path`. `s` is not normalized.
@@ -262,9 +199,9 @@ mod tests {
             for path in custody_paths() {
                 let (expected, _) = secret
                     .public_key()
-                    .derive_subkey_with_chain_code(&path.reference(), &chain_code);
+                    .derive_subkey_with_chain_code(&path.to_ic_secp256k1(), &chain_code);
                 prop_assert_eq!(derive(&root, &path).0.to_vec(), expected.serialize_sec1(true));
-                let (signer, _) = secret.derive_subkey_with_chain_code(&path.reference(), &chain_code);
+                let (signer, _) = secret.derive_subkey_with_chain_code(&path.to_ic_secp256k1(), &chain_code);
                 prop_assert_eq!(
                     derive(&root, &path).0.to_vec(),
                     signer.public_key().serialize_sec1(true)
