@@ -19,6 +19,7 @@ charms = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831
 charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
 charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+futures = { version = "0.3", default-features = false }
 getrandom_02 = { package = "getrandom", version = "0.2" }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 hex = "0.4.3"

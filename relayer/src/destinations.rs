@@ -1,6 +1,9 @@
 //! `POST /destinations`, where the UI sends each destination it opens a route to. DESIGN.md
 //! (Relayer) pins the request and every response; the UI depends on them.
 
+use std::pin::pin;
+
+use futures::{Stream, TryStreamExt as _};
 use serde::Serialize;
 
 use crate::{
@@ -64,6 +67,22 @@ fn error(status: u16, message: impl Into<String>) -> Reply {
     }
 }
 
+/// The body whose chunks `chunks` yields, or `too_large()` as soon as more than `MAX_BODY` bytes
+/// arrive, without reading the rest.
+pub async fn read_body<E>(
+    chunks: impl Stream<Item = Result<Vec<u8>, E>>,
+) -> Result<Result<Vec<u8>, Reply>, E> {
+    let mut chunks = pin!(chunks);
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.try_next().await? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Ok(Err(too_large()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Ok(body))
+}
+
 /// The destination in `body`, `{"Ethereum": "0x…"}` or `{"Litecoin": "ltc1…"}`.
 pub fn parse(body: &[u8]) -> Result<DestinationArg, Reply> {
     if body.len() > MAX_BODY {
@@ -115,6 +134,10 @@ pub fn not_allowed() -> Reply {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use futures::{StreamExt as _, executor::block_on, stream};
+
     use super::*;
     use crate::{
         bridge::types::{DepositAddress, Destination, EthAddress, PublicKey, Route, RouteId},
@@ -161,6 +184,36 @@ mod tests {
         }
         let long = format!(r#"{{"Litecoin": "{}"}}"#, "q".repeat(MAX_BODY));
         assert_eq!(parse(long.as_bytes()).unwrap_err().status, 413);
+    }
+
+    #[test]
+    fn stops_reading_a_body_once_it_passes_the_limit() {
+        let read = |chunks: Vec<Vec<u8>>| {
+            block_on(read_body(stream::iter(chunks).map(Ok::<_, ()>))).unwrap()
+        };
+        assert_eq!(
+            read(vec![b"{\"Ethereum\"".to_vec(), b": \"0xd0\"}".to_vec()]),
+            Ok(br#"{"Ethereum": "0xd0"}"#.to_vec())
+        );
+        assert_eq!(read(vec![]), Ok(Vec::new()));
+        assert_eq!(
+            read(vec![vec![b'q'; MAX_BODY - 1], vec![b'q']]),
+            Ok(vec![b'q'; MAX_BODY])
+        );
+        assert_eq!(
+            read(vec![vec![b'q'; MAX_BODY], vec![b'q']]),
+            Err(too_large())
+        );
+
+        let pulled = Cell::new(0);
+        let endless = stream::repeat_with(|| {
+            pulled.set(pulled.get() + 1);
+            Ok::<_, ()>(vec![b'q'; 100])
+        });
+        assert_eq!(block_on(read_body(endless)), Ok(Err(too_large())));
+        assert_eq!(pulled.get(), MAX_BODY / 100 + 1);
+        let failing = stream::iter([Ok(b"{".to_vec()), Err("reset")]);
+        assert_eq!(block_on(read_body(failing)), Err("reset"));
     }
 
     #[test]

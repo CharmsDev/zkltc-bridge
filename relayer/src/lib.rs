@@ -29,8 +29,8 @@ pub mod unsigned;
 
 use serde::Serialize;
 use worker::{
-    Context, Date, Env, Method, Request, Response, ScheduleContext, ScheduledEvent, console_error,
-    console_log, event,
+    ByteStream, Context, Date, Env, Method, Request, Response, ScheduleContext, ScheduledEvent,
+    console_error, console_log, event,
 };
 
 use crate::{
@@ -64,7 +64,7 @@ fn load_config(env: &Env) -> Result<Config, String> {
 }
 
 #[event(fetch)]
-async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
+async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
     match (req.method(), req.path().as_str()) {
         (Method::Get, "/health") => health(&env),
         (Method::Options, destinations::PATH) => {
@@ -82,8 +82,14 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
             if declared.is_some_and(|length| length > destinations::MAX_BODY) {
                 return respond(destinations::too_large());
             }
-            let body = req.bytes().await?;
-            respond(register(&env, &body).await)
+            let body = match req.inner().body() {
+                Some(stream) => destinations::read_body(ByteStream::from(stream)).await?,
+                None => Ok(Vec::new()),
+            };
+            match body {
+                Ok(body) => respond(register(&env, &body).await),
+                Err(reply) => respond(reply),
+            }
         }
         (_, destinations::PATH) => {
             let mut response = respond(destinations::not_allowed())?;
