@@ -313,9 +313,11 @@ function track(signal: AbortSignal, chain: Chain, address: string, route: Route)
   };
   const reopen = async () => {
     const next = await bridge().openRoute(chain, address).catch(() => undefined);
-    if (next) {
+    if (next && !signal.aborted) {
       show({ ...current, route: next });
-      hint(chain, address);
+      if (!credited(current.status)) {
+        hint(chain, address);
+      }
     }
     scheduleReopen();
   };

@@ -34,6 +34,7 @@ test("posts the same DestinationArg open_route uses", async () => {
   assert.equal((calls[0]?.init.headers as Record<string, string>)["Content-Type"], "application/json");
   assert.equal(calls[0]?.init.body, JSON.stringify({ Ethereum: ETH }));
   assert.equal(calls[1]?.init.body, JSON.stringify({ Litecoin: LTC }));
+  assert.ok(calls[0]?.init.signal);
 });
 
 test("retries 502 immediately and 503 after Retry-After", async () => {
@@ -51,6 +52,17 @@ test("retries 502 immediately and 503 after Retry-After", async () => {
   assert.deepEqual(await sendDestinationHint(ORIGIN, "ethereum", ETH), {
     kind: "retry",
     afterMs: 60_000,
+  });
+});
+
+test("retries when the request times out", async () => {
+  mock.method(globalThis, "fetch", async (_url: string | URL, init?: RequestInit) => {
+    assert.ok(init?.signal);
+    throw new DOMException("The operation was aborted.", "TimeoutError");
+  });
+  assert.deepEqual(await sendDestinationHint(ORIGIN, "ethereum", ETH), {
+    kind: "retry",
+    afterMs: 0,
   });
 });
 

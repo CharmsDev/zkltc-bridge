@@ -22,6 +22,7 @@ const route = (destination: string): Route => ({
 });
 
 let failedOpens = 0;
+let held = 0n;
 const fake: Bridge = {
   openRoute: async (_chain, address) => {
     if (failedOpens > 0) {
@@ -30,7 +31,7 @@ const fake: Bridge = {
     }
     return route(address);
   },
-  watch: () => async () => ({ held: 0n, orders: [] }),
+  watch: () => async () => ({ held, orders: [] }),
   isLive: async () => true,
 };
 mock.module("./bridge.ts", { exports: { ...bridge, connect: () => fake } });
@@ -73,6 +74,7 @@ let loads = 0;
 
 beforeEach(() => {
   failedOpens = 0;
+  held = 0n;
   hinted.length = 0;
   hintFails = false;
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
@@ -194,6 +196,19 @@ test("a linked route still asks after the hint, then shows the canister address"
   await settle();
   assert.ok(visible(page, "address-row"));
   assert.equal(byId(page, "deposit-address").textContent, DEPOSIT);
+});
+
+test("a credited route stops sending hints on quote refresh", async () => {
+  const page = await load("");
+  typeAddress(page, ETH);
+  await submit(page);
+  await settle();
+  assert.ok(hinted.length >= 1);
+  held = 1n;
+  await wait(POLL_MS);
+  const afterCredit = hinted.length;
+  await wait(40_000);
+  assert.equal(hinted.length, afterCredit);
 });
 
 test("Change keeps asking until the person edits the linked address", async () => {

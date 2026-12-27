@@ -2,6 +2,7 @@ import { destinationArg, type Chain } from "./bridge.ts";
 
 const MAX_BODY_BYTES = 1024;
 const DEFAULT_RETRY_MS = 60_000;
+const HINT_TIMEOUT_MS = 15_000;
 
 export type HintResult =
   | { kind: "ok" }
@@ -52,6 +53,7 @@ export async function sendDestinationHint(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,
+      signal: AbortSignal.timeout(HINT_TIMEOUT_MS),
     });
   } catch {
     return { kind: "retry", afterMs: 0 };
