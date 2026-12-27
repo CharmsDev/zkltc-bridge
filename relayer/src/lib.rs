@@ -6,11 +6,13 @@
 //! - Cron Trigger (`#[event(scheduled)]`): runs one tick, which credits deposits, drives every
 //!   order, and broadcasts what the canister signed, then logs what it did.
 //! - `GET /health` (`#[event(fetch)]`): reports the relayer's non-secret configuration.
+//! - `POST /destinations` (`#[event(fetch)]`): keeps the destination the UI opened a route to.
 
 pub mod beacon;
 pub mod blobs;
 pub mod bridge;
 pub mod config;
+pub mod destinations;
 pub mod engine;
 pub mod ethereum;
 #[cfg(test)]
@@ -32,6 +34,7 @@ use worker::{
 
 use crate::{
     config::Config,
+    destinations::{CORS, PREFLIGHT, Reply},
     http::FetchHttp,
     ic::agent::principal_of,
 };
@@ -60,9 +63,32 @@ fn load_config(env: &Env) -> Result<Config, String> {
 }
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
+async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
     match (req.method(), req.path().as_str()) {
         (Method::Get, "/health") => health(&env),
+        (Method::Options, destinations::PATH) => {
+            let mut response = Response::empty()?.with_status(204);
+            for (name, value) in CORS.iter().chain(&PREFLIGHT) {
+                response.headers_mut().set(name, value)?;
+            }
+            Ok(response)
+        }
+        (Method::Post, destinations::PATH) => {
+            let declared = req
+                .headers()
+                .get("Content-Length")?
+                .and_then(|length| length.parse::<usize>().ok());
+            if declared.is_some_and(|length| length > destinations::MAX_BODY) {
+                return respond(destinations::too_large());
+            }
+            let body = req.bytes().await?;
+            respond(register(&env, &body).await)
+        }
+        (_, destinations::PATH) => {
+            let mut response = respond(destinations::not_allowed())?;
+            response.headers_mut().set("Allow", "POST, OPTIONS")?;
+            Ok(response)
+        }
         _ => Response::error("Not Found", 404),
     }
 }
@@ -78,6 +104,31 @@ fn health(env: &Env) -> worker::Result<Response> {
         ic_url: live.as_ref().map(|live| live.ic_url.clone()),
         max_subrequests: live.as_ref().map(|live| live.max_subrequests),
     })
+}
+
+async fn register(env: &Env, body: &[u8]) -> Reply {
+    let live = match load_config(env) {
+        Ok(Config { live: Some(live) }) => live,
+        Ok(Config { live: None }) => return destinations::disabled(),
+        Err(err) => return destinations::misconfigured(&anyhow::anyhow!(err)),
+    };
+    match env.kv(HINTS) {
+        Ok(kv) => relay::register(&live, FetchHttp, kv, body).await,
+        Err(err) => destinations::misconfigured(&anyhow::anyhow!("the {HINTS} binding: {err}")),
+    }
+}
+
+fn respond(reply: Reply) -> worker::Result<Response> {
+    let mut response = Response::from_json(&reply.body)?.with_status(reply.status);
+    for (name, value) in CORS {
+        response.headers_mut().set(name, value)?;
+    }
+    if let Some(secs) = reply.retry_after {
+        response
+            .headers_mut()
+            .set("Retry-After", &secs.to_string())?;
+    }
+    Ok(response)
 }
 
 #[event(scheduled)]

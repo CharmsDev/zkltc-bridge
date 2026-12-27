@@ -1,5 +1,5 @@
 //! One invocation: every port built from the config over one subrequest budget, then a cron
-//! tick.
+//! tick or one `POST /destinations` registration.
 
 use std::{cell::OnceCell, collections::BTreeMap};
 
@@ -16,10 +16,11 @@ use crate::{
     blobs::{CharmsBlobs, CyclesWallet, SpellStore},
     bridge::{BridgeClient, types::EthAddress},
     config::Live,
+    destinations::{self, Reply},
     engine::{self, Ports, Report, TickConfig},
     ethereum::{Ethereum, rpc::JsonRpc},
     fees::{Coinbase, Prices},
-    hints::{Hints, KvHints},
+    hints::{self, Hints, KvHints},
     http::{Budget, Http, Request},
     ic::{
         Canister,
@@ -92,6 +93,23 @@ pub async fn invoke<H: Http>(
         report,
         subrequests: http.used(),
     })
+}
+
+/// Answers one `POST /destinations` request with `body`: asks the canister for the route and
+/// keeps its destination in `kv` until the route's first credit.
+pub async fn register<H: Http>(live: &Live, http: H, kv: KvStore, body: &[u8]) -> Reply {
+    let dest = match destinations::parse(body) {
+        Ok(dest) => dest,
+        Err(reply) => return reply,
+    };
+    let config = match ic_config(live) {
+        Ok(config) => config,
+        Err(err) => return destinations::misconfigured(&err),
+    };
+    let http = Budget::new(http, live.max_subrequests);
+    let agent = IcAgent::new(&http, config);
+    let bridge = BridgeClient::new(&agent, live.bridge);
+    destinations::reply(hints::register(&bridge, &KvHints::new(kv, &http), dest).await)
 }
 
 fn ic_config(live: &Live) -> anyhow::Result<IcConfig> {
