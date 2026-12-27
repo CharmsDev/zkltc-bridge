@@ -4,6 +4,8 @@ import { afterEach, beforeEach, mock, test } from "node:test";
 import { Window } from "happy-dom";
 import * as bridge from "./bridge.ts";
 import type { Bridge, Route } from "./bridge.ts";
+import * as hint from "./hint.ts";
+import type { HintResult } from "./hint.ts";
 
 const ETH = "0x52908400098527886E0F7030069857D2E4169EE7";
 const OTHER_ETH = "0x8617E340B3D01FA5F11F306F4090FD50E238070D";
@@ -20,6 +22,7 @@ const route = (destination: string): Route => ({
 });
 
 let failedOpens = 0;
+let held = 0n;
 const fake: Bridge = {
   openRoute: async (_chain, address) => {
     if (failedOpens > 0) {
@@ -28,10 +31,27 @@ const fake: Bridge = {
     }
     return route(address);
   },
-  watch: () => async () => ({ held: 0n, orders: [] }),
+  watch: () => async () => ({ held, orders: [] }),
   isLive: async () => true,
 };
 mock.module("./bridge.ts", { exports: { ...bridge, connect: () => fake } });
+
+const hinted: { chain: string; address: string }[] = [];
+let hintFails = false;
+mock.module("./hint.ts", {
+  exports: {
+    ...hint,
+    configuredRelayerOrigin: () => "http://127.0.0.1:8787",
+    sendDestinationHint: async (
+      _origin: string,
+      chain: string,
+      address: string,
+    ): Promise<HintResult> => {
+      hinted.push({ chain, address });
+      return hintFails ? { kind: "retry", afterMs: 0 } : { kind: "ok" };
+    },
+  },
+});
 
 const pageGlobals = [
   "document",
@@ -54,6 +74,9 @@ let loads = 0;
 
 beforeEach(() => {
   failedOpens = 0;
+  held = 0n;
+  hinted.length = 0;
+  hintFails = false;
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
 });
 afterEach(async () => {
@@ -150,6 +173,42 @@ test("retrying a linked route that failed to open still asks", async () => {
   await submit(page);
   assert.ok(visible(page, "link-cue"));
   assert.equal(visible(page, "address-row"), false);
+});
+
+test("a failed hint still shows the canister deposit address", async () => {
+  hintFails = true;
+  const page = await load("");
+  typeAddress(page, ETH);
+  await submit(page);
+  await settle();
+  assert.ok(visible(page, "address-row"));
+  assert.equal(byId(page, "deposit-address").textContent, DEPOSIT);
+  assert.deepEqual(hinted[0], { chain: "ethereum", address: ETH });
+});
+
+test("a linked route still asks after the hint, then shows the canister address", async () => {
+  const page = await load(LINK);
+  await settle();
+  assert.ok(visible(page, "link-cue"));
+  assert.equal(visible(page, "address-row"), false);
+  assert.deepEqual(hinted[0], { chain: "ethereum", address: ETH });
+  byId(page, "confirm").click();
+  await settle();
+  assert.ok(visible(page, "address-row"));
+  assert.equal(byId(page, "deposit-address").textContent, DEPOSIT);
+});
+
+test("a credited route stops sending hints on quote refresh", async () => {
+  const page = await load("");
+  typeAddress(page, ETH);
+  await submit(page);
+  await settle();
+  assert.ok(hinted.length >= 1);
+  held = 1n;
+  await wait(POLL_MS);
+  const afterCredit = hinted.length;
+  await wait(40_000);
+  assert.equal(hinted.length, afterCredit);
 });
 
 test("Change keeps asking until the person edits the linked address", async () => {

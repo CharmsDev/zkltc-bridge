@@ -34,3 +34,5 @@ icp canister call bridge config '()' --query
 ```
 
 The UI is then at `http://<ui canister id>.localhost:8000/`, where `icp canister status ui --id-only` prints the id.
+
+Set `VITE_RELAYER_ORIGIN` to the relayer origin before `npm run build --prefix ui` (or before `icp deploy`) so the UI can `POST /destinations`. Leave it unset until the relayer is deployed. The deposit address still comes from `open_route`.
