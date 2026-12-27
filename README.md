@@ -14,7 +14,8 @@ The user pays one fee out of the bridged amount. Let `c` be the order's `total_c
 | UI canister | `qb27r-riaaa-aaaao-qqq6a-cai` ([https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io)) |
 | zkLTC wasm | [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm). SHA-256 `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, equal to the zkLTC vk. |
 | Relayer Worker | `zkltc-bridge-relayer` at [https://bridge-relayer.charms.dev](https://bridge-relayer.charms.dev). Cron every minute. |
-| Relayer cycles wallet | `k26bi-uqaaa-aaaak-qzqoq-cai` |
+| Relayer cycles wallet | `k26bi-uqaaa-aaaak-qzqoq-cai`. Pays `charms_blobs` when the relayer publishes a spell. |
+| Relayer wasm URL | `https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm` |
 | Treasury LTC address | `ltc1q5ryemkl792tvsuxefpw6g739pxh7vqj6e6aw3n` |
 | ETH gas wallet | `0x7A24E450039640A00C431050Bb60b8733D20FeB9` |
 | zkLTC identity | `aa7fb464aca7d20ebf1edd5f6a5f0a0f17ce447cea851d3a09ff9cb1817f79e6` |
@@ -94,8 +95,13 @@ icp sync ui -e ic
 
 Deploy the relayer with Wrangler from `relayer/`. Set the secrets named in `relayer/wrangler.toml`. Do not put secret values in the repo or in docs.
 
+Proving needs two vars. `ZKLTC_APP_WASM_URL` is the hosted zkLTC wasm. `CYCLES_WALLET_ID` is the wallet that pays `charms_blobs`. If the wasm URL is unset, the relayer still answers `/health` and can post fee inputs, but it proves nothing. If the wasm URL is set and the cycles wallet is unset, configuration fails.
+
 ```bash
-npx wrangler deploy --var BRIDGE_CANISTER_ID:qg3zf-4qaaa-aaaao-qqq6q-cai
+npx wrangler deploy \
+  --var BRIDGE_CANISTER_ID:qg3zf-4qaaa-aaaao-qqq6q-cai \
+  --var CYCLES_WALLET_ID:k26bi-uqaaa-aaaak-qzqoq-cai \
+  --var ZKLTC_APP_WASM_URL:https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm
 ```
 
 ## Contributors
