@@ -109,7 +109,10 @@ fn finality_facts(ssz: &[u8]) -> anyhow::Result<(u64, u64)> {
         execution_at == HEADER_FIXED,
         "finalized header has no Electra execution header"
     );
-    let execution_block = le_u64(&finalized[execution_at..], BLOCK_NUMBER_AT)?;
+    let execution = finalized
+        .get(execution_at..)
+        .context("truncated finalized header")?;
+    let execution_block = le_u64(execution, BLOCK_NUMBER_AT)?;
     Ok((attested_slot, execution_block))
 }
 
@@ -258,6 +261,18 @@ mod tests {
             let beacon = BeaconApi::new(&http, BASE);
             assert!(block_on(beacon.finality_update()).is_err());
         }
+    }
+
+    #[test]
+    fn a_finalized_header_cut_before_its_execution_header_is_an_error() {
+        let finalized = block(CHECKPOINT_SLOT, 1_000, [2; 32]);
+        let ssz = finality_update(&finalized, Attestation::after(&finalized));
+        let finalized_at = offset(&ssz, 4).unwrap();
+        let truncated = &ssz[..finalized_at + HEADER_FIXED - 1];
+        assert!(finality_facts(truncated).is_err());
+        let http = get_routes(vec![(finality_url(), 200, truncated.to_vec())]);
+        let beacon = BeaconApi::new(&http, BASE);
+        assert!(block_on(beacon.finality_update()).is_err());
     }
 
     #[test]
