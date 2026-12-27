@@ -5,7 +5,7 @@ use crate::{
     beacon::FinalityUpdate,
     bridge::types::{
         BridgeError, DepositAddress, DepositId, EthFees, EthFinal, EthUtxoRef, HeldDeposit,
-        LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget, Step, ToEthStep, ToLtcStep,
+        LtcFinal, LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget, Step, ToEthStep, ToLtcStep,
         UtxoState,
     },
     finality::FINAL_DEPTH,
@@ -665,6 +665,52 @@ fn a_partly_signed_variant_whose_bytes_were_lost_waits_for_the_budget() {
     assert_eq!(signed.len(), 2);
     assert_eq!(
         fakes.world.borrow().ltc[&signed[1].txid].seen,
+        Seen::Mempool
+    );
+}
+
+#[test]
+fn reaches_a_scroll_behind_more_spent_candidates_than_one_tick_looks_up() {
+    let (mut world, id) = unlock_order();
+    let spent = TickConfig::default().scroll_lookups + 8;
+    let rests: Vec<LtcOutPoint> = (0..spent as u8)
+        .map(|n| {
+            let txid = [0x80 + n; 32];
+            let unlock = LtcFinal {
+                txid,
+                block_height: LTC_TIP - 80,
+                signature: b"final".to_vec(),
+            };
+            let deposit = DepositId::Eth(EthUtxoRef {
+                tx_id: [0xe0; 32],
+                index: n.into(),
+            });
+            world.add_order(
+                TO_LTC,
+                &[(deposit, DEPOSIT)],
+                Step::ToLtc(ToLtcStep::Delivered { unlock }),
+            );
+            LtcOutPoint { txid, vout: 2 }
+        })
+        .collect();
+    world.spend(&rests, Seen::Confirmed(LTC_TIP - 50));
+    let fakes = Fakes::new(world);
+
+    // The newer delivered unlocks come first, and this minute's window ends before the scroll.
+    let report = run(&fakes);
+    assert!(
+        matches!(outcome_of(&report, id), Some(Outcome::Idle(_))),
+        "{report:#?}"
+    );
+    assert!(calls(&fakes, "sign_unlock").is_empty());
+
+    fakes.world.borrow_mut().now += 60;
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_unlock").len(), 1);
+    let signed = variants(&fakes, id);
+    assert_eq!(signed.len(), 1);
+    assert_eq!(
+        fakes.world.borrow().ltc[&signed[0].txid].seen,
         Seen::Mempool
     );
 }

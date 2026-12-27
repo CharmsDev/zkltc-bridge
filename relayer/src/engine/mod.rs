@@ -65,7 +65,9 @@ pub struct TickConfig {
     /// Calls of `sign_lock` or `sign_unlock` per variant while it fails with `Busy`, a failed
     /// signer call, or a timeout.
     pub sign_attempts: u32,
-    /// Scroll candidates one unlock looks up on Litecoin at most.
+    /// Scroll candidates one unlock looks up on Litecoin at most. Each minute takes the next
+    /// window of the candidates, so every candidate is looked up within
+    /// `ceil(candidates / scroll_lookups)` minutes.
     pub scroll_lookups: usize,
     /// Confirmed gas wallet nonces, below the confirmed nonce, searched for a mined claim that
     /// failed.

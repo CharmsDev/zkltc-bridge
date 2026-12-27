@@ -21,7 +21,7 @@ use crate::{
     ethereum::{self, Ethereum, ProofRequest},
     fees::Prices,
     finality,
-    hints::{Hint, Hints, window},
+    hints::{Hint, Hints},
     ic::IcError,
     litecoin::{self, Litecoin, ScriptUtxo, TxStatus, display_hex},
     prover::{ClaimPlan, EthRecord, LockPlan, LtcTx, Prover, Scroll, UnlockPlan},
@@ -35,7 +35,8 @@ use super::{
     decide::{self, Facts, GasPlan, Plan, VariantStatus, Wait},
     report::{Action, Entry, Outcome, Report, Stop},
     rules::{self, BudgetWait},
-    scrolls, slots,
+    scrolls::{self, window},
+    slots,
 };
 
 /// Canister listings return at most this many entries per call.
@@ -1298,8 +1299,9 @@ impl<'a, P: Ports> Run<'a, P> {
         ))
     }
 
-    /// Unspent P2TR scrolls for an unlock of `gross`, picked by `scrolls::select`. Lookups stop
-    /// once the scrolls found cover `gross` with a rest above scroll dust.
+    /// Unspent P2TR scrolls for an unlock of `gross`, picked by `scrolls::select`. Each minute
+    /// looks up the next window of the candidates, and lookups stop once the scrolls found cover
+    /// `gross` with a rest above scroll dust.
     async fn find_scrolls(
         &self,
         id: OrderId,
@@ -1315,12 +1317,10 @@ impl<'a, P: Ports> Run<'a, P> {
             .filter(|(_, owner)| **owner != id)
             .map(|(outpoint, _)| *outpoint)
             .collect();
+        let candidates = scrolls::candidates(&orders, &view.treasury, &excluded);
         let mut found: Vec<Scroll> = Vec::new();
         let mut total = 0u64;
-        for outpoint in scrolls::candidates(&orders, &view.treasury, &excluded)
-            .into_iter()
-            .take(self.config.scroll_lookups)
-        {
+        for &outpoint in window(&candidates, self.config.scroll_lookups, self.now / 60) {
             if self.ports.litecoin().spender(&outpoint).await?.is_some() {
                 continue;
             }

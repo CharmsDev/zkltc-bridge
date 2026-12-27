@@ -71,17 +71,6 @@ pub async fn register<C: Canister>(
     Ok(route)
 }
 
-/// The `turn`th window of `size` items, wrapping around, so `ceil(len / size)` turns visit
-/// every item.
-pub fn window<T>(items: &[T], size: usize, turn: u64) -> impl Iterator<Item = &T> {
-    let size = size.min(items.len());
-    let start = match items.len() {
-        0 => 0,
-        len => (turn % len as u64) as usize * size % len,
-    };
-    items.iter().cycle().skip(start).take(size)
-}
-
 /// The KV key of a hint: `ltc:` and the deposit `scriptPubKey`, or `eth:` and the deposit
 /// address, in lowercase hex.
 pub fn key(deposit: &DepositAddress) -> String {
@@ -175,8 +164,6 @@ impl<H> Hints for KvHints<'_, H> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use futures::executor::block_on;
 
     use super::*;
@@ -235,22 +222,6 @@ mod tests {
         fakes.world.borrow_mut().hints_down = Some("KV is down".to_string());
         let err = register_dest(&fakes, DEST).unwrap_err();
         assert!(matches!(err, RegisterError::Store(_)), "{err:?}");
-    }
-
-    #[test]
-    fn windows_visit_every_item_within_len_over_size_turns() {
-        let items: Vec<u32> = (0..10).collect();
-        for size in 1..=12 {
-            let turns = items.len().div_ceil(size) as u64;
-            for first in [0, 7, u64::MAX - 20] {
-                let seen: BTreeSet<u32> = (first..first + turns)
-                    .flat_map(|turn| window(&items, size, turn).copied())
-                    .collect();
-                assert_eq!(seen.len(), items.len(), "size {size} from turn {first}");
-            }
-            assert_eq!(window(&items, size, 3).count(), size.min(items.len()));
-        }
-        assert_eq!(window(&[] as &[u32], 5, 9).count(), 0);
     }
 
     #[test]

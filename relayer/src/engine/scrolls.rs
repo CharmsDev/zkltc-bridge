@@ -64,6 +64,17 @@ pub fn candidates(
         .collect()
 }
 
+/// The `turn`th window of `size` items, wrapping around, so `ceil(len / size)` turns visit
+/// every item.
+pub fn window<T>(items: &[T], size: usize, turn: u64) -> impl Iterator<Item = &T> {
+    let size = size.min(items.len());
+    let start = match items.len() {
+        0 => 0,
+        len => (turn % len as u64) as usize * size % len,
+    };
+    items.iter().cycle().skip(start).take(size)
+}
+
 /// The scrolls an unlock spends to release `gross`, by index into `available`, in input order.
 ///
 /// The smallest single scroll that holds exactly `gross` or leaves a rest of at least scroll dust
@@ -203,6 +214,22 @@ mod tests {
             ),
             vec![outpoint(2, 2), outpoint(3, 1)]
         );
+    }
+
+    #[test]
+    fn windows_visit_every_item_within_len_over_size_turns() {
+        let items: Vec<u32> = (0..10).collect();
+        for size in 1..=12 {
+            let turns = items.len().div_ceil(size) as u64;
+            for first in [0, 7, u64::MAX - 20] {
+                let seen: BTreeSet<u32> = (first..first + turns)
+                    .flat_map(|turn| window(&items, size, turn).copied())
+                    .collect();
+                assert_eq!(seen.len(), items.len(), "size {size} from turn {first}");
+            }
+            assert_eq!(window(&items, size, 3).count(), size.min(items.len()));
+        }
+        assert_eq!(window(&[] as &[u32], 5, 9).count(), 0);
     }
 
     #[test]

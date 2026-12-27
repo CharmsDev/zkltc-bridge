@@ -353,6 +353,20 @@ impl World {
         txid
     }
 
+    /// Adds a transaction spending `outpoints` to a payout address, and returns its txid.
+    pub fn spend(&mut self, outpoints: &[LtcOutPoint], seen: Seen) -> [u8; 32] {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: outpoints.iter().map(input).collect(),
+            output: vec![output(&payout_script(), 1_000)],
+        };
+        let raw = consensus::serialize(&tx);
+        let txid = txid_of(&raw);
+        self.ltc.insert(txid, LtcTx { raw, seen });
+        txid
+    }
+
     pub fn set_seen(&mut self, txid: &[u8; 32], seen: Seen) {
         self.ltc.get_mut(txid).expect("a known transaction").seen = seen;
     }
