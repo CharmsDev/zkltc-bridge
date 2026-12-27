@@ -9,11 +9,13 @@ pub mod beacon;
 pub mod blobs;
 pub mod bridge;
 pub mod config;
+pub mod engine;
 pub mod ethereum;
 #[cfg(test)]
 mod fake_http;
 pub mod fees;
 pub mod finality;
+pub mod hints;
 pub mod http;
 pub mod ic;
 pub mod litecoin;

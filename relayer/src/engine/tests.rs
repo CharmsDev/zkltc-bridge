@@ -1,0 +1,768 @@
+//! Whole ticks against the fakes. Every test also checks that the fake canister refused nothing,
+//! which includes any `credit_ltc` or `prove_ltc_final` before finality.
+
+use crate::{
+    beacon::FinalityUpdate,
+    bridge::types::{
+        BridgeError, DepositAddress, DepositId, EthFees, EthUtxoRef, HeldDeposit, LtcOutPoint,
+        LtcSigned, OrderId, RouteId, SignBudget, Step, ToEthStep, ToLtcStep, UtxoState,
+    },
+    finality::FINAL_DEPTH,
+};
+
+use super::{Action, Outcome, Plan, Report, Wait, fakes::*};
+
+const PLACEHOLDER: [u8; 32] = [0xb0; 32];
+const DEPOSIT: u64 = 5_000_000;
+
+fn placeholder_step(nonce: Option<u64>) -> Step {
+    Step::ToEth(ToEthStep::Placeholder {
+        salt: [0; 32],
+        tx_id: PLACEHOLDER,
+        nonce,
+    })
+}
+
+fn beam_out_step(anchor: LtcOutPoint, tx_id: [u8; 32]) -> Step {
+    Step::ToLtc(ToLtcStep::BeamOut {
+        anchor,
+        tx_id,
+        spend_sig: None,
+        nonce: None,
+    })
+}
+
+/// A tick that the fake canister accepted in full.
+fn run(fakes: &Fakes) -> Report {
+    let report = fakes.tick();
+    let lines: Vec<String> = report.entries.iter().map(ToString::to_string).collect();
+    assert!(!report.failed(), "{lines:#?}");
+    assert!(!report.ended_early, "{lines:#?}");
+    let violations = fakes.world.borrow().violations.clone();
+    assert!(violations.is_empty(), "{violations:#?}");
+    report
+}
+
+fn calls(fakes: &Fakes, prefix: &str) -> Vec<String> {
+    fakes
+        .world
+        .borrow()
+        .calls_to(prefix)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn step(fakes: &Fakes, id: OrderId) -> Step {
+    fakes.world.borrow().step(id).clone()
+}
+
+fn variants(fakes: &Fakes, id: OrderId) -> Vec<LtcSigned> {
+    match step(fakes, id) {
+        Step::ToEth(ToEthStep::Lock { variants, .. })
+        | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
+        other => panic!("no variants at {other:?}"),
+    }
+}
+
+fn plan_of(report: &Report, id: OrderId) -> Option<Plan> {
+    report.entries.iter().find_map(|entry| match &entry.action {
+        Action::Order { id: order, plan } if *order == id => Some(plan.clone()),
+        _ => None,
+    })
+}
+
+/// A world with a final Litecoin deposit and an order spending it at `step`.
+fn to_eth_order(step: Step) -> (World, OrderId) {
+    let mut world = World::new();
+    let txid = world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 30),
+    );
+    let deposit = DepositId::Ltc(LtcOutPoint { txid, vout: 0 });
+    let id = world.add_order(TO_ETH, &[(deposit, DEPOSIT)], step);
+    (world, id)
+}
+
+/// An order at the lock step, after the placeholder landed.
+fn lock_order() -> (World, OrderId) {
+    to_eth_order(Step::ToEth(ToEthStep::Lock {
+        placeholder: EthUtxoRef {
+            tx_id: PLACEHOLDER,
+            index: 0,
+        },
+        proven_at: ETH_BLOCK,
+        variants: Vec::new(),
+    }))
+}
+
+/// An order whose placeholder holds nonce 0, signed `age` seconds ago at `fees`.
+fn held_nonce(fees: EthFees, age: u64, signs: SignBudget) -> (Fakes, OrderId) {
+    let (mut world, id) = to_eth_order(placeholder_step(Some(0)));
+    world.add_gas(0, id, fees, NOW - age);
+    world.orders.get_mut(&id).unwrap().order.signs = signs;
+    (Fakes::new(world), id)
+}
+
+fn below(fees: EthFees) -> EthFees {
+    EthFees {
+        max_fee_per_gas: fees.max_fee_per_gas / 2,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas / 2,
+    }
+}
+
+#[test]
+fn submits_missing_period_updates_then_proves_the_implementation() {
+    let mut world = World::new();
+    world.finality = FinalityUpdate {
+        ssz: b"newer".to_vec(),
+        period: 12,
+        execution_block: 200,
+    };
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "beacon.updates"), ["beacon.updates 10 2"]);
+    assert_eq!(
+        calls(&fakes, "submit_eth_updates"),
+        ["submit_eth_updates 2"]
+    );
+    assert_eq!(
+        calls(&fakes, "prove_implementation"),
+        ["prove_implementation 200"]
+    );
+    run(&fakes);
+    assert_eq!(calls(&fakes, "submit_eth_updates").len(), 1);
+    assert_eq!(calls(&fakes, "prove_implementation").len(), 1);
+}
+
+#[test]
+fn submits_the_finality_update_alone_within_a_period() {
+    let mut world = World::new();
+    world.finalize_eth(150);
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert!(calls(&fakes, "beacon.updates").is_empty());
+    assert_eq!(
+        calls(&fakes, "submit_eth_updates"),
+        ["submit_eth_updates 0"]
+    );
+    assert_eq!(
+        calls(&fakes, "prove_implementation"),
+        ["prove_implementation 150"]
+    );
+}
+
+#[test]
+fn posts_fee_inputs_when_half_stale_or_moved() {
+    let mut world = World::new();
+    world.fees.posted.as_mut().unwrap().at = NOW - 1_800;
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "post_fee_inputs").len(), 1);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "post_fee_inputs").len(), 1);
+    fakes.world.borrow_mut().ltc_feerate = 50_000_000;
+    run(&fakes);
+    assert_eq!(calls(&fakes, "post_fee_inputs").len(), 2);
+    let posted = fakes.world.borrow().fees.posted.unwrap();
+    assert_eq!(
+        posted.inputs.ltc_feerate_kvb, 1_000_000,
+        "clamped to the bound"
+    );
+}
+
+#[test]
+fn credits_a_litecoin_deposit_once_it_is_final_and_opens_its_order() {
+    let mut world = World::new();
+    world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 10),
+    );
+    world.open_steps.push_back(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert!(calls(&fakes, "credit_ltc").is_empty());
+    fakes.world.borrow_mut().ltc_tip = LTC_TIP - 10 + FINAL_DEPTH;
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
+    assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    assert_eq!(step(&fakes, 1), placeholder_step(Some(0)));
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
+    assert!(calls(&fakes, "open_order").is_empty());
+}
+
+#[test]
+fn opens_orders_for_deposits_held_from_earlier_ticks() {
+    let mut world = World::new();
+    let txid = world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 30),
+    );
+    world.held.insert(
+        TO_ETH,
+        vec![HeldDeposit {
+            id: DepositId::Ltc(LtcOutPoint { txid, vout: 0 }),
+            amount: DEPOSIT,
+        }],
+    );
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "open_order").len(), 1);
+    assert!(calls(&fakes, "credit_ltc").is_empty());
+    fakes
+        .world
+        .borrow_mut()
+        .open_steps
+        .push_back(placeholder_step(None));
+    run(&fakes);
+    assert_eq!(calls(&fakes, "open_order").len(), 2);
+    assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    assert!(calls(&fakes, "credit_ltc").is_empty());
+}
+
+#[test]
+fn credits_a_plain_payment_to_the_treasury_once() {
+    let mut world = World::new();
+    let txid = world.pay(
+        2,
+        &[(treasury_script(), 50_000)],
+        Seen::Confirmed(LTC_TIP - 30),
+    );
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
+    let world = fakes.world.borrow();
+    assert!(
+        world
+            .treasury
+            .iter()
+            .any(|entry| entry.outpoint == LtcOutPoint { txid, vout: 0 })
+    );
+}
+
+#[test]
+fn credits_an_ethereum_deposit_once_and_opens_its_order() {
+    let mut world = World::new();
+    let utxo = EthUtxoRef {
+        tx_id: [0xd1; 32],
+        index: 0,
+    };
+    let anchor = LtcOutPoint {
+        txid: [0xa0; 32],
+        vout: 0,
+    };
+    world.eth_utxos.insert(ETH_DEPOSIT, vec![(utxo, DEPOSIT)]);
+    world.open_steps.push_back(beam_out_step(
+        anchor,
+        beam_out_tx_id(&[(utxo, DEPOSIT)], &anchor),
+    ));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_eth").len(), 1);
+    assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_eth").len(), 1);
+    assert!(calls(&fakes, "open_order").is_empty());
+}
+
+#[test]
+fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
+    let (world, id) = to_eth_order(placeholder_step(None));
+    let fakes = Fakes::new(world);
+
+    run(&fakes);
+    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.eth_landed.insert(PLACEHOLDER);
+        world.eth_nonce = 1;
+        world.finalize_eth(ETH_BLOCK + 1);
+    }
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
+
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+    assert_eq!(calls(&fakes, "spells.publish").len(), 1);
+    let lock = variants(&fakes, id)[0].txid;
+    assert_eq!(calls(&fakes, "ltc.broadcast").len(), 1);
+
+    let report = run(&fakes);
+    assert_eq!(
+        plan_of(&report, id),
+        Some(Plan::Rebroadcast {
+            txid: lock,
+            replace: false
+        })
+    );
+    assert_eq!(calls(&fakes, "sign_lock").len(), 1);
+
+    fakes
+        .world
+        .borrow_mut()
+        .set_seen(&lock, Seen::Confirmed(LTC_TIP));
+    let report = run(&fakes);
+    assert_eq!(
+        plan_of(&report, id),
+        Some(Plan::Wait(Wait::Final {
+            txid: lock,
+            height: LTC_TIP
+        }))
+    );
+    assert!(calls(&fakes, "prove_ltc_final").is_empty());
+
+    fakes.world.borrow_mut().ltc_tip = LTC_TIP + FINAL_DEPTH;
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Claim { proof: None, .. })
+    ));
+
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "prover.claim"),
+        [format!("prover.claim {id}")]
+    );
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast tx 1.0"]
+    );
+
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.claimed.insert(id);
+        world.eth_nonce = 2;
+        world.finalize_eth(ETH_BLOCK + 2);
+    }
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Delivered { .. })
+    ));
+
+    let report = run(&fakes);
+    assert_eq!(plan_of(&report, id), None);
+    assert!(calls(&fakes, "credit_ltc").is_empty());
+}
+
+#[test]
+fn drives_an_order_to_litecoin_from_beam_out_to_delivered() {
+    let mut world = World::new();
+    let earlier_lock = world.pay(
+        3,
+        &[
+            (treasury_script(), 2_940),
+            (scroll_script(), 6_000_000),
+            (treasury_script(), 100_000),
+        ],
+        Seen::Confirmed(LTC_TIP - 100),
+    );
+    world.add_treasury(
+        LtcOutPoint {
+            txid: earlier_lock,
+            vout: 2,
+        },
+        100_000,
+        UtxoState::Available,
+    );
+    let anchor = LtcOutPoint {
+        txid: world.pay(
+            4,
+            &[(treasury_script(), 50_000)],
+            Seen::Confirmed(LTC_TIP - 90),
+        ),
+        vout: 0,
+    };
+    world.add_treasury(anchor, 50_000, UtxoState::Reserved(1));
+    let utxo = EthUtxoRef {
+        tx_id: [0xd1; 32],
+        index: 0,
+    };
+    let beam_out = beam_out_tx_id(&[(utxo, DEPOSIT)], &anchor);
+    world.eth_utxos.insert(ETH_DEPOSIT, vec![(utxo, DEPOSIT)]);
+    let id = world.add_order(
+        TO_LTC,
+        &[(DepositId::Eth(utxo), DEPOSIT)],
+        beam_out_step(anchor, beam_out),
+    );
+    let fakes = Fakes::new(world);
+
+    run(&fakes);
+    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.eth_landed.insert(beam_out);
+        world.eth_utxos.clear();
+        world.eth_nonce = 1;
+        world.finalize_eth(ETH_BLOCK + 1);
+    }
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "certify_beam_out"),
+        [format!("certify_beam_out {id}")]
+    );
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToLtc(ToLtcStep::Unlock { .. })
+    ));
+
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_unlock"), [format!("sign_unlock {id}")]);
+    let unlock = &variants(&fakes, id)[0];
+    assert_eq!(
+        unlock.scroll_inputs,
+        [LtcOutPoint {
+            txid: earlier_lock,
+            vout: 1
+        }]
+    );
+    let unlock = unlock.txid;
+
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.set_seen(&unlock, Seen::Confirmed(LTC_TIP));
+        world.ltc_tip = LTC_TIP + FINAL_DEPTH;
+    }
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToLtc(ToLtcStep::Delivered { .. })
+    ));
+    let report = run(&fakes);
+    assert_eq!(plan_of(&report, id), None);
+    assert!(calls(&fakes, "credit_ltc").is_empty());
+}
+
+#[test]
+fn rebroadcasts_a_dropped_lock_variant_while_the_budget_waits() {
+    let (world, id) = lock_order();
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let lock = variants(&fakes, id)[0].txid;
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.set_seen(&lock, Seen::Dropped);
+        world.now += 60;
+    }
+    let report = run(&fakes);
+    assert_eq!(
+        plan_of(&report, id),
+        Some(Plan::Rebroadcast {
+            txid: lock,
+            replace: false
+        })
+    );
+    assert_eq!(calls(&fakes, "sign_lock").len(), 1);
+    assert_eq!(fakes.world.borrow().ltc[&lock].seen, Seen::Mempool);
+}
+
+#[test]
+fn replaces_a_refused_lock_variant_at_a_higher_rate() {
+    let (world, id) = lock_order();
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let first = variants(&fakes, id)[0].clone();
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.set_seen(&first.txid, Seen::Dropped);
+        world.ltc_refused.insert(first.txid);
+        world.ltc_feerate *= 2;
+        world.now += 700;
+    }
+    let report = run(&fakes);
+    assert_eq!(
+        plan_of(&report, id),
+        Some(Plan::Rebroadcast {
+            txid: first.txid,
+            replace: true
+        })
+    );
+    let signed = variants(&fakes, id);
+    assert_eq!(signed.len(), 2);
+    let second = &signed[1];
+    assert!(
+        u128::from(second.miner_fee) * u128::from(first.vsize_bound)
+            > u128::from(first.miner_fee) * u128::from(second.vsize_bound)
+    );
+    assert_eq!(fakes.world.borrow().ltc[&second.txid].seen, Seen::Mempool);
+}
+
+#[test]
+fn a_new_lock_variant_waits_for_a_higher_fee_rate() {
+    let (world, id) = lock_order();
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let first = variants(&fakes, id)[0].txid;
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.set_seen(&first, Seen::Dropped);
+        world.ltc_refused.insert(first);
+        world.now += 700;
+    }
+    let report = fakes.tick();
+    let outcome = report
+        .entries
+        .iter()
+        .find(|entry| matches!(entry.action, Action::Order { .. }))
+        .map(|entry| entry.outcome.clone());
+    assert!(matches!(outcome, Some(Outcome::Idle(_))), "{outcome:?}");
+    assert_eq!(variants(&fakes, id).len(), 1);
+}
+
+#[test]
+fn retries_a_busy_sign_lock_with_the_same_transaction() {
+    let (mut world, id) = lock_order();
+    world.sign_errors.push_back(BridgeError::Busy);
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_lock").len(), 2);
+    assert_eq!(calls(&fakes, "prover.lock").len(), 1);
+    assert_eq!(variants(&fakes, id).len(), 1);
+}
+
+#[test]
+fn signs_a_replacement_when_fees_rise() {
+    let current = World::new().current_eth_fees();
+    let signs = SignBudget {
+        variants: 1,
+        last_signed_at: NOW - 700,
+    };
+    let (fakes, id) = held_nonce(below(current), 100, signs);
+    let report = run(&fakes);
+    assert_eq!(
+        plan_of(&report, id),
+        Some(Plan::Wait(Wait::Mined { nonce: 0 }))
+    );
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.1"]);
+    assert!(calls(&fakes, "cancel_eth").is_empty());
+}
+
+#[test]
+fn rebroadcasts_when_fees_hold() {
+    let current = World::new().current_eth_fees();
+    let signs = SignBudget {
+        variants: 1,
+        last_signed_at: NOW - 700,
+    };
+    let (fakes, _) = held_nonce(current, 100, signs);
+    run(&fakes);
+    assert!(calls(&fakes, "sign_eth").is_empty());
+    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+}
+
+#[test]
+fn cancels_a_stuck_nonce_once_the_holder_cannot_sign() {
+    let current = World::new().current_eth_fees();
+    let spent = SignBudget {
+        variants: 8,
+        last_signed_at: NOW - 2_000,
+    };
+    let (fakes, _) = held_nonce(below(current), 2_000, spent);
+    run(&fakes);
+    assert!(calls(&fakes, "sign_eth").is_empty());
+    assert_eq!(calls(&fakes, "cancel_eth"), ["cancel_eth 0"]);
+    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast cancel 0.0"]);
+}
+
+#[test]
+fn signs_again_after_the_nonce_clears() {
+    let current = World::new().current_eth_fees();
+    let signs = SignBudget {
+        variants: 1,
+        last_signed_at: NOW - 100,
+    };
+    let (fakes, id) = held_nonce(current, 100, signs);
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.eth_nonce = 1;
+        world.finalize_eth(ETH_BLOCK + 1);
+    }
+    run(&fakes);
+    assert_eq!(calls(&fakes, "prove_eth"), [format!("prove_eth {id}")]);
+    assert_eq!(step(&fakes, id), placeholder_step(None));
+    assert!(calls(&fakes, "sign_eth").is_empty());
+
+    fakes.world.borrow_mut().now += 600;
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+    assert_eq!(step(&fakes, id), placeholder_step(Some(1)));
+    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 1.0"]);
+}
+
+#[test]
+fn stops_once_the_subrequest_budget_is_spent() {
+    let (mut world, _) = to_eth_order(placeholder_step(None));
+    world.ltc_down = Some("Too many subrequests.".to_string());
+    let fakes = Fakes::new(world);
+    let report = fakes.tick();
+    assert!(report.ended_early);
+    let last = report.entries.last().expect("an entry");
+    assert!(matches!(last.action, Action::WatchLitecoin { .. }));
+    assert!(matches!(last.outcome, Outcome::Failed(_)));
+    assert!(calls(&fakes, "sign_eth").is_empty());
+}
+
+const HINTED_DEST: &str = "0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
+const HINTED_LTC_DEST: &str = "ltc1qhinted";
+
+/// A world where `TO_ETH` is unstored and the relayer holds the hint for its deposit address.
+fn hinted_to_eth() -> World {
+    let mut world = World::new();
+    let route = world.unstore(TO_ETH, HINTED_DEST);
+    world
+        .hints
+        .insert(route.route.deposit, HINTED_DEST.to_string());
+    world
+}
+
+#[test]
+fn credits_a_first_litecoin_deposit_through_its_hint_then_drops_the_hint() {
+    let mut world = hinted_to_eth();
+    let txid = world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 10),
+    );
+    world.open_steps.push_back(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert!(calls(&fakes, "credit_ltc").is_empty(), "not final yet");
+    fakes.world.borrow_mut().ltc_tip = LTC_TIP - 10 + FINAL_DEPTH;
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "credit_ltc"),
+        [format!(
+            "credit_ltc {} naming {HINTED_DEST}",
+            crate::litecoin::display_hex(&txid)
+        )]
+    );
+    assert!(fakes.world.borrow().stores(TO_ETH));
+    assert!(calls(&fakes, "sign_eth").is_empty(), "driven next tick");
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    assert_eq!(calls(&fakes, "hints.remove").len(), 1);
+    assert!(fakes.world.borrow().hints.is_empty());
+    assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
+}
+
+#[test]
+fn credits_a_first_ethereum_deposit_through_its_hint() {
+    let mut world = World::new();
+    let route = world.unstore(TO_LTC, HINTED_LTC_DEST);
+    world
+        .hints
+        .insert(route.route.deposit, HINTED_LTC_DEST.to_string());
+    let utxo = EthUtxoRef {
+        tx_id: [0xd1; 32],
+        index: 0,
+    };
+    world.eth_utxos.insert(ETH_DEPOSIT, vec![(utxo, DEPOSIT)]);
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "credit_eth"),
+        [format!(
+            "credit_eth {} naming {HINTED_LTC_DEST}",
+            hex::encode(utxo.tx_id)
+        )]
+    );
+    assert!(fakes.world.borrow().stores(TO_LTC));
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_eth").len(), 1);
+    assert!(fakes.world.borrow().hints.is_empty());
+}
+
+#[test]
+fn credits_a_hinted_output_of_a_transaction_whose_other_output_is_credited() {
+    let mut world = World::new();
+    let other = vec![0x00, 0x14, 0x77, 0x77];
+    let mut unstored = world.unstore(TO_ETH, HINTED_DEST);
+    unstored.route.deposit = DepositAddress::Litecoin(other.clone());
+    world.unstored = vec![unstored.clone()];
+    let mut stored = unstored;
+    stored.id = RouteId([7; 32]);
+    stored.destination = String::new();
+    stored.route.deposit = DepositAddress::Litecoin(deposit_script());
+    world.routes.push(stored);
+    let txid = world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT), (other.clone(), DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 30),
+    );
+    world.open_steps.push_back(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "credit_ltc").len(),
+        1,
+        "the stored route's output"
+    );
+    assert!(
+        fakes.world.borrow().orders.contains_key(&1),
+        "the credit opened its order"
+    );
+    fakes
+        .world
+        .borrow_mut()
+        .hints
+        .insert(DepositAddress::Litecoin(other), HINTED_DEST.to_string());
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "credit_ltc")[1],
+        format!(
+            "credit_ltc {} naming {HINTED_DEST}",
+            crate::litecoin::display_hex(&txid)
+        )
+    );
+    let world = fakes.world.borrow();
+    assert!(world.stores(TO_ETH));
+    assert!(
+        world.held[&TO_ETH]
+            .iter()
+            .any(|deposit| { deposit.id == DepositId::Ltc(LtcOutPoint { txid, vout: 1 }) })
+    );
+}
+
+#[test]
+fn a_failing_hint_store_leaves_the_rest_of_the_tick() {
+    let (mut world, _) = to_eth_order(placeholder_step(None));
+    world.hints_down = Some("KV is down".to_string());
+    let fakes = Fakes::new(world);
+    let report = fakes.tick();
+    assert!(!report.ended_early);
+    assert!(report.entries.iter().any(|entry| {
+        matches!(entry.action, Action::Hints) && matches!(entry.outcome, Outcome::Failed(_))
+    }));
+    assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    assert!(fakes.world.borrow().violations.is_empty());
+}
+
+#[test]
+fn reads_hints_after_driving_the_orders() {
+    let (mut world, _) = to_eth_order(placeholder_step(None));
+    world.hints.insert(
+        DepositAddress::Litecoin(vec![0x00, 0x14, 0x55]),
+        HINTED_DEST.to_string(),
+    );
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let world = fakes.world.borrow();
+    let at = |call: &str| {
+        world
+            .calls
+            .iter()
+            .position(|logged| logged.starts_with(call))
+    };
+    assert!(at("sign_eth").unwrap() < at("hints.list").unwrap());
+}
