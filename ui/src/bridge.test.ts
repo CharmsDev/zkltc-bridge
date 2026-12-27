@@ -86,7 +86,12 @@ function routeView(quote: RouteView["quote"]): RouteView {
 }
 
 const quote = {
-  pricing: { fee_floor: 100_000n, min_amount: 20_000_000n, total_cost: 20_000n },
+  pricing: {
+    fee_floor: 100_000n,
+    tier1_threshold: 20_000_000n,
+    tier2_threshold: 40_000_000n,
+    total_cost: 20_000n,
+  },
   inputs,
   expires_at: 1_800_000_000n,
 };
@@ -182,7 +187,13 @@ describe("openRoute", () => {
       id: ROUTE,
       destination: ETH,
       depositAddress: "rltc1qdeposit",
-      quote: { minAmount: 20_000_000n, feeFloor: 100_000n, expiresAt: 1_800_000_000_000 },
+      quote: {
+        totalCost: 20_000n,
+        feeFloor: 100_000n,
+        tier1Threshold: 20_000_000n,
+        tier2Threshold: 40_000_000n,
+        expiresAt: 1_800_000_000_000,
+      },
     });
   });
 
@@ -331,14 +342,20 @@ describe("helpers", () => {
     assert.equal(formatLtc(123_456_789_012n), "1234.56789012");
   });
 
-  const live: Quote = { minAmount: 20_000_000n, feeFloor: 100_000n, expiresAt: 1_000 };
+  const live: Quote = {
+    totalCost: 20_000n,
+    feeFloor: 100_000n,
+    tier1Threshold: 20_000_000n,
+    tier2Threshold: 40_000_000n,
+    expiresAt: 1_000,
+  };
 
-  test("shortfall is what the held amount lacks to reach the minimum", () => {
-    assert.equal(shortfall(10_000_000n, live), 10_000_000n);
-    assert.equal(shortfall(0n, live), 20_000_000n);
-    assert.equal(shortfall(20_000_000n, live), 0n);
-    assert.equal(shortfall(30_000_000n, live), 0n);
-    assert.equal(shortfall(10_000_000n, undefined), 0n);
+  test("shortfall is what the held amount lacks to cover the fee", () => {
+    assert.equal(shortfall(50_000n, live), 50_001n);
+    assert.equal(shortfall(0n, live), 100_001n);
+    assert.equal(shortfall(100_000n, live), 1n);
+    assert.equal(shortfall(100_001n, live), 0n);
+    assert.equal(shortfall(50_000n, undefined), 0n);
   });
 
   test("quoteIsLive is true only before the quote expires", () => {

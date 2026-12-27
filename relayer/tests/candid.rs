@@ -109,7 +109,8 @@ fn quote() -> fees::Quote {
         pricing: fees::Pricing {
             total_cost: 600_000,
             fee_floor: 3_000_000,
-            min_amount: 600_000_000,
+            tier1_threshold: 600_000_000,
+            tier2_threshold: 1_200_000_000,
         },
         expires_at: 1_800_000_600,
     }

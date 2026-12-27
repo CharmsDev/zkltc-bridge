@@ -848,7 +848,7 @@ fn the_relayer_delivers_litecoin_deposits_as_zkltc() {
     let Step::ToEth(ToEthStep::Delivered { claim, .. }) = order.step else {
         panic!("{log:#?}");
     };
-    assert_eq!(order.net, 104_475_000, "{log:#?}");
+    assert_eq!(order.net, 104_640_300, "{log:#?}");
     let chain = sim.world.ethereum.borrow();
     let calls: Vec<&Vec<u8>> = chain.mined.values().collect();
     assert_eq!(calls.len(), 2, "a placeholder and a claim: {log:#?}");

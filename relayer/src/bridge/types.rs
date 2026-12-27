@@ -140,7 +140,8 @@ pub struct FeeState {
 pub struct Pricing {
     pub total_cost: u64,
     pub fee_floor: u64,
-    pub min_amount: u64,
+    pub tier1_threshold: u64,
+    pub tier2_threshold: u64,
 }
 
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

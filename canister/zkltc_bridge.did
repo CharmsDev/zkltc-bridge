@@ -249,7 +249,8 @@ type OrderView = record {
 type Posted = record { at : nat64; inputs : FeeInputs };
 type Pricing = record {
   fee_floor : nat64;
-  min_amount : nat64;
+  tier1_threshold : nat64;
+  tier2_threshold : nat64;
   total_cost : nat64;
 };
 // The fee rule a route shows for one deposit at the current fee inputs. It binds nothing: an

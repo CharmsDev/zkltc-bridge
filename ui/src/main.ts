@@ -133,9 +133,9 @@ function heldLine(held: bigint, quote: Quote | undefined, text: ChainText): stri
   const missing = shortfall(held, quote);
   if (quote && missing > 0n) {
     return [
-      `${received}, below the minimum, so the bridge holds it.`,
-      `Each deposit raises the minimum, so topping up by ${formatLtc(missing)} ${text.send} may fall short.`,
-      `A single deposit of at least ${formatLtc(quote.minAmount)} ${text.send} starts the transfer on its own.`,
+      `${received}, which does not cover the fee, so the bridge holds it.`,
+      `Each extra deposit raises the fee, so topping up by ${formatLtc(missing)} ${text.send} may fall short.`,
+      `A single deposit above ${formatLtc(quote.feeFloor)} ${text.send} can start the transfer on its own.`,
     ].join(" ");
   }
   if (notLive) {
@@ -193,8 +193,12 @@ function renderOpen(open: OpenView): void {
   quoteList.hidden = quote === undefined;
   noQuote.hidden = quote !== undefined;
   if (quote) {
-    minimum.textContent = `Minimum ${formatLtc(quote.minAmount)} ${text.send}`;
-    fee.textContent = `Fee 0.5% of the amount, at least ${formatLtc(quote.feeFloor)} ${text.send}`;
+    minimum.textContent = `No minimum. The amount must cover the fee and leave a payable remainder.`;
+    fee.textContent = [
+      `Fee ${formatLtc(quote.feeFloor)} ${text.send} below ${formatLtc(quote.tier1Threshold)}`,
+      `0.5% from ${formatLtc(quote.tier1Threshold)} through ${formatLtc(quote.tier2Threshold)}`,
+      `then ${formatLtc(quote.feeFloor * 2n)} plus 0.25% of the amount above ${formatLtc(quote.tier2Threshold)} ${text.send}`,
+    ].join(". ");
     const until = new Date(quote.expiresAt).toLocaleTimeString();
     expiry.textContent = `Fees at current network prices. The page checks them again at ${until}.`;
   }

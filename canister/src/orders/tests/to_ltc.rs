@@ -184,7 +184,7 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
     let order = b.order(id);
     assert_eq!(
         (order.gross, order.fee, order.net),
-        (GROSS, 500_000, 99_500_000)
+        (GROSS, 332_150, 99_667_850)
     );
     assert_eq!(order.deposits, [DepositId::Eth(utxo)]);
     assert_eq!(
@@ -277,13 +277,13 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
     assert_eq!(
         state::treasury_utxo(&outpoint(&unlock, 1)),
         Some(LtcUtxo {
-            value: 10_000 + 500_000 - ltc_fx::UNLOCK_MINER_FEE,
+            value: 10_000 + 332_150 - ltc_fx::UNLOCK_MINER_FEE,
             state: UtxoState::Available,
         })
     );
 
     let totals = state::fee_state().totals;
-    assert_eq!(totals.fees, 500_000);
+    assert_eq!(totals.fees, 332_150);
     assert_eq!(totals.ltc_miner, ltc_fx::UNLOCK_MINER_FEE);
     assert_eq!(totals.dust, 0);
     assert_eq!(totals.eth_gas, 7_500);
@@ -466,7 +466,7 @@ fn orders_open_only_once_the_payout_clears_the_dust_limit() {
     fund_treasury(&b, 0xa0, &[10_000]);
     let dust = ltc::dust_limit(&payout_script());
     let pricing = fees::pricing(fees::total_cost(Direction::ToLtc, 1, &cheap, &bounds.gas));
-    let small = pricing.min_amount;
+    let small = pricing.fee_floor + dust - 1;
     assert!(small - fees::fee(small, &pricing).unwrap() < dust);
 
     let (first, credited) = deposit_to(&mut b, &route, 0xe1, small);
