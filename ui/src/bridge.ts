@@ -123,16 +123,14 @@ function stageOf(step: Step): Stage {
   return "ToEth" in step ? lookup(toEthStages, step.ToEth) : lookup(toLtcStages, step.ToLtc);
 }
 
-const MIN_NET = 3_300n;
-
-function parseQuote(quote: CandidQuote | undefined): Quote | undefined {
+function parseQuote(quote: CandidQuote | undefined, minNet: bigint): Quote | undefined {
   return (
     quote && {
       totalCost: quote.pricing.total_cost,
       feeFloor: quote.pricing.fee_floor,
       tier1Threshold: quote.pricing.tier1_threshold,
       tier2Threshold: quote.pricing.tier2_threshold,
-      minNet: MIN_NET,
+      minNet,
       expiresAt: Number(quote.expires_at) * 1000,
     }
   );
@@ -143,8 +141,29 @@ function parseRoute(view: RouteView): Route {
     id: view.id,
     destination: view.destination,
     depositAddress: view.deposit_address,
-    quote: parseQuote(view.quote[0]),
+    quote: parseQuote(view.quote[0], payoutDust(view)),
   };
+}
+
+function payoutDust(view: RouteView): bigint {
+  if ("Ethereum" in view.route.dest) {
+    return 3_300n;
+  }
+  const address = view.destination.trim();
+  const lower = address.toLowerCase();
+  if (lower.startsWith("ltc1p") || lower.startsWith("tltc1p") || lower.startsWith("rltc1p")) {
+    return 3_300n;
+  }
+  if (lower.startsWith("ltc1q") || lower.startsWith("tltc1q") || lower.startsWith("rltc1q")) {
+    return address.length <= 45 ? 2_940n : 3_300n;
+  }
+  if (/^[Lmn]/.test(address)) {
+    return 5_460n;
+  }
+  if (/^[M32Q]/.test(address)) {
+    return 5_400n;
+  }
+  return 5_460n;
 }
 
 function summarize({ id, order }: OrderView): OrderSummary {
@@ -264,6 +283,43 @@ export function shortfall(held: bigint, quote: Quote | undefined): bigint {
   if (!quote) {
     return 0n;
   }
-  const need = quote.feeFloor + quote.minNet;
+  const need = minimumSingle(quote);
   return held < need ? need - held : 0n;
+}
+
+export function minimumSingle(quote: Quote): bigint {
+  let low = 0n;
+  let high = quote.feeFloor + quote.minNet;
+  while (!payable(high, quote)) {
+    high *= 2n;
+  }
+  while (low + 1n < high) {
+    const mid = (low + high) / 2n;
+    if (payable(mid, quote)) {
+      high = mid;
+    } else {
+      low = mid;
+    }
+  }
+  return high;
+}
+
+function payable(amount: bigint, quote: Quote): boolean {
+  const fee = quotedFee(amount, quote);
+  return fee !== undefined && amount - fee >= quote.minNet;
+}
+
+function quotedFee(amount: bigint, quote: Quote): bigint | undefined {
+  const scheduled =
+    amount < quote.tier1Threshold
+      ? quote.feeFloor
+      : amount <= quote.tier2Threshold
+        ? ceilDiv(amount * 5n, 1_000n)
+        : quote.feeFloor * 2n + ceilDiv((amount - quote.tier2Threshold) * 25n, 10_000n);
+  const fee = scheduled > quote.feeFloor ? scheduled : quote.feeFloor;
+  return fee <= amount ? fee : undefined;
+}
+
+function ceilDiv(numerator: bigint, denominator: bigint): bigint {
+  return (numerator + denominator - 1n) / denominator;
 }

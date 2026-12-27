@@ -198,6 +198,23 @@ describe("openRoute", () => {
     });
   });
 
+  test("uses the Litecoin payout dust of the destination script", async () => {
+    const bridge = createBridge(
+      fakeCanister({
+        openRoute: () => ({
+          ...routeView([quote]),
+          destination: "LhK2kQwiaAvhjWY799cZvMyYwnQAcxkarr",
+          route: {
+            dest: { Litecoin: bytes(25) },
+            deposit: { Ethereum: bytes(20) },
+            deposit_key: bytes(33),
+          },
+        }),
+      }).actor,
+    );
+    assert.equal((await bridge.openRoute("litecoin", "LhK2kQwiaAvhjWY799cZvMyYwnQAcxkarr")).quote?.minNet, 5_460n);
+  });
+
   test("gives no quote when the route has none", async () => {
     const bridge = createBridge(fakeCanister({ openRoute: () => routeView([]) }).actor);
     assert.equal((await bridge.openRoute("ethereum", "0x1")).quote, undefined);
@@ -359,6 +376,19 @@ describe("helpers", () => {
     assert.equal(shortfall(103_299n, live), 1n);
     assert.equal(shortfall(103_300n, live), 0n);
     assert.equal(shortfall(50_000n, undefined), 0n);
+  });
+
+  test("shortfall follows the tiered fee when the floor plus dust crosses a breakpoint", () => {
+    const tiny: Quote = {
+      totalCost: 1n,
+      feeFloor: 5n,
+      tier1Threshold: 1_000n,
+      tier2Threshold: 2_000n,
+      minNet: 3_300n,
+      expiresAt: 1_000,
+    };
+    assert.equal(shortfall(3_305n, tiny), 9n);
+    assert.equal(shortfall(3_314n, tiny), 0n);
   });
 
   test("quoteIsLive is true only before the quote expires", () => {

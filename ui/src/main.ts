@@ -4,6 +4,7 @@ import {
   formatLtc,
   isDelivered,
   quoteIsLive,
+  minimumSingle,
   shortfall,
   type Bridge,
   type Chain,
@@ -135,7 +136,7 @@ function heldLine(held: bigint, quote: Quote | undefined, text: ChainText): stri
     return [
       `${received}, which does not cover the fee, so the bridge holds it.`,
       `Each extra deposit raises the fee, so topping up by ${formatLtc(missing)} ${text.send} may fall short.`,
-      `A single deposit of at least ${formatLtc(quote.feeFloor + quote.minNet)} ${text.send} can start the transfer on its own.`,
+      `A single deposit of at least ${formatLtc(minimumSingle(quote))} ${text.send} can start the transfer on its own.`,
     ].join(" ");
   }
   if (notLive) {
