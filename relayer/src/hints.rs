@@ -24,8 +24,11 @@ pub const HINT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Hints one Workers KV list call returns at most.
 const KV_PAGE: u64 = 1_000;
 
-/// The KV key of the list cursor where the next batch of hints starts. It is no hint key, so a
-/// listing skips it.
+/// What every hint key starts with. Listings take only these keys, so the namespace's other
+/// entries cost a listing nothing.
+const PREFIX: &str = "hint:";
+
+/// The KV key of the list cursor where the next batch of hints starts.
 const CURSOR: &str = "cursor";
 
 /// The destination of the route whose deposit address is `deposit`, as `open_route` prints it.
@@ -76,18 +79,18 @@ pub async fn register<C: Canister>(
     Ok(route)
 }
 
-/// The KV key of a hint: `ltc:` and the deposit `scriptPubKey`, or `eth:` and the deposit
-/// address, in lowercase hex.
+/// The KV key of a hint: `hint:ltc:` and the deposit `scriptPubKey`, or `hint:eth:` and the
+/// deposit address, in lowercase hex.
 pub fn key(deposit: &DepositAddress) -> String {
     match deposit {
-        DepositAddress::Litecoin(script) => format!("ltc:{}", hex::encode(script)),
-        DepositAddress::Ethereum(address) => format!("eth:{}", hex::encode(address.0)),
+        DepositAddress::Litecoin(script) => format!("{PREFIX}ltc:{}", hex::encode(script)),
+        DepositAddress::Ethereum(address) => format!("{PREFIX}eth:{}", hex::encode(address.0)),
     }
 }
 
 /// The deposit address `key` names, if it is a hint key.
 pub fn parse_key(key: &str) -> Option<DepositAddress> {
-    let (chain, bytes) = key.split_once(':')?;
+    let (chain, bytes) = key.strip_prefix(PREFIX)?.split_once(':')?;
     let bytes = hex::decode(bytes).ok()?;
     match chain {
         "ltc" => Some(DepositAddress::Litecoin(bytes)),
@@ -113,18 +116,23 @@ impl<'a, H> KvHints<'a, H> {
         Self { kv, budget }
     }
 
-    /// Up to `limit` hints from `cursor` on, and the cursor after them unless the listing
-    /// reached the last key.
+    /// The hints among the next `limit` hint keys from `cursor` on, and the cursor after them
+    /// unless the listing reached the last key.
     async fn list(
         &self,
         mut cursor: Option<String>,
         limit: usize,
     ) -> anyhow::Result<(Vec<Hint>, Option<String>)> {
         let mut hints = Vec::new();
-        while hints.len() < limit {
+        let mut listed = 0;
+        while listed < limit {
             self.budget.charge()?;
-            let wanted = (limit - hints.len()) as u64;
-            let mut list = self.kv.list().limit(KV_PAGE.min(wanted));
+            let wanted = (limit - listed) as u64;
+            let mut list = self
+                .kv
+                .list()
+                .prefix(PREFIX.to_string())
+                .limit(KV_PAGE.min(wanted));
             if let Some(cursor) = cursor.take() {
                 list = list.cursor(cursor);
             }
@@ -133,6 +141,7 @@ impl<'a, H> KvHints<'a, H> {
                 .await
                 .map_err(|err| anyhow!("{err}"))
                 .context("listing hints")?;
+            listed += page.keys.len();
             hints.extend(page.keys.into_iter().filter_map(|key| {
                 let metadata: Metadata = serde_json::from_value(key.metadata?).ok()?;
                 Some(Hint {
@@ -279,8 +288,8 @@ mod tests {
     fn keys_round_trip_both_deposit_kinds() {
         let litecoin = DepositAddress::Litecoin(vec![0x00, 0x14, 0xab]);
         let ethereum = DepositAddress::Ethereum(EthAddress([0xcd; 20]));
-        assert_eq!(key(&litecoin), "ltc:0014ab");
-        assert_eq!(key(&ethereum), format!("eth:{}", "cd".repeat(20)));
+        assert_eq!(key(&litecoin), "hint:ltc:0014ab");
+        assert_eq!(key(&ethereum), format!("hint:eth:{}", "cd".repeat(20)));
         assert_eq!(parse_key(&key(&litecoin)), Some(litecoin));
         assert_eq!(parse_key(&key(&ethereum)), Some(ethereum));
     }
@@ -288,8 +297,21 @@ mod tests {
     #[test]
     fn foreign_keys_are_not_hints() {
         let unsigned = unsigned::key(&[0xab; 32]);
-        for key in ["", "ltc", "ltc:zz", "eth:00", "eth:", "btc:00", &unsigned] {
+        for key in [
+            "",
+            "hint:",
+            "hint:ltc",
+            "hint:ltc:zz",
+            "hint:eth:00",
+            "hint:eth:",
+            "hint:btc:00",
+            "ltc:0014ab",
+            CURSOR,
+            &unsigned,
+        ] {
             assert_eq!(parse_key(key), None, "{key}");
         }
+        assert!(!CURSOR.starts_with(PREFIX));
+        assert!(!unsigned.starts_with(PREFIX));
     }
 }

@@ -23,7 +23,7 @@ curl -X POST https://<worker host>/destinations -H 'Content-Type: application/js
 # {"deposit_address":"ltc1q...","destination":"0x..."}
 ```
 
-The same namespace keeps the list cursor where the next tick's hints start, under `cursor`, and the unsigned bytes of each Litecoin variant the relayer builds, under `tx:<txid>`, for 30 days. The canister signs a variant's inputs in batches, so when a tick ends partway, the next tick sends the same bytes and the canister signs only what is missing.
+Hint keys start with `hint:`, and each tick lists only that prefix. The same namespace keeps the list cursor where the next tick's hints start, under `cursor`, and the unsigned bytes of each Litecoin variant the relayer builds, under `tx:<txid>`, for 30 days. The canister signs a variant's inputs in batches, so when a tick ends partway, the next tick sends the same bytes and the canister signs only what is missing.
 
 Spells are proven on teeVM with the `charms` library and the relayer's ICP identity, and published to `charms_blobs` through a cycles wallet. The zkLTC app's wasm is downloaded from `ZKLTC_APP_WASM_URL` only when a tick proves, and must hash to the bridge's `zkltc_vk`.
 
