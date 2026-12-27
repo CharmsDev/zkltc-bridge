@@ -143,6 +143,8 @@ struct World {
     spells: RefCell<BTreeMap<[u8; 32], Vec<u8>>>,
     /// The relayer's Workers KV hints.
     hints: RefCell<BTreeMap<mirror::DepositAddress, String>>,
+    /// The key of the last hint `Hints::next` returned, while hints after it remain.
+    hints_cursor: RefCell<Option<String>>,
     /// The relayer's Workers KV unsigned variants, by txid.
     unsigned: RefCell<BTreeMap<[u8; 32], UnsignedTx>>,
 }
@@ -167,6 +169,7 @@ impl World {
             }),
             spells: RefCell::new(BTreeMap::new()),
             hints: RefCell::new(BTreeMap::new()),
+            hints_cursor: RefCell::new(None),
             unsigned: RefCell::new(BTreeMap::new()),
         })
     }
@@ -627,18 +630,27 @@ impl SpellStore for Spells {
 struct Kv(Rc<World>);
 
 impl Hints for Kv {
-    async fn list(&self, limit: usize) -> anyhow::Result<Vec<Hint>> {
-        Ok(self
+    async fn next(&self, limit: usize) -> anyhow::Result<Vec<Hint>> {
+        let mut cursor = self.0.hints_cursor.borrow_mut();
+        let mut listed: Vec<(String, Hint)> = self
             .0
             .hints
             .borrow()
             .iter()
-            .take(limit)
-            .map(|(deposit, destination)| Hint {
-                deposit: deposit.clone(),
-                destination: destination.clone(),
+            .map(|(deposit, destination)| {
+                let hint = Hint {
+                    deposit: deposit.clone(),
+                    destination: destination.clone(),
+                };
+                (hints::key(deposit), hint)
             })
-            .collect())
+            .filter(|(key, _)| cursor.as_ref().is_none_or(|after| key > after))
+            .collect();
+        listed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let more = listed.len() > limit;
+        listed.truncate(limit);
+        *cursor = listed.last().filter(|_| more).map(|(key, _)| key.clone());
+        Ok(listed.into_iter().map(|(_, hint)| hint).collect())
     }
 
     async fn put(&self, hint: &Hint) -> anyhow::Result<()> {

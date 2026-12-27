@@ -72,13 +72,10 @@ pub struct TickConfig {
     /// Confirmed gas wallet nonces, below the confirmed nonce, searched for a mined claim that
     /// failed.
     pub claim_history: u64,
-    /// Destination hints one tick lists at most, 1,000 per Workers KV list call. Workers KV
-    /// allows 1,000 operations per invocation.
-    pub hints_listed: usize,
-    /// Pending hints one tick watches at most. Each tick takes the next window of the listed
-    /// hints, so every hint is watched within `ceil(pending / hints_watched)` ticks.
+    /// Destination hints one tick takes. Each tick continues the listing where the last one
+    /// stopped, so every hint is visited within `ceil(hints / hints_watched)` ticks.
     pub hints_watched: usize,
-    /// Hints of stored routes one tick removes at most.
+    /// Hints of stored routes one tick removes at most. The batch's other hints are watched.
     pub hint_removals: usize,
 }
 
@@ -90,7 +87,6 @@ impl Default for TickConfig {
             sign_attempts: 3,
             scroll_lookups: 32,
             claim_history: 32,
-            hints_listed: 100_000,
             hints_watched: 1_000,
             hint_removals: 100,
         }

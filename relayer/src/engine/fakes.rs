@@ -122,6 +122,8 @@ pub struct World {
     pub hints: BTreeMap<DepositAddress, String>,
     /// The error every hint store call fails with.
     pub hints_down: Option<String>,
+    /// The key of the last hint `Hints::next` returned, while hints after it remain.
+    pub hints_cursor: Option<String>,
     /// The relayer's unsigned variants, by txid.
     pub unsigned: BTreeMap<[u8; 32], UnsignedTx>,
     pub orders: BTreeMap<OrderId, OrderView>,
@@ -270,6 +272,7 @@ impl World {
             unstored: Vec::new(),
             hints: BTreeMap::new(),
             hints_down: None,
+            hints_cursor: None,
             unsigned: BTreeMap::new(),
             orders: BTreeMap::new(),
             treasury: Vec::new(),
@@ -1460,21 +1463,29 @@ impl Unsigned for Fake {
 }
 
 impl Hints for Fake {
-    async fn list(&self, limit: usize) -> anyhow::Result<Vec<Hint>> {
+    async fn next(&self, limit: usize) -> anyhow::Result<Vec<Hint>> {
         let mut world = self.0.borrow_mut();
         if let Some(err) = &world.hints_down {
             anyhow::bail!("{err}");
         }
-        world.calls.push("hints.list".to_string());
-        Ok(world
+        world.calls.push("hints.next".to_string());
+        let mut listed: Vec<(String, Hint)> = world
             .hints
             .iter()
-            .take(limit)
-            .map(|(deposit, destination)| Hint {
-                deposit: deposit.clone(),
-                destination: destination.clone(),
+            .map(|(deposit, destination)| {
+                let hint = Hint {
+                    deposit: deposit.clone(),
+                    destination: destination.clone(),
+                };
+                (hints::key(deposit), hint)
             })
-            .collect())
+            .filter(|(key, _)| world.hints_cursor.as_ref().is_none_or(|after| key > after))
+            .collect();
+        listed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let more = listed.len() > limit;
+        listed.truncate(limit);
+        world.hints_cursor = listed.last().filter(|_| more).map(|(key, _)| key.clone());
+        Ok(listed.into_iter().map(|(_, hint)| hint).collect())
     }
 
     async fn put(&self, hint: &Hint) -> anyhow::Result<()> {

@@ -24,6 +24,10 @@ pub const HINT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Hints one Workers KV list call returns at most.
 const KV_PAGE: u64 = 1_000;
 
+/// The KV key of the list cursor where the next batch of hints starts. It is no hint key, so a
+/// listing skips it.
+const CURSOR: &str = "cursor";
+
 /// The destination of the route whose deposit address is `deposit`, as `open_route` prints it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hint {
@@ -33,8 +37,9 @@ pub struct Hint {
 
 /// Where hints live between ticks.
 pub trait Hints {
-    /// Up to `limit` hints.
-    fn list(&self, limit: usize) -> impl Future<Output = anyhow::Result<Vec<Hint>>>;
+    /// Up to `limit` hints after those the last call returned. Once a call reaches the last hint,
+    /// the next one starts again from the first.
+    fn next(&self, limit: usize) -> impl Future<Output = anyhow::Result<Vec<Hint>>>;
 
     /// Stores `hint`, or renews it for another `HINT_TTL_SECS`.
     fn put(&self, hint: &Hint) -> impl Future<Output = anyhow::Result<()>>;
@@ -107,19 +112,27 @@ impl<'a, H> KvHints<'a, H> {
     pub fn new(kv: KvStore, budget: &'a Budget<H>) -> Self {
         Self { kv, budget }
     }
-}
 
-impl<H> Hints for KvHints<'_, H> {
-    async fn list(&self, limit: usize) -> anyhow::Result<Vec<Hint>> {
+    /// Up to `limit` hints from `cursor` on, and the cursor after them unless the listing
+    /// reached the last key.
+    async fn list(
+        &self,
+        mut cursor: Option<String>,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<Hint>, Option<String>)> {
         let mut hints = Vec::new();
-        let mut cursor = None;
         while hints.len() < limit {
             self.budget.charge()?;
-            let mut list = self.kv.list().limit(KV_PAGE);
+            let wanted = (limit - hints.len()) as u64;
+            let mut list = self.kv.list().limit(KV_PAGE.min(wanted));
             if let Some(cursor) = cursor.take() {
                 list = list.cursor(cursor);
             }
-            let page = list.execute().await.map_err(|err| anyhow!("{err}"))?;
+            let page = list
+                .execute()
+                .await
+                .map_err(|err| anyhow!("{err}"))
+                .context("listing hints")?;
             hints.extend(page.keys.into_iter().filter_map(|key| {
                 let metadata: Metadata = serde_json::from_value(key.metadata?).ok()?;
                 Some(Hint {
@@ -129,10 +142,48 @@ impl<H> Hints for KvHints<'_, H> {
             }));
             match page.cursor {
                 Some(next) if !page.list_complete => cursor = Some(next),
-                _ => break,
+                _ => return Ok((hints, None)),
             }
         }
-        hints.truncate(limit);
+        Ok((hints, cursor))
+    }
+}
+
+impl<H> Hints for KvHints<'_, H> {
+    async fn next(&self, limit: usize) -> anyhow::Result<Vec<Hint>> {
+        self.budget.charge()?;
+        let saved = self
+            .kv
+            .get(CURSOR)
+            .text()
+            .await
+            .map_err(|err| anyhow!("{err}"))
+            .context("reading the hint cursor")?;
+        let (hints, cursor) = match self.list(saved.clone(), limit).await {
+            Err(_) if saved.is_some() => self.list(None, limit).await?,
+            listed => listed?,
+        };
+        match (cursor, saved) {
+            (Some(cursor), _) => {
+                self.budget.charge()?;
+                self.kv
+                    .put(CURSOR, cursor.as_str())
+                    .map_err(|err| anyhow!("{err}"))?
+                    .execute()
+                    .await
+                    .map_err(|err| anyhow!("{err}"))
+                    .context("saving the hint cursor")?;
+            }
+            (None, Some(_)) => {
+                self.budget.charge()?;
+                self.kv
+                    .delete(CURSOR)
+                    .await
+                    .map_err(|err| anyhow!("{err}"))
+                    .context("clearing the hint cursor")?;
+            }
+            (None, None) => {}
+        }
         Ok(hints)
     }
 

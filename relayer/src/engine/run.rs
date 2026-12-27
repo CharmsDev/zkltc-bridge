@@ -616,11 +616,11 @@ impl<'a, P: Ports> Run<'a, P> {
             .await?)
     }
 
-    /// Removes the hints of stored routes, then credits the first deposits to the routes the
-    /// other hints name. It runs last, so a flood of hints spends only the subrequests the orders
-    /// left. The orders these credits open are driven from the next tick.
+    /// Takes the next batch of hints, removes those of stored routes, then credits the first
+    /// deposits to the routes the others name. It runs last, so a flood of hints spends only the
+    /// subrequests the orders left. The orders these credits open are driven from the next tick.
     async fn hinted(&mut self, view: &View) -> Result<(), Halt> {
-        let hints = match self.ports.hints().list(self.config.hints_listed).await {
+        let hints = match self.ports.hints().next(self.config.hints_watched).await {
             Ok(hints) => hints,
             Err(err) => return self.record(Action::Hints, Err(err.into())),
         };
@@ -645,8 +645,6 @@ impl<'a, P: Ports> Run<'a, P> {
                 Ok(format!("removed {removed} hints of stored routes")),
             )?;
         }
-        let pending: Vec<&Hint> =
-            window(&pending, self.config.hints_watched, self.now / 60).collect();
         let mut utxos: Vec<(Payee, ScriptUtxo)> = Vec::new();
         let mut hinted: BTreeMap<LtcOutPoint, String> = BTreeMap::new();
         for hint in &pending {

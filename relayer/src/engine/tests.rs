@@ -4,9 +4,9 @@
 use crate::{
     beacon::FinalityUpdate,
     bridge::types::{
-        BridgeError, DepositAddress, DepositId, EthFees, EthFinal, EthUtxoRef, EthVariant,
-        HeldDeposit, LtcFinal, LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget, Step,
-        ToEthStep, ToLtcStep, UtxoState,
+        BridgeError, DepositAddress, DepositId, EthAddress, EthFees, EthFinal, EthUtxoRef,
+        EthVariant, HeldDeposit, LtcFinal, LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget,
+        Step, ToEthStep, ToLtcStep, UtxoState,
     },
     finality::FINAL_DEPTH,
     litecoin::display_hex,
@@ -1041,5 +1041,38 @@ fn reads_hints_after_driving_the_orders() {
             .iter()
             .position(|logged| logged.starts_with(call))
     };
-    assert!(at("sign_eth").unwrap() < at("hints.list").unwrap());
+    assert!(at("sign_eth").unwrap() < at("hints.next").unwrap());
+}
+
+#[test]
+fn reaches_a_hint_behind_a_full_batch_on_the_next_tick() {
+    let mut world = hinted_to_eth();
+    // Ethereum hint keys sort before Litecoin ones, so these fill the first batch.
+    for n in 0..TickConfig::default().hints_watched as u16 {
+        let mut owner = [0xee; 20];
+        owner[..2].copy_from_slice(&n.to_be_bytes());
+        world.hints.insert(
+            DepositAddress::Ethereum(EthAddress(owner)),
+            HINTED_LTC_DEST.to_string(),
+        );
+    }
+    let txid = world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 30),
+    );
+    world.open_steps.push_back(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert!(calls(&fakes, "credit_ltc").is_empty());
+
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "credit_ltc"),
+        [format!(
+            "credit_ltc {} naming {HINTED_DEST}",
+            display_hex(&txid)
+        )]
+    );
+    assert!(fakes.world.borrow().stores(TO_ETH));
 }
