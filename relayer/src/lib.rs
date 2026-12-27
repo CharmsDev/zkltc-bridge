@@ -5,12 +5,18 @@
 //! - Cron Trigger (`#[event(scheduled)]`): parses the config. The stub has no work to do.
 //! - `GET /health` (`#[event(fetch)]`): reports whether the relayer is enabled.
 
+pub mod beacon;
 pub mod blobs;
 pub mod bridge;
 pub mod config;
+pub mod ethereum;
+#[cfg(test)]
+mod fake_http;
+pub mod fees;
 pub mod finality;
 pub mod http;
 pub mod ic;
+pub mod litecoin;
 
 use serde::Serialize;
 use worker::{
