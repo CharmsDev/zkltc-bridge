@@ -920,6 +920,46 @@ fn credits_a_hinted_output_of_a_transaction_whose_other_output_is_credited() {
 }
 
 #[test]
+fn credits_a_batch_output_to_a_route_stored_after_the_batch_was_credited() {
+    let mut world = World::new();
+    let other = vec![0x00, 0x14, 0x77, 0x77];
+    let mut unstored = world.unstore(TO_ETH, HINTED_DEST);
+    unstored.route.deposit = DepositAddress::Litecoin(other.clone());
+    world.unstored = vec![unstored.clone()];
+    let mut stored = unstored;
+    stored.id = RouteId([7; 32]);
+    stored.destination = String::new();
+    stored.route.deposit = DepositAddress::Litecoin(deposit_script());
+    world.routes.push(stored);
+    let txid = world.pay(
+        1,
+        &[(deposit_script(), DEPOSIT), (other, DEPOSIT)],
+        Seen::Confirmed(LTC_TIP - 30),
+    );
+    world.open_steps.push_back(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
+
+    {
+        let mut world = fakes.world.borrow_mut();
+        let route = world.unstored.remove(0);
+        world.routes.push(route);
+    }
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "credit_ltc")[1..],
+        [format!("credit_ltc {}", display_hex(&txid))]
+    );
+    let world = fakes.world.borrow();
+    assert!(
+        world.held[&TO_ETH]
+            .iter()
+            .any(|deposit| { deposit.id == DepositId::Ltc(LtcOutPoint { txid, vout: 1 }) })
+    );
+}
+
+#[test]
 fn a_failing_hint_store_leaves_the_rest_of_the_tick() {
     let (mut world, _) = to_eth_order(placeholder_step(None));
     world.hints_down = Some("KV is down".to_string());

@@ -42,16 +42,22 @@ impl Known {
         }
     }
 
-    /// `credit_ltc` records every creditable output of a transaction in one call, and
-    /// `prove_ltc_final` the one plain treasury output of a lock or unlock, so once one output of
-    /// a transaction to a payee is known, its other outputs to that payee are charmed or known.
+    /// Whether `credit_ltc` would add nothing for `outpoint`. `prove_ltc_final` credits the one
+    /// plain treasury output of a live lock or unlock variant. `credit_ltc` records every
+    /// creditable treasury output of a transaction in one call, so once one is known, the
+    /// transaction's other treasury outputs are charmed or known. A deposit counts only by its own
+    /// outpoint, since `credit_ltc` skips an output to a route it has not stored, and the route
+    /// can be stored later.
     fn covers(&self, payee: Payee, outpoint: &LtcOutPoint) -> bool {
-        let listed = match payee {
-            Payee::Deposit => &self.deposits,
-            Payee::Treasury => &self.treasury,
-        };
         self.variants.contains(&outpoint.txid)
-            || listed.range(tx_range(&outpoint.txid)).next().is_some()
+            || match payee {
+                Payee::Deposit => self.deposits.contains(outpoint),
+                Payee::Treasury => self
+                    .treasury
+                    .range(tx_range(&outpoint.txid))
+                    .next()
+                    .is_some(),
+            }
     }
 }
 
@@ -168,7 +174,7 @@ mod tests {
             utxo(Treasury, 1, 1, FINAL),
             utxo(Deposit, 5, 0, PENDING),
             utxo(Deposit, 6, 0, None),
-            // A deposit of tx 2 is known, so its other deposit outputs were charmed or credited.
+            // Another deposit of tx 2 is known, but this one may pay a route stored since.
             utxo(Deposit, 2, 1, FINAL),
             // Tx 2 has no treasury entry, so its treasury output is still a candidate.
             utxo(Treasury, 2, 2, FINAL),
@@ -182,7 +188,7 @@ mod tests {
         ];
         let expected = BTreeMap::from([
             ([1; 32], BTreeSet::from([0, 1, 3])),
-            ([2; 32], BTreeSet::from([2])),
+            ([2; 32], BTreeSet::from([1, 2])),
             ([3; 32], BTreeSet::from([1])),
         ]);
         assert_eq!(candidates(&utxos, &known, TIP), expected);
