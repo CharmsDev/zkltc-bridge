@@ -12,6 +12,7 @@ import {
   type RouteStatus,
   type Stage,
 } from "./bridge.ts";
+import { configuredRelayerOrigin, sendDestinationHint, type HintResult } from "./hint.ts";
 
 interface ChainText {
   destinationChain: string;
@@ -102,6 +103,10 @@ let notLive = false;
 let linkUnconfirmed = false;
 let session = new AbortController();
 let connection: Bridge | undefined;
+let nextHintAt = 0;
+let hinting = false;
+let hintGeneration = 0;
+let openedAddress = "";
 
 function bridge(): Bridge {
   return (connection ??= connect());
@@ -234,6 +239,59 @@ function after(signal: AbortSignal, ms: number, run: () => void): void {
   }, ms);
 }
 
+function credited(status: RouteStatus | undefined): boolean {
+  return status !== undefined && (status.held > 0n || status.orders.length > 0);
+}
+
+function applyHint(result: HintResult): void {
+  switch (result.kind) {
+    case "ok":
+      nextHintAt = 0;
+      return;
+    case "retry":
+      nextHintAt = Date.now() + result.afterMs;
+      return;
+    case "stop":
+      nextHintAt = Number.POSITIVE_INFINITY;
+      return;
+    default: {
+      const exhaustive: never = result;
+      throw new Error(String(exhaustive));
+    }
+  }
+}
+
+function hint(chain: Chain, address: string): void {
+  const origin = configuredRelayerOrigin();
+  if (origin === undefined || hinting || Date.now() < nextHintAt) {
+    return;
+  }
+  hinting = true;
+  const generation = hintGeneration;
+  void sendDestinationHint(origin, chain, address).then(
+    (result) => {
+      if (generation !== hintGeneration) {
+        return;
+      }
+      hinting = false;
+      applyHint(result);
+    },
+    () => {
+      if (generation !== hintGeneration) {
+        return;
+      }
+      hinting = false;
+      nextHintAt = 0;
+    },
+  );
+}
+
+function hintIfShowing(open: OpenView, address: string): void {
+  if (!linkUnconfirmed && !credited(open.status)) {
+    hint(open.chain, address);
+  }
+}
+
 function track(signal: AbortSignal, chain: Chain, address: string, route: Route): void {
   let current: OpenView = { kind: "open", chain, route };
   const show = (next: OpenView) => {
@@ -241,6 +299,7 @@ function track(signal: AbortSignal, chain: Chain, address: string, route: Route)
       current = next;
       view = next;
       render();
+      hintIfShowing(next, address);
     }
   };
   const scheduleReopen = () => {
@@ -256,6 +315,7 @@ function track(signal: AbortSignal, chain: Chain, address: string, route: Route)
     const next = await bridge().openRoute(chain, address).catch(() => undefined);
     if (next) {
       show({ ...current, route: next });
+      hint(chain, address);
     }
     scheduleReopen();
   };
@@ -293,6 +353,11 @@ async function open(chain: Chain, address: string): Promise<void> {
   const trimmed = address.trim();
   history.replaceState(null, "", `?${new URLSearchParams({ chain, address: trimmed })}`);
   const focusCopy = form.contains(document.activeElement);
+  nextHintAt = 0;
+  hinting = false;
+  hintGeneration += 1;
+  openedAddress = trimmed;
+  hint(chain, trimmed);
   track(signal, chain, trimmed, route);
   if (linkUnconfirmed) {
     confirmButton.focus();
@@ -332,6 +397,9 @@ changeButton.addEventListener("click", () => {
 confirmButton.addEventListener("click", () => {
   linkUnconfirmed = false;
   render();
+  if (view.kind === "open") {
+    hintIfShowing(view, openedAddress);
+  }
   copyButton.focus();
 });
 copyButton.addEventListener("click", () => {

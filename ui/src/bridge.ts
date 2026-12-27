@@ -99,6 +99,10 @@ const destinations: Record<Chain, (address: string) => DestinationArg> = {
   litecoin: (address) => ({ Litecoin: address }),
 };
 
+export function destinationArg(chain: Chain, address: string): DestinationArg {
+  return destinations[chain](address.trim());
+}
+
 function lookup<T extends object, V>(table: Record<KeysOfUnion<T>, V>, variant: T): V {
   const entry = Object.entries<V>(table).find(([key]) => Object.hasOwn(variant, key));
   if (entry === undefined) {
@@ -180,7 +184,7 @@ export function isDelivered(stage: Stage): boolean {
 export function createBridge(actor: BridgeActor): Bridge {
   return {
     async openRoute(chain, address) {
-      const result = await actor.open_route(destinations[chain](address.trim()));
+      const result = await actor.open_route(destinationArg(chain, address));
       if ("Err" in result) {
         throw new BridgeError(errorMessage(result.Err));
       }
