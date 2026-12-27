@@ -10,7 +10,7 @@ A Rust Cloudflare Worker that moves evidence and signed transactions between Lit
 2. Submit beacon light client updates, prove the proxy's implementation slot when the canister needs it, and post fee inputs when none are posted, the posted ones are past half their maximum age, or one has moved by 10%.
 3. Credit final deposits: Litecoin outputs at route and treasury addresses (Esplora), and zkLTC UTXOs at Ethereum deposit addresses (`utxosOf` at the light client's block, with `eth_getProof`). Open orders for held deposits that now reach the minimum.
 4. Drive every order one step: sign and broadcast placeholders, claims, and beam-outs; prove what landed with `prove_eth`; build, prove, and publish lock and unlock spells, keep their unsigned bytes, get them signed, and broadcast them; finish signing a partly signed variant from its kept bytes; submit finality proofs; certify beam-outs.
-5. Walk the gas wallet's unconfirmed nonces: rebroadcast each one's newest transaction, sign a replacement once current fees outbid the stuck ones by the canister's margin, and cancel a nonce stuck for 30 minutes that cannot be replaced.
+5. Walk the gas wallet's unconfirmed nonces: rebroadcast each one's newest cancel, then its newest variant, sign a replacement once current fees outbid the stuck ones by the canister's margin, and cancel a nonce stuck for 30 minutes that cannot be replaced.
 6. Read the destination hints. Remove those of routes the canister now stores, then watch the next 1,000 deposit addresses of the rest and credit their final deposits with the hinted destination, which stores the route. Orders those credits open are driven next tick.
 
 ## Destination hints

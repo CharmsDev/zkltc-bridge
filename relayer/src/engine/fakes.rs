@@ -149,6 +149,8 @@ pub struct World {
     pub ltc_down: Option<String>,
 
     pub eth_utxos: BTreeMap<EthAddress, Vec<(EthUtxoRef, u64)>>,
+    /// Raw Ethereum transactions the node refuses to relay.
+    pub eth_refused: BTreeSet<Vec<u8>>,
     /// Ethereum transaction ids whose effect the proxy's storage shows.
     pub eth_landed: BTreeSet<[u8; 32]>,
     /// Orders whose claim spent their placeholder.
@@ -285,6 +287,7 @@ impl World {
             ltc_feerate: inputs.ltc_feerate_kvb,
             ltc_down: None,
             eth_utxos: BTreeMap::new(),
+            eth_refused: BTreeSet::new(),
             eth_landed: BTreeSet::new(),
             claimed: BTreeSet::new(),
             eth_nonce: 0,
@@ -1674,10 +1677,15 @@ impl Ethereum for Fake {
     }
 
     async fn broadcast(&self, raw: &[u8]) -> anyhow::Result<ethereum::Broadcast> {
-        self.0
-            .borrow_mut()
+        let mut world = self.0.borrow_mut();
+        world
             .calls
             .push(format!("eth.broadcast {}", String::from_utf8_lossy(raw)));
+        if world.eth_refused.contains(raw) {
+            return Ok(ethereum::Broadcast::Refused(
+                "insufficient funds".to_string(),
+            ));
+        }
         Ok(ethereum::Broadcast::Accepted)
     }
 

@@ -1459,16 +1459,26 @@ impl<'a, P: Ports> Run<'a, P> {
         match plan {
             GasPlan::Rebroadcast => {
                 let mut sent = Vec::new();
-                if let Some(raw) = &newest {
-                    sent.push(format!("variant: {}", self.broadcast_eth(raw).await?));
+                let mut refused = Vec::new();
+                for (name, raw) in [("cancel", &cancel), ("variant", &newest)] {
+                    let Some(raw) = raw else {
+                        continue;
+                    };
+                    match self.broadcast_eth(raw).await {
+                        Ok(detail) => sent.push(format!("{name}: {detail}")),
+                        Err(stop) if stop.exhausts_budget() => return Err(stop),
+                        Err(stop) => refused.push(format!("{name}: {}", stop_text(&stop))),
+                    }
                 }
-                if let Some(raw) = &cancel {
-                    sent.push(format!("cancel: {}", self.broadcast_eth(raw).await?));
+                match (sent.is_empty(), refused.is_empty()) {
+                    (true, true) => Err(Stop::Idle("nothing signed to broadcast".to_string())),
+                    (true, false) => Err(Stop::Refused(refused.join("; "))),
+                    (false, _) => Ok(sent
+                        .into_iter()
+                        .chain(refused)
+                        .collect::<Vec<_>>()
+                        .join("; ")),
                 }
-                if sent.is_empty() {
-                    return Err(Stop::Idle("nothing signed to broadcast".to_string()));
-                }
-                Ok(sent.join("; "))
             }
             GasPlan::SignEth { or_cancel } => {
                 let signed = self.ports.bridge().sign_eth(entry.tx.order, None).await?;

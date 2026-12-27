@@ -4,9 +4,9 @@
 use crate::{
     beacon::FinalityUpdate,
     bridge::types::{
-        BridgeError, DepositAddress, DepositId, EthFees, EthFinal, EthUtxoRef, HeldDeposit,
-        LtcFinal, LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget, Step, ToEthStep, ToLtcStep,
-        UtxoState,
+        BridgeError, DepositAddress, DepositId, EthFees, EthFinal, EthUtxoRef, EthVariant,
+        HeldDeposit, LtcFinal, LtcOutPoint, LtcSigned, OrderId, RouteId, SignBudget, Step,
+        ToEthStep, ToLtcStep, UtxoState,
     },
     finality::FINAL_DEPTH,
     litecoin::display_hex,
@@ -744,6 +744,58 @@ fn rebroadcasts_when_fees_hold() {
     run(&fakes);
     assert!(calls(&fakes, "sign_eth").is_empty());
     assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+}
+
+fn gas_outcome(report: &Report, nonce: u64) -> Option<Outcome> {
+    report.entries.iter().find_map(|entry| match &entry.action {
+        Action::Gas { nonce: at, .. } if *at == nonce => Some(entry.outcome.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn rebroadcasts_the_cancel_when_the_node_refuses_the_variant() {
+    let current = World::new().current_eth_fees();
+    let signs = SignBudget {
+        variants: 1,
+        last_signed_at: NOW - 700,
+    };
+    let (fakes, _) = held_nonce(current, 100, signs);
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.gas.get_mut(&0).unwrap().cancels.push(EthVariant {
+            fees: current,
+            digest: [0; 32],
+            raw: Some(b"cancel 0.0".to_vec()),
+            signed_at: NOW - 50,
+        });
+        world.eth_refused.insert(b"tx 0.0".to_vec());
+    }
+    let report = run(&fakes);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast cancel 0.0", "eth.broadcast tx 0.0"]
+    );
+    let outcome = gas_outcome(&report, 0);
+    assert!(
+        matches!(&outcome, Some(Outcome::Done(text)) if text.contains("insufficient funds")),
+        "{outcome:?}"
+    );
+
+    fakes
+        .world
+        .borrow_mut()
+        .eth_refused
+        .insert(b"cancel 0.0".to_vec());
+    let report = fakes.tick();
+    let outcome = gas_outcome(&report, 0);
+    assert!(
+        matches!(
+            &outcome,
+            Some(Outcome::Failed(text)) if text.contains("cancel: ") && text.contains("variant: ")
+        ),
+        "{outcome:?}"
+    );
 }
 
 #[test]
