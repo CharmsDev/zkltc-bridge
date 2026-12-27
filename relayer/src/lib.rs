@@ -6,6 +6,8 @@
 //! - `GET /health` (`#[event(fetch)]`): reports whether the relayer is enabled.
 
 pub mod config;
+pub mod http;
+pub mod ic;
 
 use serde::Serialize;
 use worker::{
