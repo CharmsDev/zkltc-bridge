@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{Broadcast, EthRecord, Ethereum, ProofRequest};
 use crate::{
     bridge::types::{AccountProof, EthAddress, EthFees, EthProofs, EthUtxoRef, StorageProof},
-    http::{Http, Request},
+    http::{Http, Request, host},
 };
 
 sol! {
@@ -84,7 +84,7 @@ impl<H: Http> JsonRpc<H> {
             .http
             .send(request)
             .await
-            .with_context(|| format!("{method}: transport"))?;
+            .with_context(|| format!("{method} {}: transport", host(&self.url)))?;
         let reply: Option<RpcReply> = serde_json::from_slice(&response.body).ok();
         match reply {
             Some(RpcReply {
@@ -596,6 +596,15 @@ mod tests {
                     .contains(&("Content-Type".to_string(), "application/json".to_string()))
             );
         }
+    }
+
+    #[test]
+    fn transport_errors_name_the_host_not_the_url() {
+        let http = FakeHttp::new(|_: &Request| Err(HttpError("reset".to_string())));
+        let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
+        let err = format!("{:#}", block_on(node.fees()).unwrap_err());
+        assert!(err.contains("eth.example"), "{err}");
+        assert!(!err.contains("/v2/key"), "{err}");
     }
 
     #[test]

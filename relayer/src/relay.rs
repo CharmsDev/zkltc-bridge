@@ -21,7 +21,7 @@ use crate::{
     ethereum::{Ethereum, rpc::JsonRpc},
     fees::{Coinbase, Prices},
     hints::{self, Hints, KvHints},
-    http::{Budget, Http, Request},
+    http::{Budget, Http, MAX_RESPONSE_BYTES, Request, host},
     ic::{
         Canister,
         agent::{IcAgent, IcConfig, RootKey},
@@ -226,8 +226,14 @@ where
         let url = self.app_url.context("proving needs ZKLTC_APP_WASM_URL")?;
         let response = self.http.send(Request::get(url)).await?;
         ensure!(
+            response.body.len() <= MAX_RESPONSE_BYTES,
+            "GET {}: body is over {MAX_RESPONSE_BYTES} bytes",
+            host(url)
+        );
+        ensure!(
             response.status == 200,
-            "GET {url}: HTTP {}",
+            "GET {}: HTTP {}",
+            host(url),
             response.status
         );
         let binaries = BTreeMap::from([(self.deployment.zkltc.vk.clone(), response.body)]);
@@ -334,6 +340,18 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("HTTP 404"), "{err:#}");
+        assert!(!format!("{err:#}").contains("/zkltc.wasm"), "{err:#}");
+    }
+
+    #[test]
+    fn the_prover_refuses_an_oversized_app() {
+        let http = get_routes(vec![(
+            APP_URL.to_string(),
+            200,
+            vec![0; MAX_RESPONSE_BYTES + 1],
+        )]);
+        let err = block_on(lazy(&&http, Some(APP_URL)).get()).err().unwrap();
+        assert!(err.to_string().contains("body is over"), "{err:#}");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use anyhow::{Context, bail, ensure};
 
 use super::{Beacon, FinalityUpdate};
-use crate::http::{Http, Request, Response, success};
+use crate::http::{Http, Request, Response, host, success};
 
 const SLOTS_PER_PERIOD: u64 = 8_192;
 /// The fixed part of an Electra `LightClientFinalityUpdate`: two header offsets, a 7-deep
@@ -36,7 +36,7 @@ impl<H: Http> BeaconApi<H> {
         self.http
             .send(request)
             .await
-            .with_context(|| format!("GET {url}"))
+            .with_context(|| format!("GET {}", host(&url)))
     }
 }
 
@@ -146,7 +146,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::fake_http::get_routes;
+    use crate::{
+        fake_http::{FakeHttp, get_routes},
+        http::{HttpError, Request},
+    };
 
     const BASE: &str = "https://beacon.example";
     /// Mainnet's Fulu fork digest bytes are irrelevant to the canister; any 4 bytes do.
@@ -289,5 +292,15 @@ mod tests {
             let beacon = BeaconApi::new(&http, BASE);
             assert_eq!(block_on(beacon.updates(7, 1)).ok(), expected, "{status}");
         }
+    }
+
+    #[test]
+    fn transport_errors_name_the_host_not_the_url() {
+        let http = FakeHttp::new(|_: &Request| Err(HttpError("reset".to_string())));
+        let beacon = BeaconApi::new(&http, "https://beacon.example/v1/secret-key");
+        let err = format!("{:#}", block_on(beacon.finality_update()).unwrap_err());
+        assert!(err.contains("beacon.example"), "{err}");
+        assert!(!err.contains("secret-key"), "{err}");
+        assert!(!err.contains("/v1/"), "{err}");
     }
 }
