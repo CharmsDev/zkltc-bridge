@@ -30,14 +30,42 @@ pub fn redact_urls(text: &str) -> String {
     while let Some(at) = next_url(rest) {
         out.push_str(&rest[..at]);
         let url = &rest[at..];
-        let end = url
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | '>' | '<'))
-            .unwrap_or(url.len());
+        let end = url.find(|c: char| !is_url_char(c)).unwrap_or(url.len());
         out.push_str(host(&url[..end]));
         rest = &url[end..];
     }
     out.push_str(rest);
     out
+}
+
+/// RFC 3986 unreserved and reserved characters, plus `%` for percent-encoding.
+fn is_url_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '-' | '.'
+                | '_'
+                | '~'
+                | ':'
+                | '/'
+                | '?'
+                | '#'
+                | '['
+                | ']'
+                | '@'
+                | '!'
+                | '$'
+                | '&'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | ','
+                | ';'
+                | '='
+                | '%'
+        )
 }
 
 fn next_url(text: &str) -> Option<usize> {
@@ -334,6 +362,12 @@ mod tests {
         assert_eq!(redacted, "fetch failed: eth.example (reset)");
         assert!(!redacted.contains("secret-key"));
         assert!(!redacted.contains("token=abc"));
+
+        let text = "fetch failed: https://user:p,ass@rpc.example/path";
+        let redacted = redact_urls(text);
+        assert_eq!(redacted, "fetch failed: rpc.example");
+        assert!(!redacted.contains("p,ass"));
+        assert!(!redacted.contains("user:"));
     }
 
     #[test]
