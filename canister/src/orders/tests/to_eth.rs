@@ -8,6 +8,7 @@ use bitcoin::{
 use charms_data::{TxId, UtxoId};
 
 use super::harness::*;
+use crate::budget::SignBudget;
 use crate::{
     audit::AuditEvent,
     config::{self, InitArgs, UpgradeArgs},
@@ -2166,7 +2167,7 @@ fn a_signed_lock_recovers_before_the_placeholder_is_proved() {
     sign(&b, id).unwrap();
     b.prove_implementation();
     let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
-    sign_lock(&b, id, &tx, &spell).unwrap();
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
     let survivors = survivors_without(&b.order(id), &first);
     sign_recovery(&b, id, survivors);
     assert!(matches!(
@@ -2174,6 +2175,33 @@ fn a_signed_lock_recovers_before_the_placeholder_is_proved() {
         Step::ToEth(ToEthStep::Recover {
             proven_at: None,
             nonce: Some(0),
+            ..
+        })
+    ));
+    let mut order = state::order(id).unwrap();
+    if let Step::ToEth(ToEthStep::Recover {
+        placeholder_signs, ..
+    }) = &mut order.step
+    {
+        placeholder_signs.variants = 8;
+    }
+    state::put_order(id, order);
+    b.as_controller(|host| engine::reset_sign_budget(host, id))
+        .unwrap();
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover {
+            placeholder_signs: SignBudget { variants: 0, .. },
+            ..
+        })
+    ));
+    finalize_lock(&b, id, &lock).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, 2_500);
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover {
+            lock: Some(_),
+            proven_at: None,
             ..
         })
     ));

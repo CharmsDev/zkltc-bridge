@@ -599,11 +599,18 @@ impl World {
 
     fn eth_budget(&self, id: OrderId) -> budget::SignBudget {
         match &self.orders[&id].order.step {
-            Step::ToEth(ToEthStep::Lock {
-                proven_at: None,
-                placeholder_signs,
-                ..
-            }) => budget::SignBudget {
+            Step::ToEth(
+                ToEthStep::Lock {
+                    proven_at: None,
+                    placeholder_signs,
+                    ..
+                }
+                | ToEthStep::Recover {
+                    proven_at: None,
+                    placeholder_signs,
+                    ..
+                },
+            ) => budget::SignBudget {
                 variants: placeholder_signs.variants,
                 last_signed_at: placeholder_signs.last_signed_at,
             },
@@ -613,11 +620,18 @@ impl World {
 
     fn set_eth_budget(&mut self, id: OrderId, signs: budget::SignBudget) {
         let order = &mut self.orders.get_mut(&id).expect("an order").order;
-        if let Step::ToEth(ToEthStep::Lock {
-            proven_at: None,
-            placeholder_signs,
-            ..
-        }) = &mut order.step
+        if let Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            }
+            | ToEthStep::Recover {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            },
+        ) = &mut order.step
         {
             *placeholder_signs = SignBudget {
                 variants: signs.variants,
