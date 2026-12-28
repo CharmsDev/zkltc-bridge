@@ -30,8 +30,10 @@ pub fn candidates(
                     txid: lock.txid,
                     vout: LOCK_SCROLL,
                 },
-                Step::ToLtc(ToLtcStep::Delivered { unlock, .. }) => LtcOutPoint {
-                    txid: *unlock,
+                Step::ToLtc(ToLtcStep::Delivered {
+                    unlock, settled, ..
+                }) => LtcOutPoint {
+                    txid: settled.as_ref().map_or(*unlock, |done| done.txid),
                     vout: UNLOCK_REST,
                 },
                 Step::ToEth(
@@ -165,7 +167,7 @@ mod tests {
             unlock: [2; 32],
             anchor: outpoint(9, 2),
             variants: vec![],
-            settled: Some(done(2)),
+            settled: Some(done(7)),
         }));
         let delivered = view(Step::ToEth(ToEthStep::Delivered {
             claim: placeholder,
@@ -198,7 +200,7 @@ mod tests {
         assert_eq!(
             candidates(&orders, &treasury, &BTreeSet::new()),
             vec![
-                outpoint(2, 2),
+                outpoint(7, 2),
                 outpoint(1, 1),
                 outpoint(5, 1),
                 outpoint(3, 1)
@@ -210,7 +212,7 @@ mod tests {
                 &treasury,
                 &BTreeSet::from([outpoint(1, 1), outpoint(5, 1)])
             ),
-            vec![outpoint(2, 2), outpoint(3, 1)]
+            vec![outpoint(7, 2), outpoint(3, 1)]
         );
     }
 

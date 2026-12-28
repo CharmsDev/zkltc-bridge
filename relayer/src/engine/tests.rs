@@ -497,6 +497,11 @@ fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
         calls(&fakes, "eth.broadcast"),
         ["eth.broadcast tx 0.0", "eth.broadcast tx 1.0"]
     );
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Claim { .. })
+    ));
 
     {
         let mut world = fakes.world.borrow_mut();

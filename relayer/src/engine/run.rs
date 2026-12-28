@@ -1985,6 +1985,17 @@ impl<'a, P: Ports> Run<'a, P> {
                 continue;
             }
             let holder = view.orders.get(&entry.tx.order);
+            if let Some(hash) = holder.and_then(|holder| delivered_claim(&holder.order.step)) {
+                let result = self.rebroadcast_delivered_claim(&entry, hash).await;
+                self.record(
+                    Action::Gas {
+                        nonce: entry.nonce,
+                        plan: GasPlan::Rebroadcast,
+                    },
+                    result,
+                )?;
+                continue;
+            }
             let holds =
                 holder.is_some_and(|holder| step_nonce(&holder.order.step) == Some(entry.nonce));
             let signs = holder.map_or(Err(BudgetWait::Exhausted), |holder| {
@@ -2032,6 +2043,28 @@ impl<'a, P: Ports> Run<'a, P> {
             )?;
         }
         Ok(())
+    }
+
+    /// Rebroadcasts the reported claim bytes and leaves any saved cancel unsent.
+    async fn rebroadcast_delivered_claim(
+        &self,
+        entry: &GasEntry,
+        hash: [u8; 32],
+    ) -> Result<String, Stop> {
+        let raw = entry
+            .tx
+            .variants
+            .iter()
+            .rev()
+            .find_map(|variant| {
+                variant
+                    .raw
+                    .as_ref()
+                    .filter(|raw| keccak256(raw).0 == hash)
+                    .cloned()
+            })
+            .ok_or_else(|| Stop::Idle("the delivered claim has no signed bytes".to_string()))?;
+        self.broadcast_eth(&raw).await
     }
 
     async fn run_gas(&self, entry: &GasEntry, plan: GasPlan) -> Result<String, Stop> {
@@ -2107,13 +2140,33 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
             &[]
         }
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
-        | Step::ToLtc(ToLtcStep::Unlock { variants, .. } | ToLtcStep::Delivered { variants, .. }) => {
-            variants
-        }
+        | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
+        Step::ToLtc(ToLtcStep::Delivered {
+            variants,
+            settled: None,
+            ..
+        }) => variants,
         Step::ToEth(
             ToEthStep::Claim { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
         )
-        | Step::ToLtc(ToLtcStep::BeamOut { .. }) => &[],
+        | Step::ToLtc(
+            ToLtcStep::BeamOut { .. }
+            | ToLtcStep::Delivered {
+                settled: Some(_), ..
+            },
+        ) => &[],
+    }
+}
+
+/// The claim hash a ToEth order reported delivered, while settlement is still open.
+fn delivered_claim(step: &Step) -> Option<[u8; 32]> {
+    match step {
+        Step::ToEth(ToEthStep::Delivered {
+            tx_hash,
+            settled_at: None,
+            ..
+        }) => Some(*tx_hash),
+        _ => None,
     }
 }
 

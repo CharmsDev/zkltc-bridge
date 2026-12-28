@@ -233,7 +233,9 @@ impl<H: Http> Ethereum for JsonRpc<H> {
         let receipt: Option<ReceiptJson> = self
             .optional_result("eth_getTransactionReceipt", json!([prefixed(tx_hash)]))
             .await?;
-        Ok(receipt.is_some_and(|receipt| receipt.block_number.0 > 0))
+        Ok(receipt.is_some_and(|receipt| {
+            receipt.block_number.0 > 0 && receipt.status.as_ref().is_none_or(|status| status.0 != 0)
+        }))
     }
 
     async fn broadcast(&self, raw: &[u8]) -> anyhow::Result<Broadcast> {

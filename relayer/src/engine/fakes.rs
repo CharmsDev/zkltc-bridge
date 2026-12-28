@@ -2483,10 +2483,10 @@ impl Ethereum for Fake {
 
     async fn included(&self, tx_hash: [u8; 32]) -> anyhow::Result<bool> {
         let world = self.0.borrow();
-        Ok(world
-            .eth_broadcast
-            .iter()
-            .any(|raw| alloy_primitives::keccak256(raw).0 == tx_hash && world.eth_nonce > 0))
+        Ok(world.eth_broadcast.iter().any(|raw| {
+            alloy_primitives::keccak256(raw).0 == tx_hash
+                && fake_eth_nonce(raw).is_some_and(|nonce| world.eth_nonce > nonce)
+        }))
     }
 
     async fn fees(&self) -> anyhow::Result<EthFees> {
@@ -2829,6 +2829,13 @@ fn commitment(spell: &[u8]) -> [u8; 32] {
         output: vec![commitment_output(spell)],
     };
     spell_commitment_hash(&tx).expect("a commitment")
+}
+
+/// The nonce in a fake Ethereum transaction `tx {nonce}.{n}`.
+fn fake_eth_nonce(raw: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let rest = text.strip_prefix("tx ")?;
+    rest.split('.').next()?.parse().ok()
 }
 
 fn canister_fees(fees: &EthFees) -> gas::EthFees {

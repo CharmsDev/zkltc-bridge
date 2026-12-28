@@ -25,7 +25,7 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
             nonce,
             ..
         }) => {
-            if !claim_signed(id, nonce, tx) {
+            if !claim_signed(&order, id, nonce, tx)? {
                 return Err(rejected(
                     "the report does not name a signed claim of this order",
                 ));
@@ -86,10 +86,26 @@ fn claim_output(order: &Order, placeholder: EthUtxoRef) -> Result<EthUtxoRef, Er
 }
 
 /// Whether `hash` is the keccak of a signed claim variant of `order`, including variants at a
-/// nonce the claim no longer holds.
-fn claim_signed(order: OrderId, nonce: Option<u64>, hash: [u8; 32]) -> bool {
+/// nonce the claim no longer holds. Placeholder and beam-out entries for the same order do not
+/// count.
+fn claim_signed(
+    order: &Order,
+    id: OrderId,
+    nonce: Option<u64>,
+    hash: [u8; 32],
+) -> Result<bool, Error> {
+    let Step::ToEth(ToEthStep::Claim { placeholder, .. }) = order.step else {
+        return Ok(false);
+    };
+    let _ = placeholder;
+    let claim_gas = state::fee_state()
+        .bounds
+        .ok_or_else(|| Error::Waiting("fee bounds are unset".to_string()))?
+        .gas
+        .claim;
     let matches = |entry: &EthTxRef| {
-        entry.order == order
+        entry.order == id
+            && entry.gas_limit == claim_gas
             && entry.variants.iter().any(|variant| {
                 variant
                     .raw
@@ -98,19 +114,19 @@ fn claim_signed(order: OrderId, nonce: Option<u64>, hash: [u8; 32]) -> bool {
             })
     };
     if nonce.is_some_and(|nonce| state::gas_entry(nonce).is_some_and(|entry| matches(&entry))) {
-        return true;
+        return Ok(true);
     }
     let mut start = 0;
     loop {
         let page = state::gas_ledger(start, 100);
         if page.iter().any(|(_, entry)| matches(entry)) {
-            return true;
+            return Ok(true);
         }
         let Some((last, _)) = page.last() else {
-            return false;
+            return Ok(false);
         };
         if page.len() < 100 {
-            return false;
+            return Ok(false);
         }
         start = last.saturating_add(1);
     }

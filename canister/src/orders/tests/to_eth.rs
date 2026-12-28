@@ -2684,6 +2684,18 @@ fn a_claim_delivers_on_a_one_conf_report_and_refuses_another_hash() {
         engine::report_delivered(&b.host, id, [0x11; 32]),
         Err(Error::Rejected(_))
     ));
+    let placeholder = state::gas_entry(0)
+        .and_then(|entry| {
+            entry
+                .variants
+                .last()
+                .and_then(|variant| variant.raw.clone())
+        })
+        .expect("the placeholder is signed");
+    assert!(matches!(
+        engine::report_delivered(&b.host, id, eth::tx_hash(&placeholder)),
+        Err(Error::Rejected(_))
+    ));
     let hash = eth::tx_hash(&claim.raw);
     engine::report_delivered(&b.host, id, hash).unwrap();
     engine::report_delivered(&b.host, id, hash).unwrap();

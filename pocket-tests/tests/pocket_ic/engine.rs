@@ -485,12 +485,7 @@ impl ethereum_port::Ethereum for Eth {
 
     async fn included(&self, tx_hash: [u8; 32]) -> anyhow::Result<bool> {
         let chain = self.0.ethereum.borrow();
-        Ok(chain
-            .pending
-            .values()
-            .flatten()
-            .any(|tx| tx.hash().0 == tx_hash)
-            || chain.mined_hashes.contains(&tx_hash))
+        Ok(chain.mined_hashes.contains(&tx_hash))
     }
 
     async fn broadcast(&self, raw: &[u8]) -> anyhow::Result<ethereum_port::Broadcast> {
