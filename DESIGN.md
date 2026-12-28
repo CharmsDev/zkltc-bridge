@@ -347,6 +347,8 @@ The live UI is also at `https://ltc-eth.charms.dev`, a custom domain on canister
 
 The canister serves `/.well-known/ic-domains` as uploaded. The source file is `ui/public/.well-known/ic-domains` and contains the single line `ltc-eth.charms.dev`. Vite copies `ui/public/` into `ui/dist`. A UI sync from a clean checkout keeps the custom domain only if that file stays in the build. No `.ic-assets.json5` is required. The relayer needs no CORS change for this origin. It returns `Access-Control-Allow-Origin: *`.
 
+The zkLTC ERC-20 metadata on Ethereum uses `https://ltc-eth.charms.dev/litecoin.png` as its image, with imageHash `346df2d7dde34e046dc1e7579cd48cc18bf9cb767e3e467f130e35c10358bd79`. The source file is `ui/public/litecoin.png`. This file must not change. Later UI deploys must keep serving those same bytes at `/litecoin.png`.
+
 ## Open questions
 
 These are real protocol or security gaps. Each has the default this design uses until someone decides otherwise.
