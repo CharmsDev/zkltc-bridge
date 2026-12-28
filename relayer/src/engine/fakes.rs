@@ -846,6 +846,10 @@ impl World {
     ) -> Result<Credited, BridgeError> {
         let txid = txid_of(&proof.tx);
         self.confirmed_height(&txid, "credit_ltc")?;
+        let treasury_final = matches!(
+            self.ltc.get(&txid).map(|tx| tx.seen),
+            Some(Seen::Confirmed(height)) if self.ltc_tip >= height + FINAL_DEPTH
+        );
         let tx = decode(&proof.tx);
         if destinations.len() > tx.output.len() {
             return Err(self.violation(format!(
@@ -877,7 +881,7 @@ impl World {
             let script = out.script_pubkey.as_bytes();
             let value = out.value.to_sat();
             if script == treasury_script.as_slice() {
-                if self.treasury.iter().all(|entry| entry.outpoint != outpoint) {
+                if treasury_final && self.treasury.iter().all(|entry| entry.outpoint != outpoint) {
                     self.add_treasury(outpoint, value, UtxoState::Available);
                     credited.treasury.push(outpoint);
                 }
@@ -942,6 +946,9 @@ impl World {
             !deposits.is_empty()
         });
         for (id, view) in &self.orders {
+            if matches!(view.order.step, Step::ToEth(ToEthStep::Abandoned { .. })) {
+                continue;
+            }
             if view
                 .order
                 .deposits
@@ -955,7 +962,14 @@ impl World {
             let step = self.orders[&id].order.step.clone();
             let nonce = match step {
                 Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
-                Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Abandoned { .. }) => None,
+                Step::ToEth(ToEthStep::Lock { ref variants, .. })
+                    if variants.iter().all(|variant| variant.raw.is_none()) =>
+                {
+                    None
+                }
+                Step::ToEth(ToEthStep::Lock { .. }) => {
+                    return Err(BridgeError::Waiting("signed lock".to_string()));
+                }
                 _ => {
                     return Err(self.violation(format!(
                         "drop_ltc_credit {} after order {id} certified its lock",

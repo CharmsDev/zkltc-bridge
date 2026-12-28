@@ -1849,6 +1849,37 @@ fn a_reorged_committed_deposit_abandons_the_order_and_releases_the_rest() {
 }
 
 #[test]
+fn treasury_outputs_credit_only_after_certify_final() {
+    let b = Bridge::new();
+    let funding = payment(0xa0, &treasury_script(), &[300_000]);
+    b.host.ltc_final.set(false);
+    assert!(matches!(b.credit_ltc(&funding), Err(Error::Call(_))));
+    assert!(state::treasury_utxo(&outpoint(&funding, 0)).is_none());
+    b.host.ltc_final.set(true);
+    let credited = b.credit_ltc(&funding).unwrap();
+    assert_eq!(credited.treasury, [outpoint(&funding, 0)]);
+}
+
+#[test]
+fn a_signed_lock_keeps_its_order_after_drop_ltc_credit() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let DepositId::Ltc(outpoint) = b.order(id).deposits[0] else {
+        panic!("an LTC deposit");
+    };
+    assert!(matches!(
+        engine::drop_ltc_credit(&b.host, outpoint.txid),
+        Err(Error::Waiting(_))
+    ));
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
+}
+
+#[test]
 fn a_certified_lock_keeps_its_deposit_after_drop_ltc_credit() {
     let mut b = Bridge::new();
     let (id, _) = order_at_claim(&mut b);

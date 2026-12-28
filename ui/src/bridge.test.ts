@@ -311,7 +311,7 @@ describe("watch", () => {
       [steps.lock, { step: 2, of: 4, label: "Locking your LTC on Litecoin" }],
       [steps.claim, { step: 3, of: 4, label: "Minting zkLTC on Ethereum" }],
       [steps.toEthDelivered, { step: 4, of: 4, label: "Delivered" }],
-      [steps.abandoned, { step: 1, of: 4, label: "Deposit left the Litecoin chain" }],
+      [steps.abandoned, { step: 4, of: 4, label: "Deposit left the Litecoin chain" }],
       [steps.beamOut, { step: 1, of: 3, label: "Moving your zkLTC off Ethereum" }],
       [steps.unlock, { step: 2, of: 3, label: "Releasing LTC on Litecoin" }],
       [steps.toLtcDelivered, { step: 3, of: 3, label: "Delivered" }],

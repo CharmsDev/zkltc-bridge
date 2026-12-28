@@ -96,7 +96,8 @@ enum Credit {
 /// or the treasury, then opens the orders their routes can fill. The allow-listed relayer
 /// submits the raw transaction after at least one confirmation. The canister checks the raw
 /// bytes, the output amounts, the deposit scripts, and that credited outputs carry no charms.
-/// It does not call `finality_litecoin.certify_final` on the deposit. A deposit address is a
+/// It does not call `finality_litecoin.certify_final` on a deposit. Treasury outputs still wait
+/// for that certificate, so a beam-out cannot reserve an unfinalized anchor. A deposit address is a
 /// stored route's, or the derived one of an Ethereum destination in `destinations`, whose route
 /// the credit stores. `destinations` are relayer hints: one that matches no output changes
 /// nothing. `spell` is the off-chain spell of a transaction that carries one. Crediting an
@@ -166,11 +167,31 @@ pub async fn credit_ltc(
     if creditable().is_empty() {
         return Ok(Credited::default());
     }
+    let pending = creditable();
+    let treasury_ready = pending
+        .iter()
+        .any(|(_, _, credit)| matches!(credit, Credit::Treasury));
+    let treasury_certified = if treasury_ready {
+        match host.certify_litecoin(&proof).await {
+            Ok(_) => true,
+            Err(_)
+                if pending
+                    .iter()
+                    .any(|(_, _, credit)| matches!(credit, Credit::Deposit(..))) =>
+            {
+                false
+            }
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        false
+    };
 
     let mut credited = Credited::default();
     let mut routes = Vec::new();
-    for (outpoint, amount, credit) in creditable() {
+    for (outpoint, amount, credit) in pending {
         match credit {
+            Credit::Treasury if !treasury_certified => {}
             Credit::Treasury => {
                 state::put_treasury_utxo(
                     outpoint,
@@ -473,7 +494,14 @@ pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Erro
         guards.push(Guard::acquire(Lock::Order(*order))?);
         let live = state::order(*order).ok_or_else(|| Error::NotFound(format!("order {order}")))?;
         match &live.step {
-            Step::ToEth(ToEthStep::Placeholder { .. } | ToEthStep::Lock { .. }) => {}
+            Step::ToEth(ToEthStep::Placeholder { .. }) => {}
+            Step::ToEth(ToEthStep::Lock { variants, .. })
+                if variants.iter().all(|variant| variant.raw.is_none()) => {}
+            Step::ToEth(ToEthStep::Lock { .. }) => {
+                return Err(Error::Waiting(format!(
+                    "order {order} still has a signed lock"
+                )));
+            }
             Step::ToEth(ToEthStep::Abandoned { .. }) => {}
             _ => {
                 return Err(Error::Rejected(format!(
@@ -513,7 +541,11 @@ fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Resul
     }
     let nonce = match &order.step {
         Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => *nonce,
-        Step::ToEth(ToEthStep::Lock { .. }) => None,
+        Step::ToEth(ToEthStep::Lock { variants, .. })
+            if variants.iter().all(|variant| variant.raw.is_none()) =>
+        {
+            None
+        }
         _ => {
             return Err(Error::Rejected(format!("order {id} has a certified lock")));
         }

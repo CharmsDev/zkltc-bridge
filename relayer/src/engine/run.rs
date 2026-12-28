@@ -85,11 +85,16 @@ impl View {
             .ok_or_else(|| Stop::Idle("the light client has no finalized block yet".to_string()))
     }
 
-    /// Every deposit an order spends, in any step.
+    /// Every deposit a live order still spends. Abandoned orders keep historical ids after a drop.
     fn order_deposits(&self) -> impl Iterator<Item = DepositId> + '_ {
-        self.orders
-            .values()
-            .flat_map(|view| view.order.deposits.iter().copied())
+        self.orders.values().flat_map(|view| {
+            let abandoned = matches!(view.order.step, Step::ToEth(ToEthStep::Abandoned { .. }));
+            view.order
+                .deposits
+                .iter()
+                .copied()
+                .filter(move |_| !abandoned)
+        })
     }
 }
 
@@ -475,7 +480,11 @@ impl<'a, P: Ports> Run<'a, P> {
         for order in view.orders.values() {
             if matches!(
                 order.order.step,
-                Step::ToEth(ToEthStep::Claim { .. } | ToEthStep::Delivered { .. })
+                Step::ToEth(
+                    ToEthStep::Claim { .. }
+                        | ToEthStep::Delivered { .. }
+                        | ToEthStep::Abandoned { .. }
+                )
             ) {
                 continue;
             }
@@ -505,22 +514,22 @@ impl<'a, P: Ports> Run<'a, P> {
             if self.lock_still_live(view, txid).await? {
                 continue;
             }
-            let result = self
-                .ports
-                .bridge()
-                .drop_ltc_credit(txid)
-                .await
-                .map(|dropped| {
-                    format!(
-                        "{} deposits, {} orders",
-                        dropped.deposits.len(),
-                        dropped.orders.len()
-                    )
-                });
-            match result {
-                Ok(detail) => {
-                    dropped_any = true;
-                    self.record(Action::DropLtc { txid }, Ok(detail))?;
+            match self.ports.bridge().drop_ltc_credit(txid).await {
+                Ok(dropped) => {
+                    if !dropped.deposits.is_empty()
+                        || !dropped.treasury.is_empty()
+                        || !dropped.orders.is_empty()
+                    {
+                        dropped_any = true;
+                    }
+                    self.record(
+                        Action::DropLtc { txid },
+                        Ok(format!(
+                            "{} deposits, {} orders",
+                            dropped.deposits.len(),
+                            dropped.orders.len()
+                        )),
+                    )?;
                 }
                 Err(err) => self.record(Action::DropLtc { txid }, Err(err.into()))?,
             }
@@ -554,18 +563,11 @@ impl<'a, P: Ports> Run<'a, P> {
             if !spends {
                 continue;
             }
-            for variant in live_variants(&order.order.step) {
-                if variant.raw.is_none() {
-                    continue;
-                }
-                match self.ports.litecoin().tx_status(&variant.txid).await {
-                    Ok(TxStatus::Confirmed { .. } | TxStatus::Mempool) => return Ok(true),
-                    Ok(TxStatus::Unknown) => {}
-                    Err(err) => {
-                        self.record(Action::Variants { id: order.id }, Err(err.into()))?;
-                        return Ok(true);
-                    }
-                }
+            if live_variants(&order.order.step)
+                .iter()
+                .any(|variant| variant.raw.is_some())
+            {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -1674,7 +1676,18 @@ impl<'a, P: Ports> Run<'a, P> {
             let signs = holder.map_or(Err(BudgetWait::Exhausted), |holder| {
                 rules::sign_due(&holder.order.signs, self.now)
             });
-            let plan = decide::gas_plan(&entry.tx, holds, signs, current.as_ref(), self.now);
+            let abandoned = holder.is_some_and(|holder| {
+                matches!(holder.order.step, Step::ToEth(ToEthStep::Abandoned { .. }))
+            });
+            let plan = if abandoned && holds {
+                if rules::cancel_due(&entry.tx, self.now) {
+                    decide::GasPlan::Cancel
+                } else {
+                    decide::GasPlan::Rebroadcast
+                }
+            } else {
+                decide::gas_plan(&entry.tx, holds, signs, current.as_ref(), self.now)
+            };
             let result = self.run_gas(&entry, plan).await;
             self.record(
                 Action::Gas {

@@ -61,8 +61,8 @@ impl Known {
     }
 }
 
-/// The outputs worth a `credit_ltc` call, by transaction: at least one confirmation under `tip`,
-/// and not covered by what the canister holds.
+/// The outputs worth a `credit_ltc` call, by transaction: a deposit after one confirmation, a
+/// treasury output after finality, and not covered by what the canister holds.
 pub fn candidates(
     utxos: &[(Payee, ScriptUtxo)],
     known: &Known,
@@ -70,10 +70,11 @@ pub fn candidates(
 ) -> BTreeMap<[u8; 32], BTreeSet<u32>> {
     let mut by_tx: BTreeMap<[u8; 32], BTreeSet<u32>> = BTreeMap::new();
     for (payee, utxo) in utxos {
-        let confirmed = utxo
-            .height
-            .is_some_and(|height| finality::is_confirmed(height, tip));
-        if confirmed && !known.covers(*payee, &utxo.outpoint) {
+        let ready = utxo.height.is_some_and(|height| match payee {
+            Payee::Deposit => finality::is_confirmed(height, tip),
+            Payee::Treasury => finality::is_final(height, tip),
+        });
+        if ready && !known.covers(*payee, &utxo.outpoint) {
             by_tx
                 .entry(utxo.outpoint.txid)
                 .or_default()
@@ -144,6 +145,7 @@ mod tests {
 
     const TIP: u64 = 1_000;
     const CONFIRMED: Option<u64> = Some(TIP);
+    const FINAL: Option<u64> = Some(TIP - 24);
     const MEMPOOL: Option<u64> = None;
 
     fn outpoint(n: u8, vout: u32) -> LtcOutPoint {
@@ -171,19 +173,19 @@ mod tests {
         let utxos = [
             utxo(Deposit, 1, 0, CONFIRMED),
             utxo(Deposit, 1, 3, CONFIRMED),
-            utxo(Treasury, 1, 1, CONFIRMED),
+            utxo(Treasury, 1, 1, FINAL),
             utxo(Deposit, 5, 0, MEMPOOL),
             utxo(Deposit, 6, 0, None),
             // Another deposit of tx 2 is known, but this one may pay a route stored since.
             utxo(Deposit, 2, 1, CONFIRMED),
             // Tx 2 has no treasury entry, so its treasury output is still a candidate.
-            utxo(Treasury, 2, 2, CONFIRMED),
+            utxo(Treasury, 2, 2, FINAL),
             // The lock's charmed dust output pays the treasury next to its credited rest.
-            utxo(Treasury, 3, 0, CONFIRMED),
+            utxo(Treasury, 3, 0, FINAL),
             // An unlock paying a route's deposit address next to its credited treasury output.
             utxo(Deposit, 3, 1, CONFIRMED),
             // A live variant: `prove_ltc_final` credits it.
-            utxo(Treasury, 4, 2, CONFIRMED),
+            utxo(Treasury, 4, 2, FINAL),
             utxo(Deposit, 4, 0, CONFIRMED),
         ];
         let expected = BTreeMap::from([
