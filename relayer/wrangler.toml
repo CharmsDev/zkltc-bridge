@@ -29,6 +29,7 @@ head_sampling_rate = 1
 # - RELAYER_IDENTITY: hex Ed25519 seed of the relayer's ICP identity. GET /health shows its
 #   principal, which the bridge's controller allow-lists.
 # - ETHEREUM_RPC_URL: an execution node with eth_getProof and eth_getLogs, key included.
+#   eth_getLogs must work with a range of at most 10 blocks.
 # - BEACON_API_URL: a consensus node serving the light client API.
 #
 # Optional vars, with their defaults:
@@ -40,7 +41,8 @@ head_sampling_rate = 1
 # - CYCLES_WALLET_ID: the wallet that pays charms_blobs; required with ZKLTC_APP_WASM_URL
 # - BLOBS_CYCLES = "20_000_000_000", the most cycles one blob put attaches
 # - ZKLTC_APP_WASM_URL: the zkLTC app's wasm; unset, the relayer proves nothing
-# - CHARMS_V16_PINS: JSON pins overriding the compiled Charms pins
+# - CHARMS_V16_PINS: JSON pins overriding the compiled Charms pins. Prefer CHARMS_V16_PINS_FILE
+#   at build time: the JSON exceeds the Cloudflare 5.1 KB runtime var limit.
 # - PROVING_FEE = "0", the proving fee input in litoshis per order
 # - MAX_SUBREQUESTS = "9_000"
 [vars]

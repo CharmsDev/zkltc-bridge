@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 
+use alloy_primitives::keccak256;
 use bitcoin::{Transaction, WPubkeyHash, consensus, hashes::Hash, script::ScriptBuf};
 use charms_client::utxo_tx::spell_commitment_hash;
 
@@ -1067,10 +1068,15 @@ impl<'a, P: Ports> Run<'a, P> {
     }
 
     /// The Charms record `tx_id` as of the light client's newest block.
-    async fn eth_record(&self, tx_id: &[u8; 32], view: &View) -> Result<EthRecord, Stop> {
+    async fn eth_record(
+        &self,
+        tx_id: &[u8; 32],
+        view: &View,
+        tx_hash: Option<[u8; 32]>,
+    ) -> Result<EthRecord, Stop> {
         self.ports
             .ethereum()
-            .record(*tx_id, view.latest_block()?)
+            .record(*tx_id, view.latest_block()?, tx_hash)
             .await?
             .ok_or_else(|| {
                 Stop::Idle(format!(
@@ -1078,6 +1084,35 @@ impl<'a, P: Ports> Run<'a, P> {
                     hex::encode(tx_id)
                 ))
             })
+    }
+
+    /// Ethereum hashes of the signed gas-wallet transactions of `order`.
+    async fn order_eth_hashes(&self, order: OrderId) -> Result<Vec<[u8; 32]>, Stop> {
+        let mut start = 0;
+        let mut hashes = Vec::new();
+        loop {
+            let page = self.ports.bridge().gas_ledger(start, PAGE).await?;
+            if page.is_empty() {
+                return Ok(hashes);
+            }
+            for entry in &page {
+                if entry.tx.order == order {
+                    hashes.extend(
+                        entry
+                            .tx
+                            .variants
+                            .iter()
+                            .filter_map(|variant| variant.raw.as_ref())
+                            .map(|raw| keccak256(raw).0),
+                    );
+                }
+            }
+            let last = page.last().expect("a non-empty page").nonce;
+            if (page.len() as u64) < PAGE {
+                return Ok(hashes);
+            }
+            start = last.saturating_add(1);
+        }
     }
 
     async fn new_variant(
@@ -1252,12 +1287,28 @@ impl<'a, P: Ports> Run<'a, P> {
             }
         }
         let anchor_tx = self.ltc_tx(&anchor.txid).await?;
-        let beam_out = self.eth_record(&beam_tx_id, view).await?;
+        let beam_out = {
+            let mut found = None;
+            for hash in self.order_eth_hashes(id).await? {
+                match self.eth_record(&beam_tx_id, view, Some(hash)).await {
+                    Ok(record) => {
+                        found = Some(record);
+                        break;
+                    }
+                    Err(Stop::Idle(_)) => {}
+                    Err(stop) => return Err(stop),
+                }
+            }
+            match found {
+                Some(record) => record,
+                None => self.eth_record(&beam_tx_id, view, None).await?,
+            }
+        };
         let mut beam_inputs = Vec::new();
         let mut sources = BTreeSet::new();
         for (utxo, _) in &deposits {
             if sources.insert(utxo.tx_id) {
-                beam_inputs.push(self.eth_record(&utxo.tx_id, view).await?);
+                beam_inputs.push(self.eth_record(&utxo.tx_id, view, None).await?);
             }
         }
         let plan = UnlockPlan {

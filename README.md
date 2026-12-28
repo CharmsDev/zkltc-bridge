@@ -87,6 +87,8 @@ The UI is also served at [https://ltc-eth.charms.dev](https://ltc-eth.charms.dev
 
 The zkLTC ERC-20 metadata on Ethereum points at `https://ltc-eth.charms.dev/litecoin.png`, with imageHash `346df2d7dde34e046dc1e7579cd48cc18bf9cb767e3e467f130e35c10358bd79`. Keep `ui/public/litecoin.png` in the build, byte-identical to that hash. This file must not change. A later UI deploy that drops or replaces it breaks that metadata.
 
+`ui/public/zkltc-32.svg` is the 32×32 token logo served at `https://ltc-eth.charms.dev/zkltc-32.svg`. Keep that file byte-identical to the live bytes.
+
 Build the UI with the relayer origin set, then sync the already built assets:
 
 ```bash
@@ -100,14 +102,20 @@ icp sync ui -e ic
 
 Deploy the relayer with Wrangler from `relayer/`. Set the secrets named in `relayer/wrangler.toml`. Do not put secret values in the repo or in docs.
 
+The relayer build needs `CHARMS_V16_PINS_FILE` at build time. The same JSON as a runtime var exceeds the Cloudflare 5.1 KB limit.
+
 Proving needs two vars. `ZKLTC_APP_WASM_URL` is the hosted zkLTC wasm. `CYCLES_WALLET_ID` is the wallet that pays `charms_blobs`. If the wasm URL is unset, the relayer still answers `/health` and can post fee inputs, but it proves nothing. If the wasm URL is set and the cycles wallet is unset, configuration fails.
 
+The Ethereum RPC must work under a 10-block `eth_getLogs` range. The relayer and the guest Charms revisions must match.
+
 ```bash
-npx wrangler deploy \
+npx wrangler deploy --keep-vars \
   --var BRIDGE_CANISTER_ID:qg3zf-4qaaa-aaaao-qqq6q-cai \
   --var CYCLES_WALLET_ID:k26bi-uqaaa-aaaak-qzqoq-cai \
   --var ZKLTC_APP_WASM_URL:https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm
 ```
+
+`wrangler deploy --keep-vars` keeps the dashboard vars `BRIDGE_CANISTER_ID`, `CYCLES_WALLET_ID`, and `ZKLTC_APP_WASM_URL`. Without `--keep-vars`, a deploy drops those vars.
 
 ## Contributors
 

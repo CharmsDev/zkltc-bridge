@@ -1712,11 +1712,19 @@ impl Ethereum for Fake {
     }
 
     /// Every record exists, and its spell is its id.
-    async fn record(&self, tx_id: [u8; 32], block: u64) -> anyhow::Result<Option<EthRecord>> {
-        self.0
-            .borrow_mut()
-            .calls
-            .push(format!("eth.record {} {block}", hex::encode(tx_id)));
+    async fn record(
+        &self,
+        tx_id: [u8; 32],
+        block: u64,
+        tx_hash: Option<[u8; 32]>,
+    ) -> anyhow::Result<Option<EthRecord>> {
+        self.0.borrow_mut().calls.push(format!(
+            "eth.record {} {block}{}",
+            hex::encode(tx_id),
+            tx_hash
+                .map(|hash| format!(" {}", hex::encode(hash)))
+                .unwrap_or_default()
+        ));
         Ok(Some(EthRecord {
             anchor: [0; 32],
             spell: tx_id.to_vec(),

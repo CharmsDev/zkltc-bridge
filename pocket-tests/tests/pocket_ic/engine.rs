@@ -477,7 +477,12 @@ impl ethereum_port::Ethereum for Eth {
         })
     }
 
-    async fn record(&self, tx_id: [u8; 32], _block: u64) -> anyhow::Result<Option<EthRecord>> {
+    async fn record(
+        &self,
+        tx_id: [u8; 32],
+        _block: u64,
+        _tx_hash: Option<[u8; 32]>,
+    ) -> anyhow::Result<Option<EthRecord>> {
         let known = self.0.ethereum.borrow().records.contains(&tx_id);
         Ok(known.then(|| EthRecord {
             anchor: [0; 32],
