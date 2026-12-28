@@ -16,7 +16,7 @@ use crate::{
             BridgeError, ControlsView, Credited, DepositAddress, DepositId, Destination,
             EthAddress, EthFees, EthProofs, EthStateView, EthUtxoRef, FeeInputs, FeeState,
             GasEntry, HeldDeposit, InitArgs, LtcOutPoint, LtcSigned, OrderId, OrderView, Posted,
-            RouteId, RouteView, Step, ToEthStep, ToLtcStep, TreasuryEntry, UtxoState,
+            RouteId, RouteView, Step, ToEthStep, ToLtcStep, TreasuryEntry,
         },
     },
     ethereum::{self, Ethereum, ProofRequest},
@@ -492,11 +492,6 @@ impl<'a, P: Ports> Run<'a, P> {
                 if let DepositId::Ltc(outpoint) = deposit {
                     txids.insert(outpoint.txid);
                 }
-            }
-        }
-        for entry in &view.treasury {
-            if entry.utxo.state == UtxoState::Available {
-                txids.insert(entry.outpoint.txid);
             }
         }
         let mut dropped_any = false;
@@ -1679,8 +1674,13 @@ impl<'a, P: Ports> Run<'a, P> {
             let abandoned = holder.is_some_and(|holder| {
                 matches!(holder.order.step, Step::ToEth(ToEthStep::Abandoned { .. }))
             });
+            let unfinished_cancel = entry
+                .tx
+                .cancels
+                .last()
+                .is_some_and(|cancel| cancel.raw.is_none());
             let plan = if abandoned && holds {
-                if rules::cancel_due(&entry.tx, self.now) {
+                if unfinished_cancel || rules::cancel_due(&entry.tx, self.now) {
                     decide::GasPlan::Cancel
                 } else {
                     decide::GasPlan::Rebroadcast

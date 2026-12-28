@@ -186,6 +186,8 @@ pub async fn credit_ltc(
     } else {
         false
     };
+    // Certification awaits, so another credit of this transaction may have written first.
+    let pending = creditable();
 
     let mut credited = Credited::default();
     let mut routes = Vec::new();
