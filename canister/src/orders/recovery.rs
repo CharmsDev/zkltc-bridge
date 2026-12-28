@@ -215,7 +215,8 @@ pub async fn sign_lock_recovery(
     let now = host.now();
     let last_inputs = sweep_inputs.last().map(Vec::as_slice).unwrap_or(&[]);
     let named: BTreeSet<_> = survivors.iter().copied().collect();
-    let conflict_from = state::recovery_conflict_from(id);
+    let reset = state::recovery_reset(id);
+    let conflict_from = reset.conflict_from as usize;
     if sweeps
         .iter()
         .zip(sweep_inputs.iter())
@@ -237,7 +238,9 @@ pub async fn sign_lock_recovery(
     {
         let feerate = current_inputs(&state::fee_state(), now)?.ltc_feerate_kvb;
         let (_, bumped) = ltc::build_recovery(&inputs, &deposit, feerate).map_err(rejected)?;
-        if !raises_rate(last, &bumped) || bumped.miner_fee > recovery_fee_remaining(&order) {
+        if !raises_rate(last, &bumped)
+            || bumped.miner_fee.saturating_add(reset.prior_miner) > recovery_fee_remaining(&order)
+        {
             return Ok(last.raw.clone().expect("raw is some"));
         }
     }
@@ -259,7 +262,7 @@ pub async fn sign_lock_recovery(
     } else {
         let feerate = current_inputs(&state::fee_state(), now)?.ltc_feerate_kvb;
         let (tx, variant) = ltc::build_recovery(&inputs, &deposit, feerate).map_err(rejected)?;
-        if variant.miner_fee > recovery_fee_remaining(&order) {
+        if variant.miner_fee.saturating_add(reset.prior_miner) > recovery_fee_remaining(&order) {
             return Err(Error::Rejected(
                 "the recovery miner fee exceeds the order's remaining fee".to_string(),
             ));
@@ -303,7 +306,15 @@ pub async fn sign_lock_recovery(
         next_inputs.push(survivors.clone());
         let entering = matches!(order.step, Step::ToEth(ToEthStep::Lock { .. }));
         let before = order.authorized;
-        order.authorized.ltc_miner = order.authorized.ltc_miner.max(variant.miner_fee);
+        let generation_max = next_sweeps[conflict_from..]
+            .iter()
+            .map(|sweep| sweep.miner_fee)
+            .max()
+            .unwrap_or(variant.miner_fee);
+        order.authorized.ltc_miner = order
+            .authorized
+            .ltc_miner
+            .max(reset.prior_miner.saturating_add(generation_max));
         let mut fee_state = state::fee_state();
         charge(&mut fee_state, &before, &order.authorized);
         state::set_fee_state(fee_state);
@@ -362,7 +373,22 @@ pub fn reset_recovery_sweeps(host: &impl Host, id: OrderId) -> Result<(), Error>
     let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step else {
         return Err(wrong_step(&order));
     };
-    state::set_recovery_conflict_from(id, sweeps.len() as u64);
+    let reset = state::recovery_reset(id);
+    let from = reset.conflict_from as usize;
+    let generation_max = sweeps
+        .get(from..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|sweep| sweep.miner_fee)
+        .max()
+        .unwrap_or(0);
+    state::set_recovery_reset(
+        id,
+        state::RecoveryReset {
+            conflict_from: sweeps.len() as u64,
+            prior_miner: reset.prior_miner.saturating_add(generation_max),
+        },
+    );
     audit(
         host,
         AuditEvent::ControllerAction {

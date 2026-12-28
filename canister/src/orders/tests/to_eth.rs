@@ -2250,7 +2250,9 @@ fn a_controller_reset_lets_recovery_sweep_a_disjoint_survivor() {
     let (route, id, deposit) = order_at_lock_from_three_deposits(&mut b);
     let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
     sign_lock(&b, id, &tx, &spell).unwrap();
+    let lock_miner = b.order(id).authorized.ltc_miner;
     let first = sign_recovery(&b, id, vec![outpoint(&deposit, 1)]);
+    let first_fee = 80_000 - first.output[0].value.to_sat();
     b.advance(crate::budget::MIN_INTERVAL_SECS);
     assert!(matches!(
         block_on(engine::sign_lock_recovery(
@@ -2276,8 +2278,14 @@ fn a_controller_reset_lets_recovery_sweep_a_disjoint_survivor() {
         "the earlier sweep stays uncredited until it is final"
     );
     let later = sign_recovery(&b, id, vec![outpoint(&deposit, 2)]);
+    let later_fee = 80_000 - later.output[0].value.to_sat();
     assert_ne!(first.compute_txid(), later.compute_txid());
     assert_eq!(later.output[0].script_pubkey, deposit_script(&route));
+    assert_eq!(
+        b.order(id).authorized.ltc_miner,
+        lock_miner.max(first_fee + later_fee),
+        "disjoint sweeps can both confirm, so both miner fees are authorized"
+    );
     b.advance(crate::budget::MIN_INTERVAL_SECS);
     assert!(matches!(
         block_on(engine::sign_lock_recovery(
@@ -2298,9 +2306,14 @@ fn a_controller_reset_lets_recovery_sweep_a_disjoint_survivor() {
             .state,
         DepositState::Settled(id)
     );
-    let held = held(&route.dest.route_id());
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].0, DepositId::Ltc(outpoint(&first, 0)));
+    assert!(state::deposit(&DepositId::Ltc(outpoint(&first, 0))).is_some());
+    let credited = b.credit_ltc(&later).unwrap();
+    assert_eq!(
+        credited.deposits,
+        [DepositId::Ltc(outpoint(&later, 0))],
+        "the other confirmed sweep pays the deposit address and can be credited"
+    );
+    assert!(state::deposit(&DepositId::Ltc(outpoint(&later, 0))).is_some());
 }
 
 #[test]

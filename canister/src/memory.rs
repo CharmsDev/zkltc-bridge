@@ -47,7 +47,7 @@ pub enum Region {
     Withdrawals = 16,
     /// `StableBTreeMap<[u8; 32], ()>`: recovery sweep txids that are not yet final
     RecoverySweeps = 17,
-    /// `StableBTreeMap<OrderId, u64>`: first sweep index that still binds replacement conflicts
+    /// `StableBTreeMap<OrderId, RecoveryReset>`: conflict index and miner fees of earlier generations
     RecoveryConflictFrom = 18,
 }
 
