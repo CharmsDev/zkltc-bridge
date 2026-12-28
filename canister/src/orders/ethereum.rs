@@ -753,14 +753,10 @@ fn eth_outcome(
                 Ok(Outcome::Unchanged)
             }
         }
-        Step::ToEth(
-            ToEthStep::Delivered {
-                settled_at: Some(_),
-                ..
-            }
-            | ToEthStep::Lock { .. }
-            | ToEthStep::Recover { .. },
-        )
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: Some(_),
+            ..
+        })
         | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => {
             Ok(Outcome::Unchanged)
         }
