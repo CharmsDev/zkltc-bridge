@@ -28,3 +28,10 @@ test("the page uses the local LitVM lockup and mark, with no remote logo URL", (
   assert.match(headers, /img-src 'self' data:/);
   assert.match(headers, /default-src 'self'/);
 });
+
+test("the LitVM logo and zkLTC Bridge title are one home link", () => {
+  assert.match(
+    html,
+    /<header class="brand">\s*<a class="brand-home" href="\/">[\s\S]*class="litvm-logo"[\s\S]*<h1>zkLTC Bridge<\/h1>\s*<\/a>\s*<\/header>/,
+  );
+});
