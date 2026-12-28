@@ -18,8 +18,8 @@ use crate::{
     light::EthProofs,
     ltc,
     model::{
-        Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcSigned,
-        LtcUtxo, Order, OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
+        Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order,
+        OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
     },
     selection::{self, Candidate, MAX_ORDER_DEPOSITS},
     state,
@@ -168,6 +168,9 @@ pub async fn credit_ltc(
         return Ok(Credited::default());
     }
     let pending = creditable();
+    if super::recovery_unfinalized(txid) {
+        return Ok(Credited::default());
+    }
     let treasury_ready = pending
         .iter()
         .any(|(_, _, credit)| matches!(credit, Credit::Treasury));
@@ -296,7 +299,7 @@ pub async fn credit_eth(
     })
 }
 
-fn credit_deposit(host: &impl Host, id: DepositId, route: RouteId, amount: u64) {
+pub(super) fn credit_deposit(host: &impl Host, id: DepositId, route: RouteId, amount: u64) {
     state::put_deposit(
         id,
         Deposit {
@@ -329,7 +332,7 @@ pub async fn open_order(host: &impl Host, route: RouteId) -> Result<Vec<OrderId>
 
 /// Opens orders from the route's held deposits until selection finds none or a pin is missing.
 /// `gas_wallet` is the placeholder owner, needed for routes to Ethereum.
-fn open_orders(
+pub(super) fn open_orders(
     host: &impl Host,
     route_id: &RouteId,
     gas_wallet: Option<EthAddress>,
@@ -498,8 +501,10 @@ pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Erro
         match &live.step {
             Step::ToEth(ToEthStep::Placeholder { .. }) => {}
             Step::ToEth(ToEthStep::Lock { variants, .. })
-                if variants.iter().all(|variant| !lock_variant_signed(variant)) => {}
-            Step::ToEth(ToEthStep::Lock { .. }) => {
+                if variants
+                    .iter()
+                    .all(|variant| !super::lock_variant_signed(variant)) => {}
+            Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => {
                 return Err(Error::Waiting(format!(
                     "order {order} still has a signed lock"
                 )));
@@ -535,13 +540,6 @@ pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Erro
     Ok(dropped)
 }
 
-/// A lock variant is signed once `raw` is assembled or any input already holds a threshold
-/// signature. `sign_batches` stores those signatures before `raw` is written, and the public
-/// `order` query returns them.
-fn lock_variant_signed(variant: &LtcSigned) -> bool {
-    variant.raw.is_some() || variant.inputs.iter().any(|input| input.signature.is_some())
-}
-
 /// Releases `order`'s surviving deposits and parks the order on Abandoned with its nonce.
 fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Result<(), Error> {
     let mut order = state::order(id).ok_or_else(|| Error::NotFound(format!("order {id}")))?;
@@ -551,7 +549,9 @@ fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Resul
     let nonce = match &order.step {
         Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => *nonce,
         Step::ToEth(ToEthStep::Lock { variants, .. })
-            if variants.iter().all(|variant| !lock_variant_signed(variant)) =>
+            if variants
+                .iter()
+                .all(|variant| !super::lock_variant_signed(variant)) =>
         {
             None
         }

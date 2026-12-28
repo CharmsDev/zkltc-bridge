@@ -63,7 +63,7 @@ fn step(fakes: &Fakes, id: OrderId) -> Step {
 
 fn variants(fakes: &Fakes, id: OrderId) -> Vec<LtcSigned> {
     match step(fakes, id) {
-        Step::ToEth(ToEthStep::Lock { variants, .. })
+        Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
         other => panic!("no variants at {other:?}"),
     }
@@ -1211,4 +1211,138 @@ fn drops_a_reorged_litecoin_deposit_and_abandons_its_order() {
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn recovers_surviving_deposits_of_a_signed_lock_after_a_reorg() {
+    let mut world = World::new();
+    let missing = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    let survivor = world.pay(2, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    let missing_out = LtcOutPoint {
+        txid: missing,
+        vout: 0,
+    };
+    let survivor_out = LtcOutPoint {
+        txid: survivor,
+        vout: 0,
+    };
+    let lock = world.spend(&[missing_out, survivor_out], Seen::Mempool);
+    let lock_raw = world.ltc[&lock].raw.clone();
+    let id = world.add_order(
+        TO_ETH,
+        &[
+            (DepositId::Ltc(missing_out), DEPOSIT),
+            (DepositId::Ltc(survivor_out), DEPOSIT),
+        ],
+        Step::ToEth(ToEthStep::Lock {
+            placeholder: EthUtxoRef {
+                tx_id: PLACEHOLDER,
+                index: 0,
+            },
+            proven_at: ETH_BLOCK,
+            variants: vec![LtcSigned {
+                txid: lock,
+                raw: Some(lock_raw),
+                inputs: vec![],
+                miner_fee: 1_000,
+                vsize_bound: 200,
+                scroll_inputs: vec![],
+                signed_at: NOW,
+            }],
+        }),
+    );
+    world.set_seen(&missing, Seen::Dropped);
+    world.set_seen(&lock, Seen::Dropped);
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "sign_lock_recovery"),
+        [format!("sign_lock_recovery {id}")]
+    );
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Recover { .. })
+    ));
+    let sweep = match step(&fakes, id) {
+        Step::ToEth(ToEthStep::Recover { sweeps, .. }) => sweeps[0].txid,
+        other => panic!("{other:?}"),
+    };
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.set_seen(&sweep, Seen::Confirmed(LTC_TIP));
+        world.ltc_tip = LTC_TIP + FINAL_DEPTH;
+    }
+    let report = run(&fakes);
+    assert!(
+        matches!(
+            step(&fakes, id),
+            Step::ToEth(ToEthStep::Abandoned { nonce: None })
+        ),
+        "{:?} {:?}",
+        step(&fakes, id),
+        report.entries
+    );
+    assert_eq!(
+        calls(&fakes, "prove_lock_recovery"),
+        [format!("prove_lock_recovery {id}")]
+    );
+}
+
+#[test]
+fn a_confirmed_recovery_sweep_is_not_replaced() {
+    let mut world = World::new();
+    let missing = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    let survivor = world.pay(2, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    let missing_out = LtcOutPoint {
+        txid: missing,
+        vout: 0,
+    };
+    let survivor_out = LtcOutPoint {
+        txid: survivor,
+        vout: 0,
+    };
+    let lock = world.spend(&[missing_out, survivor_out], Seen::Mempool);
+    let lock_raw = world.ltc[&lock].raw.clone();
+    let id = world.add_order(
+        TO_ETH,
+        &[
+            (DepositId::Ltc(missing_out), DEPOSIT),
+            (DepositId::Ltc(survivor_out), DEPOSIT),
+        ],
+        Step::ToEth(ToEthStep::Lock {
+            placeholder: EthUtxoRef {
+                tx_id: PLACEHOLDER,
+                index: 0,
+            },
+            proven_at: ETH_BLOCK,
+            variants: vec![LtcSigned {
+                txid: lock,
+                raw: Some(lock_raw),
+                inputs: vec![],
+                miner_fee: 1_000,
+                vsize_bound: 200,
+                scroll_inputs: vec![],
+                signed_at: NOW,
+            }],
+        }),
+    );
+    world.set_seen(&missing, Seen::Dropped);
+    world.set_seen(&lock, Seen::Dropped);
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let sweep = match step(&fakes, id) {
+        Step::ToEth(ToEthStep::Recover { sweeps, .. }) => sweeps[0].txid,
+        other => panic!("{other:?}"),
+    };
+    fakes
+        .world
+        .borrow_mut()
+        .set_seen(&sweep, Seen::Confirmed(LTC_TIP));
+    let before = calls(&fakes, "sign_lock_recovery").len();
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_lock_recovery").len(), before);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Recover { .. })
+    ));
 }

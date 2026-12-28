@@ -39,6 +39,7 @@ thread_local! {
     static AVAILABLE: Map<(u64, LtcOutPoint), ()> = map(Region::AvailableUtxos);
     static BALANCE: Cell<u64> = cell(Region::TreasuryBalance, 0);
     static WITHDRAWALS: Map<[u8; 32], Withdrawal> = map(Region::Withdrawals);
+    static RECOVERY_SWEEPS: Map<[u8; 32], ()> = map(Region::RecoverySweeps);
 }
 
 const FIRST_OUTPOINT: LtcOutPoint = LtcOutPoint {
@@ -246,6 +247,18 @@ pub fn withdrawal(txid: &[u8; 32]) -> Option<Withdrawal> {
 
 pub fn put_withdrawal(txid: [u8; 32], withdrawal: Withdrawal) {
     WITHDRAWALS.with_borrow_mut(|withdrawals| withdrawals.insert(txid, withdrawal));
+}
+
+pub fn recovery_sweep_pending(txid: &[u8; 32]) -> bool {
+    RECOVERY_SWEEPS.with_borrow(|sweeps| sweeps.contains_key(txid))
+}
+
+pub fn put_recovery_sweep(txid: [u8; 32]) {
+    RECOVERY_SWEEPS.with_borrow_mut(|sweeps| sweeps.insert(txid, ()));
+}
+
+pub fn remove_recovery_sweep(txid: &[u8; 32]) {
+    RECOVERY_SWEEPS.with_borrow_mut(|sweeps| sweeps.remove(txid));
 }
 
 pub fn gas_entry(nonce: u64) -> Option<EthTxRef> {

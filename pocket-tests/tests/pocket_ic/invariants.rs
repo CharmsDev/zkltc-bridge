@@ -520,6 +520,18 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
         "sign_lock",
         (to_eth.id, tx.clone(), Vec::<u8>::new()),
     );
+    unauthorized::<Vec<u8>>(
+        &b,
+        s,
+        "sign_lock_recovery",
+        (to_eth.id, Vec::<LtcOutPoint>::new()),
+    );
+    unauthorized::<Order>(
+        &b,
+        s,
+        "prove_lock_recovery",
+        (to_eth.id, finality_proof(&unpaid)),
+    );
     unauthorized::<Order>(
         &b,
         s,
@@ -585,4 +597,88 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
         routes
     );
     assert_eq!(b.audit_log(), logged);
+}
+
+fn two_deposit_lock(b: &mut Bridge) -> (ToEth, Transaction, Transaction) {
+    let route = b.open_route(DestinationArg::Ethereum(relay::user().to_string()));
+    let script = verify::p2wpkh(&route.route.deposit_key);
+    let first = payment(0xd1, &script, &[80_000]);
+    let second = payment(0xd2, &script, &[80_000]);
+    b.credit_final_ltc(&first);
+    let credited = b.credit_final_ltc(&second);
+    let id = credited.orders[0];
+    let flow = ToEth {
+        route,
+        deposit: first.clone(),
+        id,
+    };
+    flow.sign_placeholder(b);
+    flow.land_placeholder(b);
+    b.prove_implementation();
+    (flow, first, second)
+}
+
+#[test]
+fn a_signed_lock_recovery_invalidates_the_old_lock_and_returns_survivors() {
+    let mut b = Bridge::start();
+    let (flow, first, second) = two_deposit_lock(&mut b);
+    let lock = flow.lock(&mut b, 2_500);
+    let survivors = vec![LtcOutPoint::from(OutPoint::new(second.compute_txid(), 0))];
+    let raw: Result<Vec<u8>, Error> = b.call("sign_lock_recovery", (flow.id, survivors));
+    let sweep = deserialize::<Transaction>(&raw.expect("the recovery signs")).unwrap();
+    assert!(matches!(
+        flow.order(&b).step,
+        Step::ToEth(ToEthStep::Recover { .. })
+    ));
+    b.env
+        .mark_ltc_final(sweep.compute_txid(), relay::LTC_FINAL_HEIGHT);
+    let recovered: Result<Order, Error> =
+        b.call("prove_lock_recovery", (flow.id, finality_proof(&sweep)));
+    let recovered = recovered.expect("the sweep is final");
+    assert_eq!(
+        recovered.step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+    let held: Vec<HeldDeposit> = b.query("held", (flow.route.id, None::<HeldDeposit>, 100u64));
+    assert_eq!(held.len(), 1);
+    assert!(sweep.input.iter().any(|input| {
+        lock.input
+            .iter()
+            .any(|lock_input| lock_input.previous_output == input.previous_output)
+    }));
+    let claim: Result<Order, Error> = b.call("prove_ltc_final", (flow.id, finality_proof(&lock)));
+    assert!(claim.is_err());
+    assert_eq!(first.compute_txid(), flow.deposit.compute_txid());
+}
+
+#[test]
+fn a_partially_signed_lock_recovers_on_pocket_ic() {
+    let mut b = Bridge::start_with_wasm(&BRIDGE_FIXTURES_WASM);
+    let (flow, first, second) = two_deposit_lock(&mut b);
+    let rules = flow.lock_rules(&b);
+    let (tx, spell) = ltc_fx::lock_tx(&rules, 2_500);
+    flow.sign_lock(&b, &tx, &spell).expect("the lock signs");
+    b.call_as::<()>(b.env.controller, "fixture_clear_lock_raw", (flow.id,));
+    let Step::ToEth(ToEthStep::Lock { variants, .. }) = flow.order(&b).step else {
+        panic!("the order is at Lock");
+    };
+    assert!(variants[0].raw.is_none());
+    assert!(
+        variants[0]
+            .inputs
+            .iter()
+            .any(|input| input.signature.is_some())
+    );
+    let survivors = vec![LtcOutPoint::from(OutPoint::new(second.compute_txid(), 0))];
+    let raw: Result<Vec<u8>, Error> = b.call("sign_lock_recovery", (flow.id, survivors));
+    let sweep = deserialize::<Transaction>(&raw.expect("the partial lock recovers")).unwrap();
+    b.env
+        .mark_ltc_final(sweep.compute_txid(), relay::LTC_FINAL_HEIGHT);
+    let recovered: Result<Order, Error> =
+        b.call("prove_lock_recovery", (flow.id, finality_proof(&sweep)));
+    assert_eq!(
+        recovered.expect("the sweep is final").step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+    assert_eq!(first.compute_txid(), flow.deposit.compute_txid());
 }

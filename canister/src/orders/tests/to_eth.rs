@@ -1944,3 +1944,374 @@ fn no_placeholder_opens_before_the_zkltc_identity() {
         },
     );
 }
+
+/// Two credited Litecoin deposits in one Lock order, from two transactions.
+fn order_at_lock_from_two_deposits(b: &mut Bridge) -> (Route, OrderId, Transaction, Transaction) {
+    let route = route_to_user(b);
+    let first = payment(0xd1, &deposit_script(&route), &[80_000]);
+    let second = payment(0xd2, &deposit_script(&route), &[80_000]);
+    b.credit_ltc(&first).unwrap();
+    b.credit_ltc(&second).unwrap();
+    let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
+    let id = state::orders(0, 10)
+        .into_iter()
+        .find(|(_, order)| order.route == route.dest.route_id())
+        .map(|(id, _)| id)
+        .or_else(|| opened.first().copied())
+        .expect("the deposits open an order");
+    sign(b, id).expect("the placeholder signs");
+    land_placeholder(b, id);
+    b.prove_implementation();
+    assert_eq!(b.order(id).deposits.len(), 2, "{:?}", b.order(id).deposits);
+    (route, id, first, second)
+}
+
+fn survivors_without(order: &Order, missing: &Transaction) -> Vec<LtcOutPoint> {
+    order
+        .deposits
+        .iter()
+        .filter_map(|deposit| match deposit {
+            DepositId::Ltc(outpoint) if outpoint.txid != missing.compute_txid().to_byte_array() => {
+                Some(*outpoint)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn sign_recovery(b: &Bridge, id: OrderId, survivors: Vec<LtcOutPoint>) -> Transaction {
+    let raw = block_on(engine::sign_lock_recovery(&b.host, id, survivors)).unwrap();
+    deserialize(&raw).expect("a signed recovery sweep")
+}
+
+fn prove_recovery(b: &Bridge, id: OrderId, sweep: &Transaction) -> Result<Order, Error> {
+    block_on(engine::prove_lock_recovery(
+        &b.host,
+        id,
+        finality_proof(sweep),
+    ))
+}
+
+#[test]
+fn a_signed_lock_recovers_surviving_deposits_after_one_deposit_leaves() {
+    let mut b = Bridge::new();
+    let (route, id, first, second) = order_at_lock_from_two_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    let survivors = survivors_without(&b.order(id), &first);
+    assert_eq!(survivors, [outpoint(&second, 0)]);
+    let sweep = sign_recovery(&b, id, survivors.clone());
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover { .. })
+    ));
+    assert!(matches!(
+        engine::drop_ltc_credit(&b.host, first.compute_txid().to_byte_array()),
+        Err(Error::Waiting(_))
+    ));
+    assert_eq!(
+        b.credit_ltc(&sweep).unwrap(),
+        engine::Credited::default(),
+        "the sweep stays uncredited until it is final"
+    );
+    let recovered = prove_recovery(&b, id, &sweep).unwrap();
+    assert_eq!(
+        recovered.step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+    assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&first, 0))), None);
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint(&second, 0)))
+            .unwrap()
+            .state,
+        DepositState::Settled(id)
+    );
+    let held = held(&route.dest.route_id());
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, DepositId::Ltc(outpoint(&sweep, 0)));
+    assert_eq!(held[0].1, sweep.output[0].value.to_sat());
+    assert!(finalize_lock(&b, id, &lock).is_err());
+    assert!(sweep.input.iter().any(|input| {
+        lock.input
+            .iter()
+            .any(|lock_input| lock_input.previous_output == input.previous_output)
+    }));
+}
+
+#[test]
+fn a_partially_signed_lock_recovers_the_same_way() {
+    let mut b = Bridge::new();
+    let (route, id, first, second) = order_at_lock_from_two_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let mut order = b.order(id);
+    let Step::ToEth(ToEthStep::Lock { variants, .. }) = &mut order.step else {
+        panic!("the order is at {}", order.step.name());
+    };
+    variants[0].raw = None;
+    assert!(
+        variants[0]
+            .inputs
+            .iter()
+            .any(|input| input.signature.is_some())
+    );
+    state::put_order(id, order);
+    let survivors = survivors_without(&b.order(id), &first);
+    assert_eq!(survivors, [outpoint(&second, 0)]);
+    let sweep = sign_recovery(&b, id, survivors);
+    let recovered = prove_recovery(&b, id, &sweep).unwrap();
+    assert_eq!(
+        recovered.step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+    assert_eq!(held(&route.dest.route_id()).len(), 1);
+}
+
+#[test]
+fn recovery_refuses_a_full_survivor_set_and_an_unsigned_lock() {
+    let mut b = Bridge::new();
+    let (_, id, first, second) = order_at_lock_from_two_deposits(&mut b);
+    let all = vec![outpoint(&first, 0), outpoint(&second, 0)];
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(&b.host, id, all.clone())),
+        Err(Error::Rejected(_))
+    ));
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(&b.host, id, all)),
+        Err(Error::Rejected(_))
+    ));
+}
+
+#[test]
+fn a_lock_that_finalizes_during_recovery_still_reaches_claim() {
+    let mut b = Bridge::new();
+    let (_, id, first, _) = order_at_lock_from_two_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    let survivors = survivors_without(&b.order(id), &first);
+    sign_recovery(&b, id, survivors);
+    let order = finalize_lock(&b, id, &lock).unwrap();
+    assert!(matches!(order.step, Step::ToEth(ToEthStep::Claim { .. })));
+}
+
+#[test]
+fn a_lock_that_wins_recovery_keeps_enough_fee_to_sign_the_claim() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_000);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    let lock_miner = b.order(id).authorized.ltc_miner;
+    b.post(
+        crate::budget::MIN_INTERVAL_SECS,
+        FeeInputs {
+            ltc_feerate_kvb: 100_000,
+            ..fee_inputs()
+        },
+    );
+    let DepositId::Ltc(missing) = b.order(id).deposits[0] else {
+        panic!("an LTC deposit");
+    };
+    let survivors: Vec<LtcOutPoint> = b
+        .order(id)
+        .deposits
+        .iter()
+        .filter_map(|deposit| match deposit {
+            DepositId::Ltc(outpoint) if *outpoint != missing => Some(*outpoint),
+            _ => None,
+        })
+        .collect();
+    sign_recovery(&b, id, survivors);
+    assert!(b.order(id).authorized.ltc_miner > lock_miner);
+    let order = finalize_lock(&b, id, &lock).unwrap();
+    assert!(matches!(order.step, Step::ToEth(ToEthStep::Claim { .. })));
+    assert_eq!(order.authorized.ltc_miner, lock_miner);
+    let (_, spell) = claim_parts(&order);
+    block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell))))
+        .expect("the claim still signs");
+}
+
+/// Three credited Litecoin deposits in one Lock order, from one transaction.
+fn order_at_lock_from_three_deposits(b: &mut Bridge) -> (Route, OrderId, Transaction) {
+    let (route, tx, id) = order_to_eth(b, 0xd3, &[80_000, 80_000, 80_000]);
+    sign(b, id).expect("the placeholder signs");
+    land_placeholder(b, id);
+    b.prove_implementation();
+    assert_eq!(b.order(id).deposits.len(), 3, "{:?}", b.order(id).deposits);
+    (route, id, tx)
+}
+
+#[test]
+fn an_earlier_recovery_sweep_still_proves_after_the_survivor_set_grows() {
+    let mut b = Bridge::new();
+    let (route, id, deposit) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let first_survivors = vec![outpoint(&deposit, 1)];
+    let first_sweep = sign_recovery(&b, id, first_survivors);
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    let later_survivors = vec![outpoint(&deposit, 1), outpoint(&deposit, 2)];
+    let later_sweep = sign_recovery(&b, id, later_survivors);
+    assert_ne!(first_sweep.compute_txid(), later_sweep.compute_txid());
+    let recovered = prove_recovery(&b, id, &first_sweep).unwrap();
+    assert_eq!(
+        recovered.step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+    assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&deposit, 0))), None);
+    let held = held(&route.dest.route_id());
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, DepositId::Ltc(outpoint(&first_sweep, 0)));
+}
+
+#[test]
+fn a_recovery_sweep_raises_its_fee_when_the_rate_rises() {
+    let mut b = Bridge::new();
+    let (_, id, first, _) = order_at_lock_from_two_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let survivors = survivors_without(&b.order(id), &first);
+    let first_sweep = sign_recovery(&b, id, survivors.clone());
+    b.post(
+        crate::budget::MIN_INTERVAL_SECS,
+        FeeInputs {
+            ltc_feerate_kvb: 20_000,
+            ..fee_inputs()
+        },
+    );
+    let bumped = sign_recovery(&b, id, survivors);
+    assert_ne!(first_sweep.compute_txid(), bumped.compute_txid());
+    assert!(bumped.output[0].value < first_sweep.output[0].value);
+    let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = b.order(id).step else {
+        panic!("the order is recovering");
+    };
+    assert_eq!(sweeps.len(), 2);
+    assert!(sweeps[1].miner_fee > sweeps[0].miner_fee);
+}
+
+#[test]
+fn recovery_refuses_a_miner_fee_above_the_remaining_order_fee() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_000);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    b.post(
+        0,
+        FeeInputs {
+            ltc_feerate_kvb: 5_000_000,
+            ..fee_inputs()
+        },
+    );
+    let DepositId::Ltc(missing) = b.order(id).deposits[0] else {
+        panic!("an LTC deposit");
+    };
+    let survivors: Vec<LtcOutPoint> = b
+        .order(id)
+        .deposits
+        .iter()
+        .filter_map(|deposit| match deposit {
+            DepositId::Ltc(outpoint) if *outpoint != missing => Some(*outpoint),
+            _ => None,
+        })
+        .collect();
+    let err = block_on(engine::sign_lock_recovery(&b.host, id, survivors)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Rejected(message) if message.contains("remaining fee")),
+        "{err:?}"
+    );
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
+}
+
+#[test]
+fn recovery_refuses_a_sweep_that_shares_no_input_with_an_earlier_sweep() {
+    let mut b = Bridge::new();
+    let (_, id, deposit) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    sign_recovery(&b, id, vec![outpoint(&deposit, 1)]);
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(
+            &b.host,
+            id,
+            vec![outpoint(&deposit, 2)]
+        )),
+        Err(Error::Rejected(_))
+    ));
+}
+
+#[test]
+fn an_unsigned_recovery_sweep_does_not_block_a_later_survivor_set() {
+    let mut b = Bridge::new();
+    let (_, id, deposit) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    b.host.signatures_left.set(Some(0));
+    assert!(
+        block_on(engine::sign_lock_recovery(
+            &b.host,
+            id,
+            vec![outpoint(&deposit, 1)]
+        ))
+        .is_err()
+    );
+    b.host.signatures_left.set(None);
+    let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = b.order(id).step else {
+        panic!("the failed recovery still records the sweep");
+    };
+    assert!(sweeps.iter().all(|sweep| sweep.raw.is_none()));
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    sign_recovery(&b, id, vec![outpoint(&deposit, 2)]);
+}
+
+#[test]
+fn a_recovered_sweep_leaves_its_spent_deposit_settled() {
+    let mut b = Bridge::new();
+    let first = route_to_user(&b);
+    let other = eth::EthAddress::new([0xc3; 20]).expect("nonzero");
+    let second = b.route_to(Destination::Ethereum(other)).1;
+    let tx = ltc_fx::payment(
+        0xe1,
+        vec![
+            pay(80_000, &deposit_script(&first)),
+            pay(80_000, &deposit_script(&first)),
+            pay(80_000, &deposit_script(&second)),
+        ],
+    );
+    let credited = block_on(engine::credit_ltc(
+        &b.host,
+        finality_proof(&tx),
+        None,
+        vec![user()],
+    ))
+    .unwrap();
+    let id = credited.orders[0];
+    sign(&b, id).expect("the placeholder signs");
+    land_placeholder(&mut b, id);
+    b.prove_implementation();
+    let (lock_tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &lock_tx, &spell).unwrap();
+    let sweep = sign_recovery(&b, id, vec![outpoint(&tx, 1)]);
+    prove_recovery(&b, id, &sweep).unwrap();
+    let spent = DepositId::Ltc(outpoint(&tx, 1));
+    assert_eq!(
+        state::deposit(&spent).unwrap().state,
+        DepositState::Settled(id)
+    );
+    let again = block_on(engine::credit_ltc(
+        &b.host,
+        finality_proof(&tx),
+        None,
+        vec![user(), other],
+    ))
+    .unwrap();
+    assert!(!again.deposits.contains(&spent));
+    assert_eq!(
+        state::deposit(&spent).unwrap().state,
+        DepositState::Settled(id)
+    );
+}

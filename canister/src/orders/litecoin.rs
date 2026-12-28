@@ -34,8 +34,11 @@ pub fn lock_rules(
     claim_gas: u64,
     apps: ZkltcApps,
 ) -> Result<LockRules, Error> {
-    let Step::ToEth(ToEthStep::Lock { placeholder, .. }) = &order.step else {
-        return Err(wrong_step(order));
+    let placeholder = match &order.step {
+        Step::ToEth(
+            ToEthStep::Lock { placeholder, .. } | ToEthStep::Recover { placeholder, .. },
+        ) => placeholder,
+        _ => return Err(wrong_step(order)),
     };
     let DepositAddress::Litecoin(script) = &route.deposit else {
         return Err(Error::Rejected(
@@ -109,7 +112,7 @@ fn deposit_values(order: &Order) -> Result<Vec<(LtcOutPoint, u64)>, Error> {
 
 fn variants(step: &Step) -> Option<&Vec<LtcSigned>> {
     match step {
-        Step::ToEth(ToEthStep::Lock { variants, .. })
+        Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => Some(variants),
         _ => None,
     }
@@ -117,7 +120,7 @@ fn variants(step: &Step) -> Option<&Vec<LtcSigned>> {
 
 fn variants_mut(step: &mut Step) -> Option<&mut Vec<LtcSigned>> {
     match step {
-        Step::ToEth(ToEthStep::Lock { variants, .. })
+        Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => Some(variants),
         _ => None,
     }
@@ -253,7 +256,9 @@ pub async fn sign_lock(
     let mut order = load_order(id)?;
     let route = load_route(&order.route)?;
     let recorded = match &order.step {
-        Step::ToEth(ToEthStep::Lock { variants, .. }) => variants.clone(),
+        Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. }) => {
+            variants.clone()
+        }
         _ => return Err(wrong_step(&order)),
     };
     require_fresh_implementation(host.now())?;
@@ -447,11 +452,35 @@ pub async fn prove_ltc_final(
         signature: cert.signature,
     };
     match order.step.clone() {
-        Step::ToEth(ToEthStep::Lock {
-            placeholder,
-            proven_at,
-            ..
-        }) => {
+        Step::ToEth(
+            ToEthStep::Lock {
+                placeholder,
+                proven_at,
+                ..
+            }
+            | ToEthStep::Recover {
+                placeholder,
+                proven_at,
+                ..
+            },
+        ) => {
+            if let Step::ToEth(ToEthStep::Recover {
+                variants, sweeps, ..
+            }) = &order.step
+            {
+                for sweep in sweeps {
+                    state::remove_recovery_sweep(&sweep.txid);
+                }
+                if let Some(lock) = variants.iter().find(|variant| variant.txid == txid) {
+                    let before = order.authorized;
+                    order.authorized.ltc_miner = lock.miner_fee;
+                    let mut fee_state = state::fee_state();
+                    fee_state.totals.ltc_miner = fee_state.totals.ltc_miner.saturating_sub(
+                        before.ltc_miner.saturating_sub(order.authorized.ltc_miner),
+                    );
+                    state::set_fee_state(fee_state);
+                }
+            }
             order.step = Step::ToEth(ToEthStep::Claim {
                 placeholder,
                 proven_at,

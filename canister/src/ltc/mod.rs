@@ -7,6 +7,7 @@ mod address;
 mod check;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
+mod recovery;
 mod sign;
 mod tx;
 mod withdrawal;
@@ -19,6 +20,7 @@ use charms_data::{App, B32, SCROLL, TOKEN};
 
 pub use address::{address_of, p2wpkh_script, parse_address};
 pub use check::{LockRules, UnlockRules, check_lock, check_unlock};
+pub use recovery::{build_recovery, check_recovery, rebuild_recovery};
 pub use sign::{
     P2WPKH_WITNESS_WEIGHT, der_low_s, dust_limit, p2wpkh_sighash, set_p2wpkh_witness, vsize_bound,
 };

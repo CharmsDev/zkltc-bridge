@@ -7,6 +7,8 @@ use std::cell::Cell;
 use candid::{CandidType, Deserialize, Principal};
 use ic_cdk::{api::msg_caller, init, post_upgrade, query, update};
 
+#[cfg(feature = "fixtures")]
+use crate::model::{Step, ToEthStep};
 use crate::{
     audit::{self, AuditEntry, AuditEvent},
     calls::{self, CallError, CertifyProofs, FinalityCert, FinalityProof},
@@ -362,6 +364,18 @@ async fn prove_ltc_final(order: OrderId, proof: FinalityProof) -> Result<Order, 
     engine::prove_ltc_final(&IcHost::new(), order, proof).await
 }
 
+/// Builds and signs a recovery sweep of `survivors` back to the order's deposit address.
+#[update]
+async fn sign_lock_recovery(order: OrderId, survivors: Vec<LtcOutPoint>) -> Result<Vec<u8>, Error> {
+    engine::sign_lock_recovery(&IcHost::new(), order, survivors).await
+}
+
+/// Abandons a Recover order once `finality_litecoin` certifies its sweep.
+#[update]
+async fn prove_lock_recovery(order: OrderId, proof: FinalityProof) -> Result<Order, Error> {
+    engine::prove_lock_recovery(&IcHost::new(), order, proof).await
+}
+
 #[update]
 async fn certify_beam_out(order: OrderId, proofs: Option<CertifyProofs>) -> Result<Order, Error> {
     engine::certify_beam_out(&IcHost::new(), order, proofs).await
@@ -524,6 +538,19 @@ async fn fixture_trap_holding_order(order: OrderId) {
 #[update]
 fn fixture_fault_signatures(fault: Option<SignatureFault>) {
     SIGNATURE_FAULT.set(fault);
+}
+
+/// Clears a lock variant's assembled bytes and keeps its stored input signatures.
+#[cfg(feature = "fixtures")]
+#[update]
+fn fixture_clear_lock_raw(order: OrderId) {
+    let mut live = state::order(order).expect("the order exists");
+    if let Step::ToEth(ToEthStep::Lock { variants, .. }) = &mut live.step {
+        for variant in variants {
+            variant.raw = None;
+        }
+        state::put_order(order, live);
+    }
 }
 
 #[cfg(feature = "fixtures")]

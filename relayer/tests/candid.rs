@@ -184,6 +184,14 @@ fn to_eth_steps() -> Vec<ToEthStep> {
             proven_at: 21_000_000,
             variants: vec![ltc_signed()],
         },
+        ToEthStep::Recover {
+            placeholder: utxo_ref(0x43),
+            proven_at: 21_000_000,
+            variants: vec![ltc_signed()],
+            survivors: vec![outpoint(0xd1)],
+            sweeps: vec![ltc_signed()],
+            sweep_inputs: vec![vec![outpoint(0xd1)]],
+        },
         ToEthStep::Claim {
             placeholder: utxo_ref(0x43),
             proven_at: 21_000_000,
@@ -881,11 +889,12 @@ fn updates_match_the_did() {
     );
     same(&implementation.unwrap(), &eth_state());
 
+    let ltc_final_proof = proof.clone();
     let proved = exchange(
         "prove_ltc_final",
         Shape::Result,
         ok(order.clone()),
-        |bridge| async move { bridge.prove_ltc_final(7, proof).await },
+        |bridge| async move { bridge.prove_ltc_final(7, ltc_final_proof).await },
     );
     same(&proved.unwrap(), &order);
 
@@ -905,6 +914,26 @@ fn updates_match_the_did() {
         |bridge| async move { bridge.sign_lock(7, vec![0xf5; 4], vec![0xf6; 4]).await },
     );
     assert_eq!(lock.unwrap(), [0xf4; 4]);
+
+    let recovery = exchange(
+        "sign_lock_recovery",
+        Shape::Result,
+        ok(vec![0xf4_u8; 4]),
+        |bridge| async move {
+            bridge
+                .sign_lock_recovery(7, vec![convert(&outpoint(0xd1))])
+                .await
+        },
+    );
+    assert_eq!(recovery.unwrap(), [0xf4; 4]);
+
+    let recovered = exchange(
+        "prove_lock_recovery",
+        Shape::Result,
+        ok(order.clone()),
+        |bridge| async move { bridge.prove_lock_recovery(7, proof).await },
+    );
+    same(&recovered.unwrap(), &order);
 
     let unlock = exchange(
         "sign_unlock",

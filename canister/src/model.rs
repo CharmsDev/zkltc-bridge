@@ -204,6 +204,7 @@ impl Step {
         match self {
             Self::ToEth(ToEthStep::Placeholder { .. }) => "Placeholder",
             Self::ToEth(ToEthStep::Lock { .. }) => "Lock",
+            Self::ToEth(ToEthStep::Recover { .. }) => "Recover",
             Self::ToEth(ToEthStep::Claim { .. }) => "Claim",
             Self::ToEth(ToEthStep::Delivered { .. }) => "Delivered",
             Self::ToEth(ToEthStep::Abandoned { .. }) => "Abandoned",
@@ -226,6 +227,18 @@ pub enum ToEthStep {
         /// The finalized block that proved the placeholder.
         proven_at: u64,
         variants: Vec<LtcSigned>,
+    },
+    /// A signed lock cannot confirm because at least one of its deposits left the chain.
+    /// `sweeps` spend `survivors` back to the deposit address. The order stays here until a
+    /// lock variant or a sweep is certified final.
+    Recover {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        /// The surviving deposits each sweep spends, in the same order as `sweeps`.
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
     },
     Claim {
         placeholder: EthUtxoRef,
@@ -722,6 +735,23 @@ pub(crate) mod samples {
                     placeholder: placeholder(),
                     proven_at: 21_000_000,
                     variants: vec![ltc_signed()],
+                }),
+            ),
+            (
+                "recover",
+                to_eth(ToEthStep::Recover {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    variants: vec![ltc_signed()],
+                    survivors: vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }],
+                    sweeps: vec![ltc_signed()],
+                    sweep_inputs: vec![vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }]],
                 }),
             ),
             (

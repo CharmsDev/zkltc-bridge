@@ -41,6 +41,18 @@ const outpoint = { txid: bytes(32), vout: 0 };
 const steps = {
   placeholder: { ToEth: { Placeholder: { tx_id: bytes(32), salt: bytes(32), nonce: [] } } },
   lock: { ToEth: { Lock: { proven_at: 0n, variants: [], placeholder: ethUtxo } } },
+  recover: {
+    ToEth: {
+      Recover: {
+        proven_at: 0n,
+        variants: [],
+        placeholder: ethUtxo,
+        survivors: [],
+        sweeps: [],
+        sweep_inputs: [],
+      },
+    },
+  },
   claim: {
     ToEth: {
       Claim: { lock: ltcFinal, proven_at: 0n, nonce: [], placeholder: ethUtxo, proof: [] },

@@ -93,6 +93,16 @@ fn relayer_methods_refuse_other_callers() {
         vec![]
     ))));
     assert!(unauthorized(block_on(engine::prove_ltc_final(
+        host,
+        0,
+        proof.clone()
+    ))));
+    assert!(unauthorized(block_on(engine::sign_lock_recovery(
+        host,
+        0,
+        vec![]
+    ))));
+    assert!(unauthorized(block_on(engine::prove_lock_recovery(
         host, 0, proof
     ))));
     assert!(unauthorized(block_on(engine::certify_beam_out(
