@@ -33,6 +33,7 @@ use crate::{
     ic::{Canister, IcError},
     litecoin::{self, Litecoin, ScriptUtxo, TxStatus, display_hex},
     prover::{ClaimPlan, LockPlan, LtcTx as PrevTx, Prover, SpellTx, UnlockPlan},
+    records::Records,
     unsigned::{Unsigned, UnsignedTx},
 };
 
@@ -126,6 +127,14 @@ pub struct World {
     pub hints_cursor: Option<String>,
     /// The relayer's unsigned variants, by txid.
     pub unsigned: BTreeMap<[u8; 32], UnsignedTx>,
+    /// Cached Charms records, by Charms tx id.
+    pub records: BTreeMap<[u8; 32], EthRecord>,
+    /// Next `to` block of a bounded log scan, by Charms tx id.
+    pub scan_cursors: BTreeMap<[u8; 32], u64>,
+    /// How many times a scan cursor was written.
+    pub cursor_writes: u32,
+    /// Cached gas-wallet hashes of each order, with the nonce they were read through.
+    pub order_hashes: BTreeMap<OrderId, (u64, Vec<[u8; 32]>)>,
     pub orders: BTreeMap<OrderId, OrderView>,
     pub treasury: Vec<TreasuryEntry>,
     pub held: BTreeMap<RouteId, Vec<HeldDeposit>>,
@@ -157,6 +166,10 @@ pub struct World {
     pub eth_refused: BTreeSet<Vec<u8>>,
     /// Ethereum transaction ids whose effect the proxy's storage shows.
     pub eth_landed: BTreeSet<[u8; 32]>,
+    /// Ethereum hashes whose receipt is missing, as a replaced variant that never mined.
+    pub missing_receipts: BTreeSet<[u8; 32]>,
+    /// Charms ids the Ethereum fake does not show, so a scan has to walk.
+    pub hidden_records: BTreeSet<[u8; 32]>,
     /// Orders whose claim spent their placeholder.
     pub claimed: BTreeSet<OrderId>,
     /// The gas wallet's account nonce.
@@ -276,6 +289,10 @@ impl World {
             hints_down: None,
             hints_cursor: None,
             unsigned: BTreeMap::new(),
+            records: BTreeMap::new(),
+            scan_cursors: BTreeMap::new(),
+            cursor_writes: 0,
+            order_hashes: BTreeMap::new(),
             orders: BTreeMap::new(),
             treasury: Vec::new(),
             held: BTreeMap::new(),
@@ -295,6 +312,8 @@ impl World {
             eth_utxos: BTreeMap::new(),
             eth_refused: BTreeSet::new(),
             eth_landed: BTreeSet::new(),
+            missing_receipts: BTreeSet::new(),
+            hidden_records: BTreeSet::new(),
             claimed: BTreeSet::new(),
             eth_nonce: 0,
             eth_fees: EthFees {
@@ -1408,6 +1427,7 @@ impl Ports for Fakes {
     type Spells = Fake;
     type Hints = Fake;
     type Unsigned = Fake;
+    type Records = Fake;
 
     fn bridge(&self) -> &BridgeClient<Fake> {
         &self.bridge
@@ -1443,6 +1463,53 @@ impl Ports for Fakes {
 
     fn unsigned(&self) -> &Fake {
         &self.fake
+    }
+
+    fn records(&self) -> &Fake {
+        &self.fake
+    }
+}
+
+impl Records for Fake {
+    async fn get(&self, tx_id: &[u8; 32]) -> anyhow::Result<Option<EthRecord>> {
+        Ok(self.0.borrow().records.get(tx_id).cloned())
+    }
+
+    async fn put(&self, tx_id: &[u8; 32], record: &EthRecord) -> anyhow::Result<()> {
+        self.0.borrow_mut().records.insert(*tx_id, record.clone());
+        Ok(())
+    }
+
+    async fn cursor(&self, tx_id: &[u8; 32]) -> anyhow::Result<Option<u64>> {
+        Ok(self.0.borrow().scan_cursors.get(tx_id).copied())
+    }
+
+    async fn set_cursor(&self, tx_id: &[u8; 32], to: u64) -> anyhow::Result<()> {
+        let mut world = self.0.borrow_mut();
+        world.scan_cursors.insert(*tx_id, to);
+        world.cursor_writes += 1;
+        Ok(())
+    }
+
+    async fn order_hashes(&self, order: u64) -> anyhow::Result<Option<(u64, Vec<[u8; 32]>)>> {
+        Ok(self.0.borrow().order_hashes.get(&order).cloned())
+    }
+
+    async fn set_order_hashes(
+        &self,
+        order: u64,
+        nonce: u64,
+        hashes: &[[u8; 32]],
+    ) -> anyhow::Result<()> {
+        self.0
+            .borrow_mut()
+            .order_hashes
+            .insert(order, (nonce, hashes.to_vec()));
+        Ok(())
+    }
+
+    fn spare(&self) -> u32 {
+        u32::MAX
     }
 }
 
@@ -1712,15 +1779,34 @@ impl Ethereum for Fake {
     }
 
     /// Every record exists, and its spell is its id.
-    async fn record(&self, tx_id: [u8; 32], block: u64) -> anyhow::Result<Option<EthRecord>> {
-        self.0
-            .borrow_mut()
-            .calls
-            .push(format!("eth.record {} {block}", hex::encode(tx_id)));
+    async fn record(
+        &self,
+        tx_id: [u8; 32],
+        block: u64,
+        tx_hash: Option<[u8; 32]>,
+    ) -> anyhow::Result<Option<EthRecord>> {
+        self.0.borrow_mut().calls.push(format!(
+            "eth.record {} {block}{}",
+            hex::encode(tx_id),
+            tx_hash
+                .map(|hash| format!(" {}", hex::encode(hash)))
+                .unwrap_or_default()
+        ));
+        let world = self.0.borrow();
+        if world.hidden_records.contains(&tx_id) {
+            return Ok(None);
+        }
+        if tx_hash.is_some_and(|hash| world.missing_receipts.contains(&hash)) {
+            return Ok(None);
+        }
         Ok(Some(EthRecord {
             anchor: [0; 32],
             spell: tx_id.to_vec(),
         }))
+    }
+
+    async fn record_window(&self, tx_id: [u8; 32], to: u64) -> anyhow::Result<Option<EthRecord>> {
+        self.record(tx_id, to, None).await
     }
 }
 

@@ -1,4 +1,4 @@
-// certify_final keeps the Candid of scrolls_ethereum.did at charms 78edd763. mark_final is test control.
+// certify_final keeps the Candid of scrolls_ethereum.did at charms 004a827. mark_final is test control.
 
 type CertifyProofs = record {
   storage_proofs : vec StorageProofArg;

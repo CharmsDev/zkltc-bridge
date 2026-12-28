@@ -1,4 +1,4 @@
-// certify_final keeps the Candid of finality_litecoin.did at charms 78edd763. mark_final is test control.
+// certify_final keeps the Candid of finality_litecoin.did at charms 004a827. mark_final is test control.
 
 // Finality certificate returned by `certify_final`.
 type FinalityCert = record {

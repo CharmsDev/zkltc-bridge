@@ -29,16 +29,20 @@ Spells are proven on teeVM with the `charms` library and the relayer's ICP ident
 
 ## Configure and deploy
 
-`wrangler.toml` lists every var and secret. Set the secrets, deploy, and allow-list the principal that `GET /health` reports:
+`wrangler.toml` lists every var and secret. Set the secrets, deploy, and allow-list the principal that `GET /health` reports.
+
+Build with `CHARMS_V16_PINS_FILE` set. A runtime `CHARMS_V16_PINS` var exceeds the Cloudflare 5.1 KB limit. The Ethereum RPC must answer `eth_getLogs` under a 10-block range. The relayer Charms revision must match the guest.
 
 ```bash
 npx wrangler secret put RELAYER_IDENTITY   # hex Ed25519 seed: head -c 32 /dev/urandom | xxd -p -c 64
 npx wrangler secret put ETHEREUM_RPC_URL
 npx wrangler secret put BEACON_API_URL
-npx wrangler deploy --var BRIDGE_CANISTER_ID:<bridge id>
+npx wrangler deploy --keep-vars --var BRIDGE_CANISTER_ID:<bridge id>
 curl https://<worker host>/health
 icp canister call bridge set_relayers '(vec { principal "<relayer_principal>" })'
 ```
+
+`wrangler deploy --keep-vars` keeps dashboard vars `BRIDGE_CANISTER_ID`, `CYCLES_WALLET_ID`, and `ZKLTC_APP_WASM_URL`. Without `--keep-vars`, a deploy drops those vars.
 
 `wrangler deploy` creates the `HINTS` namespace on its first deploy. Anyone can call `POST /destinations`, and each call costs the canister one `open_route` update and the relayer a KV write, so put a Cloudflare rate limiting rule on that path.
 

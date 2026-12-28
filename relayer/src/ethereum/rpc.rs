@@ -26,6 +26,8 @@ sol! {
 const PAGE: u64 = 256;
 /// Pages `utxos_of` reads before it gives up on a list that never ends.
 const MAX_PAGES: usize = 64;
+/// Blocks in one `eth_getLogs` request. Alchemy's free tier rejects a wider range.
+const LOG_RANGE: u64 = 10;
 
 /// Substrings of node errors that mean the transaction or its nonce is already in the pool or a
 /// block, across Geth, Erigon, Nethermind, Besu, and Reth.
@@ -58,6 +60,8 @@ struct RpcError {
 
 #[derive(Deserialize)]
 struct RpcReply {
+    /// JSON-RPC `null` and a missing field both decode as `None`. Receipts use that for a
+    /// transaction the node has not mined.
     result: Option<Value>,
     error: Option<RpcError>,
 }
@@ -74,9 +78,14 @@ impl<H: Http> JsonRpc<H> {
         }
     }
 
-    /// The node's reply: its `result`, or its `error` object. Transport failures, HTTP errors
-    /// without a JSON-RPC error, and malformed replies are `Err`.
-    async fn call(&self, method: &str, params: Value) -> anyhow::Result<Result<Value, RpcError>> {
+    /// The node's reply: its `result`, or its `error` object. A JSON `null` result is
+    /// `Ok(Ok(None))`. Transport failures, HTTP errors without a JSON-RPC error, and malformed
+    /// replies are `Err`.
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Result<Option<Value>, RpcError>> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let request = Request::post(&self.url, body.to_string().into_bytes())
             .header("Content-Type", "application/json");
@@ -90,10 +99,9 @@ impl<H: Http> JsonRpc<H> {
             Some(RpcReply {
                 error: Some(error), ..
             }) => Ok(Err(error)),
-            Some(RpcReply {
-                result: Some(result),
-                ..
-            }) if (200..300).contains(&response.status) => Ok(Ok(result)),
+            Some(RpcReply { result, .. }) if (200..300).contains(&response.status) => {
+                Ok(Ok(result.filter(|value| !value.is_null())))
+            }
             _ => bail!(
                 "{method}: HTTP {}: {}",
                 response.status,
@@ -103,11 +111,27 @@ impl<H: Http> JsonRpc<H> {
     }
 
     async fn result<T: DeserializeOwned>(&self, method: &str, params: Value) -> anyhow::Result<T> {
-        let result = self
+        self.optional_result(method, params)
+            .await?
+            .ok_or_else(|| anyhow!("{method}: result"))
+    }
+
+    /// Like [`Self::result`], but a JSON `null` result is `None`.
+    async fn optional_result<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Option<T>> {
+        let Some(result) = self
             .call(method, params)
             .await?
-            .map_err(|error| anyhow!("{method}: error {}: {}", error.code, error.message))?;
-        serde_json::from_value(result).with_context(|| format!("{method}: result"))
+            .map_err(|error| anyhow!("{method}: error {}: {}", error.code, error.message))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value(result)
+            .map(Some)
+            .with_context(|| format!("{method}: result"))
     }
 
     async fn proof(
@@ -210,7 +234,8 @@ impl<H: Http> Ethereum for JsonRpc<H> {
             .call("eth_sendRawTransaction", json!([prefixed(raw)]))
             .await?
         {
-            Ok(_) => Ok(Broadcast::Accepted),
+            Ok(Some(_)) => Ok(Broadcast::Accepted),
+            Ok(None) => bail!("eth_sendRawTransaction: result"),
             Err(error) => broadcast_outcome(error),
         }
     }
@@ -236,17 +261,87 @@ impl<H: Http> Ethereum for JsonRpc<H> {
 
     /// The earliest live `Transaction` log for `tx_id`, refused unless its anchor and spell hash
     /// back to `tx_id`, so a node cannot pass off another spell as the record.
-    async fn record(&self, tx_id: [u8; 32], block: u64) -> anyhow::Result<Option<EthRecord>> {
+    ///
+    /// A known Ethereum `tx_hash` reads that receipt. Otherwise the node is asked for at most
+    /// [`LOG_RANGE`] blocks at a time, walking back from `block`.
+    async fn record(
+        &self,
+        tx_id: [u8; 32],
+        block: u64,
+        tx_hash: Option<[u8; 32]>,
+    ) -> anyhow::Result<Option<EthRecord>> {
+        let logs = match tx_hash {
+            Some(hash) => self.receipt_logs(hash, block).await?,
+            None => self.scan_logs(tx_id, block).await?,
+        };
+        self.record_from_logs(tx_id, logs)
+    }
+
+    async fn record_window(&self, tx_id: [u8; 32], to: u64) -> anyhow::Result<Option<EthRecord>> {
+        let from = to.saturating_sub(LOG_RANGE - 1);
+        let logs = self.logs_in(tx_id, from, to).await?;
+        self.record_from_logs(tx_id, logs)
+    }
+}
+
+impl<H: Http> JsonRpc<H> {
+    async fn receipt_logs(&self, hash: [u8; 32], block: u64) -> anyhow::Result<Vec<LogJson>> {
+        let receipt: Option<ReceiptJson> = self
+            .optional_result("eth_getTransactionReceipt", json!([prefixed(hash)]))
+            .await?;
+        let Some(receipt) = receipt else {
+            return Ok(Vec::new());
+        };
+        if receipt.block_number.0 > u128::from(block) {
+            return Ok(Vec::new());
+        }
+        if receipt.status.as_ref().is_some_and(|status| status.0 == 0) {
+            return Ok(Vec::new());
+        }
+        Ok(receipt.logs)
+    }
+
+    async fn scan_logs(&self, tx_id: [u8; 32], block: u64) -> anyhow::Result<Vec<LogJson>> {
+        let mut to = block;
+        loop {
+            let from = to.saturating_sub(LOG_RANGE - 1);
+            let logs = self.logs_in(tx_id, from, to).await?;
+            if logs
+                .iter()
+                .any(|log| !log.removed && log.is_record(self.proxy, tx_id))
+            {
+                return Ok(logs);
+            }
+            if from == 0 {
+                return Ok(Vec::new());
+            }
+            to = from - 1;
+        }
+    }
+
+    async fn logs_in(&self, tx_id: [u8; 32], from: u64, to: u64) -> anyhow::Result<Vec<LogJson>> {
+        ensure!(
+            to >= from && to - from < LOG_RANGE,
+            "eth_getLogs range {from}..={to} is wider than {LOG_RANGE} blocks"
+        );
         let filter = json!({
             "address": prefixed(self.proxy.0),
             "topics": [prefixed(ICharms::Transaction::SIGNATURE_HASH), prefixed(tx_id)],
-            "fromBlock": "earliest",
-            "toBlock": quantity(block.into()),
+            "fromBlock": quantity(from.into()),
+            "toBlock": quantity(to.into()),
         });
-        let logs: Vec<LogJson> = self.result("eth_getLogs", json!([filter])).await?;
+        self.result("eth_getLogs", json!([filter])).await
+    }
+
+    fn record_from_logs(
+        &self,
+        tx_id: [u8; 32],
+        logs: Vec<LogJson>,
+    ) -> anyhow::Result<Option<EthRecord>> {
         let Some(log) = logs
             .into_iter()
             .filter(|log| !log.removed)
+            .filter(|log| log.is_record(self.proxy, tx_id))
             .min_by_key(|log| (log.block_number.0, log.log_index.0))
         else {
             return Ok(None);
@@ -323,6 +418,7 @@ fn quantity(value: u128) -> String {
 }
 
 /// `0x`-prefixed hex data.
+#[derive(PartialEq, Eq)]
 struct HexBytes(Vec<u8>);
 
 impl<'de> Deserialize<'de> for HexBytes {
@@ -390,12 +486,32 @@ struct FeeHistoryJson {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ReceiptJson {
+    block_number: Quantity,
+    #[serde(default)]
+    status: Option<Quantity>,
+    logs: Vec<LogJson>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LogJson {
+    address: HexBytes,
+    topics: Vec<HexBytes>,
     data: HexBytes,
     block_number: Quantity,
     log_index: Quantity,
     #[serde(default)]
     removed: bool,
+}
+
+impl LogJson {
+    fn is_record(&self, proxy: EthAddress, tx_id: [u8; 32]) -> bool {
+        self.address.0 == proxy.0
+            && self.topics.first().map(|topic| topic.0.as_slice())
+                == Some(ICharms::Transaction::SIGNATURE_HASH.as_slice())
+            && self.topics.get(1).map(|topic| topic.0.as_slice()) == Some(tx_id.as_slice())
+    }
 }
 
 #[cfg(test)]
@@ -937,21 +1053,54 @@ mod tests {
         })
     }
 
+    fn parse_quantity(text: &str) -> u64 {
+        u64::from_str_radix(text.strip_prefix("0x").unwrap(), 16).unwrap()
+    }
+
     fn logs_node(logs: Vec<Value>) -> FakeHttp<impl Fn(&Request) -> Result<Response, HttpError>> {
         FakeHttp::new(move |request: &Request| {
-            assert_eq!(rpc(&request.body).0, "eth_getLogs");
-            result(json!(logs))
+            let (method, params) = rpc(&request.body);
+            assert_eq!(method, "eth_getLogs");
+            let filter = &params[0];
+            let from = filter["fromBlock"].as_str().unwrap();
+            let to = filter["toBlock"].as_str().unwrap();
+            assert_ne!(from, "earliest");
+            assert_ne!(to, "latest");
+            let from = parse_quantity(from);
+            let to = parse_quantity(to);
+            assert!(to >= from && to - from < 10, "{from}..={to}");
+            let matched: Vec<Value> = logs
+                .iter()
+                .filter(|log| {
+                    let block = parse_quantity(log["blockNumber"].as_str().unwrap());
+                    (from..=to).contains(&block)
+                })
+                .cloned()
+                .collect();
+            result(json!(matched))
+        })
+    }
+
+    fn receipt_node(
+        hash: [u8; 32],
+        receipt: Value,
+    ) -> FakeHttp<impl Fn(&Request) -> Result<Response, HttpError>> {
+        FakeHttp::new(move |request: &Request| {
+            let (method, params) = rpc(&request.body);
+            assert_eq!(method, "eth_getTransactionReceipt");
+            assert_eq!(params, json!([prefixed(hash)]));
+            result(receipt.clone())
         })
     }
 
     #[test]
-    fn record_filters_proxy_logs_by_event_and_tx_id_up_to_the_block() {
+    fn record_filters_proxy_logs_by_event_and_tx_id_in_a_ten_block_window() {
         let record = beam_out();
         let data = event_data(record.anchor, &record.spell);
-        let http = logs_node(vec![log(record.tx_id, &data, 0x1200, 4, false)]);
+        let http = logs_node(vec![log(record.tx_id, &data, 0x1230, 4, false)]);
         let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
         assert_eq!(
-            block_on(node.record(record.tx_id, 0x1234)).unwrap(),
+            block_on(node.record(record.tx_id, 0x1234, None)).unwrap(),
             Some(EthRecord {
                 anchor: [0; 32],
                 spell: record.spell,
@@ -967,9 +1116,105 @@ mod tests {
                     prefixed(keccak256("Transaction(bytes32,bytes32,bytes)")),
                     prefixed(record.tx_id),
                 ],
-                "fromBlock": "earliest",
+                "fromBlock": "0x122b",
                 "toBlock": "0x1234",
             }])
+        );
+    }
+
+    #[test]
+    fn record_treats_a_null_receipt_as_missing() {
+        let hash = [0x11; 32];
+        let http = FakeHttp::new(move |request: &Request| {
+            let (method, params) = rpc(&request.body);
+            assert_eq!(method, "eth_getTransactionReceipt");
+            assert_eq!(params, json!([prefixed(hash)]));
+            result(Value::Null)
+        });
+        let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
+        assert_eq!(
+            block_on(node.record(beam_out().tx_id, 10, Some(hash))).unwrap(),
+            None
+        );
+        assert_eq!(http.sent().len(), 1);
+    }
+
+    #[test]
+    fn record_reads_the_receipt_when_the_ethereum_hash_is_known() {
+        let record = beam_out();
+        let data = event_data(record.anchor, &record.spell);
+        let hash = [0xab; 32];
+        let http = receipt_node(
+            hash,
+            json!({
+                "blockNumber": "0x9",
+                "status": "0x1",
+                "logs": [log(record.tx_id, &data, 9, 0, false)],
+            }),
+        );
+        let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
+        assert_eq!(
+            block_on(node.record(record.tx_id, 10, Some(hash))).unwrap(),
+            Some(EthRecord {
+                anchor: [0; 32],
+                spell: record.spell,
+            })
+        );
+        assert_eq!(http.sent().len(), 1);
+    }
+
+    #[test]
+    fn record_from_a_receipt_ignores_logs_of_another_transaction() {
+        let record = beam_out();
+        let data = event_data(record.anchor, &record.spell);
+        let hash = [0xab; 32];
+        let mut other = log(record.tx_id, &data, 9, 0, false);
+        other["topics"][1] = json!(prefixed([0x11; 32]));
+        let http = receipt_node(
+            hash,
+            json!({
+                "blockNumber": "0x9",
+                "status": "0x1",
+                "logs": [other],
+            }),
+        );
+        let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
+        assert_eq!(
+            block_on(node.record(record.tx_id, 10, Some(hash))).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn record_walks_back_in_ten_block_windows() {
+        let record = beam_out();
+        let data = event_data(record.anchor, &record.spell);
+        let http = logs_node(vec![log(record.tx_id, &data, 5, 0, false)]);
+        let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
+        assert_eq!(
+            block_on(node.record(record.tx_id, 20, None)).unwrap(),
+            Some(EthRecord {
+                anchor: [0; 32],
+                spell: record.spell,
+            })
+        );
+        let ranges: Vec<(String, String)> = http
+            .sent()
+            .iter()
+            .map(|request| {
+                let filter = &rpc(&request.body).1[0];
+                (
+                    filter["fromBlock"].as_str().unwrap().to_string(),
+                    filter["toBlock"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                ("0xb".to_string(), "0x14".to_string()),
+                ("0x1".to_string(), "0xa".to_string()),
+            ]
         );
     }
 
@@ -980,7 +1225,7 @@ mod tests {
         let http = logs_node(vec![log(record.tx_id, &data, 9, 0, false)]);
         let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
         assert_eq!(
-            block_on(node.record(record.tx_id, 10)).unwrap(),
+            block_on(node.record(record.tx_id, 10, None)).unwrap(),
             Some(EthRecord {
                 anchor: record.anchor,
                 spell: record.spell,
@@ -995,7 +1240,7 @@ mod tests {
         for logs in [vec![], vec![log(record.tx_id, &data, 9, 0, true)]] {
             let http = logs_node(logs);
             let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
-            assert_eq!(block_on(node.record(record.tx_id, 10)).unwrap(), None);
+            assert_eq!(block_on(node.record(record.tx_id, 10, None)).unwrap(), None);
         }
     }
 
@@ -1013,7 +1258,7 @@ mod tests {
         let http = logs_node(logs);
         let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
         assert_eq!(
-            block_on(node.record(record.tx_id, 20)).unwrap(),
+            block_on(node.record(record.tx_id, 12, None)).unwrap(),
             Some(EthRecord {
                 anchor: [0; 32],
                 spell: record.spell,
@@ -1030,7 +1275,7 @@ mod tests {
         for malformed in [data[..40].to_vec(), lying_length, vec![0x12, 0x34]] {
             let http = logs_node(vec![log(record.tx_id, &malformed, 9, 0, false)]);
             let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
-            assert!(block_on(node.record(record.tx_id, 10)).is_err());
+            assert!(block_on(node.record(record.tx_id, 10, None)).is_err());
         }
     }
 
@@ -1068,7 +1313,7 @@ mod tests {
             };
             let http = logs_node(vec![log(tx_id, &data, 9, 0, false)]);
             let node = JsonRpc::new(&http, URL, PROXY, chain_id);
-            assert!(block_on(node.record(tx_id, 10)).is_err(), "{case}");
+            assert!(block_on(node.record(tx_id, 10, None)).is_err(), "{case}");
         }
     }
 }

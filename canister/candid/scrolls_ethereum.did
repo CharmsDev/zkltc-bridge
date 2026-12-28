@@ -1,4 +1,4 @@
-// Copied unchanged from CharmsDev/charms at rev 78edd763e853ad831d9bcf2745aefd0710eee841,
+// Copied unchanged from CharmsDev/charms at rev 004a82749b2d664294fc86adf75fc71f53f706ac,
 // scrolls/src/scrolls_ethereum/scrolls_ethereum.did. Copy it again when the pinned rev changes.
 type CertifyProofs = record {
   storage_proofs : vec StorageProofArg;

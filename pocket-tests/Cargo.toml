@@ -25,8 +25,8 @@ alloy-consensus = { version = "1.8.3", default-features = false, features = ["k2
 alloy-primitives = { version = "1.8.1", default-features = false, features = ["k256"] }
 alloy-sol-types = { version = "1.8.1", default-features = false }
 anyhow = "1.0.105"
-charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
-charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac", default-features = false }
+charms-data = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac" }
 futures = { version = "0.3", default-features = false, features = ["executor"] }
 ic-management-canister-types = "0.8.0"
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }

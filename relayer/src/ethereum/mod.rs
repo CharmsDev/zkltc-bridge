@@ -55,10 +55,20 @@ pub trait Ethereum {
     /// EIP-1559 fees that land a transaction in the next few blocks.
     fn fees(&self) -> impl Future<Output = anyhow::Result<EthFees>>;
 
-    /// The Charms record `tx_id`, from the proxy's `Transaction` event, if one was emitted at or before `block`.
+    /// The Charms record `tx_id`, from the proxy's `Transaction` event, if one was emitted at or
+    /// before `block`. `tx_hash` is the Ethereum transaction that emitted it, when the caller has
+    /// that hash.
     fn record(
         &self,
         tx_id: [u8; 32],
         block: u64,
+        tx_hash: Option<[u8; 32]>,
+    ) -> impl Future<Output = anyhow::Result<Option<EthRecord>>>;
+
+    /// One `eth_getLogs` window of at most 10 blocks ending at `to`.
+    fn record_window(
+        &self,
+        tx_id: [u8; 32],
+        to: u64,
     ) -> impl Future<Output = anyhow::Result<Option<EthRecord>>>;
 }

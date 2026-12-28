@@ -1,6 +1,7 @@
 //! Cloudflare Worker that drives zkLTC bridge orders. The bridge canister is the source of
 //! truth; the relayer keeps only caches in Workers KV: a destination hint per deposit address
-//! until the canister stores the route, and the unsigned bytes of each Litecoin variant it builds.
+//! until the canister stores the route, the unsigned bytes of each Litecoin variant it builds,
+//! and Charms records plus log-scan cursors so a later tick does not repeat Ethereum reads.
 //!
 //! Exposes:
 //! - Cron Trigger (`#[event(scheduled)]`): runs one tick, which credits deposits, drives every
@@ -24,6 +25,7 @@ pub mod http;
 pub mod ic;
 pub mod litecoin;
 pub mod prover;
+pub mod records;
 pub mod relay;
 pub mod unsigned;
 

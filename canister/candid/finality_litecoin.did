@@ -1,4 +1,4 @@
-// Copied unchanged from CharmsDev/charms at rev 78edd763e853ad831d9bcf2745aefd0710eee841,
+// Copied unchanged from CharmsDev/charms at rev 004a82749b2d664294fc86adf75fc71f53f706ac,
 // scrolls/src/finality_litecoin/finality_litecoin.did. Copy it again when the pinned rev changes.
 // Falcon-1024 finality certificate returned by `certify_final`.
 type FinalityCert = record {

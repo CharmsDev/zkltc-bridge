@@ -20,5 +20,5 @@ panic = "abort"
 [patch.crates-io]
 chrono = { git = "https://github.com/CharmsDev/chrono.git", rev = "5ddbe575dcffd6aa709ff2bf723ce890363c6182" }
 getrandom = { git = "https://github.com/CharmsDev/getrandom.git", rev = "d0f8e8e9358bb53280a183ef181bea9adffb8b12" }
-wasm-bindgen = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
-wasm-bindgen-macro = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+wasm-bindgen = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac" }
+wasm-bindgen-macro = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac" }

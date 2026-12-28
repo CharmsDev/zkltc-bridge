@@ -233,7 +233,7 @@ dependencies = [
  "const-hex",
  "derive_more",
  "fixed-cache",
- "foldhash 0.2.0",
+ "foldhash",
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
  "itoa",
@@ -1278,34 +1278,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
 ]
 
 [[package]]
-name = "charms-app-runner"
-version = "16.0.0"
-source = "git+https://github.com/CharmsDev/charms?rev=78edd763e853ad831d9bcf2745aefd0710eee841#78edd763e853ad831d9bcf2745aefd0710eee841"
-dependencies = [
- "anyhow",
- "chacha20",
- "charms-data",
- "secp256k1 0.29.100",
- "sha2 0.10.9",
- "wasmi",
-]
-
-[[package]]
 name = "charms-client"
 version = "16.0.0"
-source = "git+https://github.com/CharmsDev/charms?rev=78edd763e853ad831d9bcf2745aefd0710eee841#78edd763e853ad831d9bcf2745aefd0710eee841"
+source = "git+https://github.com/CharmsDev/charms?rev=004a82749b2d664294fc86adf75fc71f53f706ac#004a82749b2d664294fc86adf75fc71f53f706ac"
 dependencies = [
  "anyhow",
  "bincode",
  "bitcoin",
  "blake3",
- "charms-app-runner",
  "charms-data",
  "cml-chain",
  "cml-core",
@@ -1331,7 +1316,7 @@ dependencies = [
 [[package]]
 name = "charms-data"
 version = "16.0.0"
-source = "git+https://github.com/CharmsDev/charms?rev=78edd763e853ad831d9bcf2745aefd0710eee841#78edd763e853ad831d9bcf2745aefd0710eee841"
+source = "git+https://github.com/CharmsDev/charms?rev=004a82749b2d664294fc86adf75fc71f53f706ac#004a82749b2d664294fc86adf75fc71f53f706ac"
 dependencies = [
  "anyhow",
  "ark-std 0.6.0",
@@ -1378,17 +1363,6 @@ checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
 dependencies = [
  "ciborium-io",
  "half",
-]
-
-[[package]]
-name = "cipher"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
-dependencies = [
- "block-buffer 0.12.3",
- "crypto-common 0.2.2",
- "inout",
 ]
 
 [[package]]
@@ -2325,12 +2299,6 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
-
-[[package]]
-name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
@@ -2521,20 +2489,11 @@ checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
  "serde",
  "serde_core",
 ]
@@ -2548,7 +2507,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "helios-consensus-core"
 version = "0.11.1"
-source = "git+https://github.com/CharmsDev/charms?rev=78edd763e853ad831d9bcf2745aefd0710eee841#78edd763e853ad831d9bcf2745aefd0710eee841"
+source = "git+https://github.com/CharmsDev/charms?rev=004a82749b2d664294fc86adf75fc71f53f706ac#004a82749b2d664294fc86adf75fc71f53f706ac"
 dependencies = [
  "alloy",
  "alloy-rlp",
@@ -2818,15 +2777,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "inout"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
-dependencies = [
- "hybrid-array",
 ]
 
 [[package]]
@@ -4672,12 +4622,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4721,16 +4665,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "string-interner"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23de088478b31c349c9ba67816fa55d9355232d63c3afea8bf513e31f0f1d2c0"
-dependencies = [
- "hashbrown 0.15.5",
- "serde",
-]
 
 [[package]]
 name = "string_cache"
@@ -5302,7 +5236,7 @@ dependencies = [
 [[package]]
 name = "wasm-bindgen"
 version = "0.2.128"
-source = "git+https://github.com/CharmsDev/charms?rev=78edd763e853ad831d9bcf2745aefd0710eee841#78edd763e853ad831d9bcf2745aefd0710eee841"
+source = "git+https://github.com/CharmsDev/charms?rev=004a82749b2d664294fc86adf75fc71f53f706ac#004a82749b2d664294fc86adf75fc71f53f706ac"
 dependencies = [
  "wasm-bindgen-macro",
 ]
@@ -5310,57 +5244,7 @@ dependencies = [
 [[package]]
 name = "wasm-bindgen-macro"
 version = "0.2.128"
-source = "git+https://github.com/CharmsDev/charms?rev=78edd763e853ad831d9bcf2745aefd0710eee841#78edd763e853ad831d9bcf2745aefd0710eee841"
-
-[[package]]
-name = "wasmi"
-version = "2.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3f534336d3e3b8dbb46536709482591cfecfc1efa060424242c2a7b0ad1a5ce"
-dependencies = [
- "spin",
- "wasmi_collections",
- "wasmi_core",
- "wasmi_ir",
- "wasmparser",
-]
-
-[[package]]
-name = "wasmi_collections"
-version = "2.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b07dc3cdaeec8e0502b5fb00e92dbf1db10ee8c5324972b7045e68f896289f3"
-dependencies = [
- "string-interner",
-]
-
-[[package]]
-name = "wasmi_core"
-version = "2.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330754f7444461731da70bfb6f675be079745f1489effa33050907dda71a0a4e"
-dependencies = [
- "libm",
-]
-
-[[package]]
-name = "wasmi_ir"
-version = "2.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1087dd09108e51ea829e584f80443c1c424b811898eda4a832c660294051a3b0"
-dependencies = [
- "wasmi_core",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.228.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4abf1132c1fdf747d56bbc1bb52152400c70f336870f968b85e89ea422198ae3"
-dependencies = [
- "bitflags",
- "indexmap 2.15.0",
-]
+source = "git+https://github.com/CharmsDev/charms?rev=004a82749b2d664294fc86adf75fc71f53f706ac#004a82749b2d664294fc86adf75fc71f53f706ac"
 
 [[package]]
 name = "winapi"

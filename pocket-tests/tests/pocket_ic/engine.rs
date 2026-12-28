@@ -43,6 +43,7 @@ use zkltc_bridge_relayer::{
     ic::{Canister, IcError},
     litecoin::{self as litecoin_port, ScriptUtxo, TxStatus},
     prover::{ClaimPlan, LockPlan, Prover, SpellTx, UnlockPlan},
+    records::Records,
     unsigned::{Unsigned, UnsignedTx},
 };
 
@@ -477,12 +478,25 @@ impl ethereum_port::Ethereum for Eth {
         })
     }
 
-    async fn record(&self, tx_id: [u8; 32], _block: u64) -> anyhow::Result<Option<EthRecord>> {
+    async fn record(
+        &self,
+        tx_id: [u8; 32],
+        _block: u64,
+        _tx_hash: Option<[u8; 32]>,
+    ) -> anyhow::Result<Option<EthRecord>> {
         let known = self.0.ethereum.borrow().records.contains(&tx_id);
         Ok(known.then(|| EthRecord {
             anchor: [0; 32],
             spell: Vec::new(),
         }))
+    }
+
+    async fn record_window(
+        &self,
+        tx_id: [u8; 32],
+        block: u64,
+    ) -> anyhow::Result<Option<EthRecord>> {
+        self.record(tx_id, block, None).await
     }
 }
 
@@ -678,6 +692,41 @@ impl Unsigned for Kv {
     }
 }
 
+impl Records for Kv {
+    async fn get(&self, _tx_id: &[u8; 32]) -> anyhow::Result<Option<EthRecord>> {
+        Ok(None)
+    }
+
+    async fn put(&self, _tx_id: &[u8; 32], _record: &EthRecord) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn cursor(&self, _tx_id: &[u8; 32]) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn set_cursor(&self, _tx_id: &[u8; 32], _to: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn order_hashes(&self, _order: u64) -> anyhow::Result<Option<(u64, Vec<[u8; 32]>)>> {
+        Ok(None)
+    }
+
+    async fn set_order_hashes(
+        &self,
+        _order: u64,
+        _nonce: u64,
+        _hashes: &[[u8; 32]],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn spare(&self) -> u32 {
+        u32::MAX
+    }
+}
+
 /// Every port over one simulated world.
 struct Sim {
     world: Rc<World>,
@@ -700,6 +749,7 @@ impl Ports for Sim {
     type Spells = Spells;
     type Hints = Kv;
     type Unsigned = Kv;
+    type Records = Kv;
 
     fn bridge(&self) -> &BridgeClient<Pic> {
         &self.bridge
@@ -734,6 +784,10 @@ impl Ports for Sim {
     }
 
     fn unsigned(&self) -> &Kv {
+        &self.hints
+    }
+
+    fn records(&self) -> &Kv {
         &self.hints
     }
 }

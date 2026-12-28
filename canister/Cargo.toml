@@ -26,12 +26,12 @@ alloy-sol-types = { version = "1.5", default-features = false }
 alloy-trie = { version = "0.9.9", default-features = false }
 bitcoin = { version = "0.32", default-features = false, features = ["std"] }
 candid = "0.10.42"
-charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false }
-charms-data = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac", default-features = false }
+charms-data = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac" }
 ethereum_ssz = "0.9"
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.2", features = ["custom"] }
-helios-consensus-core = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841" }
+helios-consensus-core = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac" }
 hex = "0.4.3"
 ic-cdk = "0.20.4"
 ic-secp256k1 = "0.3.0"
@@ -51,7 +51,7 @@ ssz_types = { version = "0.11", optional = true }
 [dev-dependencies]
 bls12_381 = { version = "0.8.0", features = ["experimental"] }
 candid_parser = "0.4.4"
-charms-client = { git = "https://github.com/CharmsDev/charms", rev = "78edd763e853ad831d9bcf2745aefd0710eee841", default-features = false, features = ["test-support"] }
+charms-client = { git = "https://github.com/CharmsDev/charms", rev = "004a82749b2d664294fc86adf75fc71f53f706ac", default-features = false, features = ["test-support"] }
 proptest = "1"
 rand_chacha = "0.3.1"
 sha2_v9 = { package = "sha2", version = "0.9" }
