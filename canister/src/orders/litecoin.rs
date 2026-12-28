@@ -464,9 +464,21 @@ pub async fn prove_ltc_final(
                 ..
             },
         ) => {
-            if let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step {
+            if let Step::ToEth(ToEthStep::Recover {
+                variants, sweeps, ..
+            }) = &order.step
+            {
                 for sweep in sweeps {
                     state::remove_recovery_sweep(&sweep.txid);
+                }
+                if let Some(lock) = variants.iter().find(|variant| variant.txid == txid) {
+                    let before = order.authorized;
+                    order.authorized.ltc_miner = lock.miner_fee;
+                    let mut fee_state = state::fee_state();
+                    fee_state.totals.ltc_miner = fee_state.totals.ltc_miner.saturating_sub(
+                        before.ltc_miner.saturating_sub(order.authorized.ltc_miner),
+                    );
+                    state::set_fee_state(fee_state);
                 }
             }
             order.step = Step::ToEth(ToEthStep::Claim {

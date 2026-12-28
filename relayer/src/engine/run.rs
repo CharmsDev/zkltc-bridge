@@ -662,55 +662,62 @@ impl<'a, P: Ports> Run<'a, P> {
                 } else {
                     recorded
                 };
-                for sweep in sweeps {
-                    let Some(raw) = sweep.raw else {
+                let mut confirmed = false;
+                let mut pending = None;
+                for sweep in &sweeps {
+                    let Some(raw) = sweep.raw.clone() else {
                         continue;
                     };
                     match self.ports.litecoin().tx_status(&sweep.txid).await {
-                        Ok(TxStatus::Confirmed { height })
-                            if finality::is_final(height, view.tip) =>
-                        {
-                            match self.ports.litecoin().finality_proof(&sweep.txid).await {
-                                Ok(proof) => {
-                                    match self.ports.bridge().prove_lock_recovery(id, proof).await {
-                                        Ok(_) => {
-                                            changed = true;
-                                            self.record(
+                        Ok(TxStatus::Confirmed { height }) => {
+                            confirmed = true;
+                            if finality::is_final(height, view.tip) {
+                                match self.ports.litecoin().finality_proof(&sweep.txid).await {
+                                    Ok(proof) => {
+                                        match self
+                                            .ports
+                                            .bridge()
+                                            .prove_lock_recovery(id, proof)
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                changed = true;
+                                                self.record(
+                                                    Action::RecoverLock { id },
+                                                    Ok("sweep final".to_string()),
+                                                )?;
+                                            }
+                                            Err(err) => self.record(
                                                 Action::RecoverLock { id },
-                                                Ok("sweep final".to_string()),
-                                            )?;
+                                                Err(err.into()),
+                                            )?,
                                         }
-                                        Err(err) => self
-                                            .record(Action::RecoverLock { id }, Err(err.into()))?,
                                     }
-                                }
-                                Err(err) => {
-                                    self.record(Action::RecoverLock { id }, Err(err.into()))?
+                                    Err(err) => {
+                                        self.record(Action::RecoverLock { id }, Err(err.into()))?
+                                    }
                                 }
                             }
                         }
                         Ok(TxStatus::Unknown | TxStatus::Mempool) => {
-                            match self
-                                .ports
-                                .bridge()
-                                .sign_lock_recovery(id, bump.clone())
-                                .await
-                            {
-                                Ok(next) => {
-                                    let sent = self.broadcast_ltc(&next).await;
-                                    if sent.is_ok() {
-                                        changed = true;
-                                    }
-                                    self.record(Action::RecoverLock { id }, sent)?;
-                                }
-                                Err(_) => {
-                                    let sent = self.broadcast_ltc(&raw).await;
-                                    self.record(Action::RecoverLock { id }, sent)?;
-                                }
-                            }
+                            pending = Some(raw);
                         }
-                        Ok(_) => {}
                         Err(err) => self.record(Action::RecoverLock { id }, Err(err.into()))?,
+                    }
+                }
+                if !confirmed && let Some(raw) = pending {
+                    match self.ports.bridge().sign_lock_recovery(id, bump).await {
+                        Ok(next) => {
+                            let sent = self.broadcast_ltc(&next).await;
+                            if sent.is_ok() {
+                                changed = true;
+                            }
+                            self.record(Action::RecoverLock { id }, sent)?;
+                        }
+                        Err(_) => {
+                            let sent = self.broadcast_ltc(&raw).await;
+                            self.record(Action::RecoverLock { id }, sent)?;
+                        }
                     }
                 }
             }

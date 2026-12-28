@@ -2091,6 +2091,42 @@ fn a_lock_that_finalizes_during_recovery_still_reaches_claim() {
     assert!(matches!(order.step, Step::ToEth(ToEthStep::Claim { .. })));
 }
 
+#[test]
+fn a_lock_that_wins_recovery_keeps_enough_fee_to_sign_the_claim() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_000);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    let lock_miner = b.order(id).authorized.ltc_miner;
+    b.post(
+        crate::budget::MIN_INTERVAL_SECS,
+        FeeInputs {
+            ltc_feerate_kvb: 100_000,
+            ..fee_inputs()
+        },
+    );
+    let DepositId::Ltc(missing) = b.order(id).deposits[0] else {
+        panic!("an LTC deposit");
+    };
+    let survivors: Vec<LtcOutPoint> = b
+        .order(id)
+        .deposits
+        .iter()
+        .filter_map(|deposit| match deposit {
+            DepositId::Ltc(outpoint) if *outpoint != missing => Some(*outpoint),
+            _ => None,
+        })
+        .collect();
+    sign_recovery(&b, id, survivors);
+    assert!(b.order(id).authorized.ltc_miner > lock_miner);
+    let order = finalize_lock(&b, id, &lock).unwrap();
+    assert!(matches!(order.step, Step::ToEth(ToEthStep::Claim { .. })));
+    assert_eq!(order.authorized.ltc_miner, lock_miner);
+    let (_, spell) = claim_parts(&order);
+    block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell))))
+        .expect("the claim still signs");
+}
+
 /// Three credited Litecoin deposits in one Lock order, from one transaction.
 fn order_at_lock_from_three_deposits(b: &mut Bridge) -> (Route, OrderId, Transaction) {
     let (route, tx, id) = order_to_eth(b, 0xd3, &[80_000, 80_000, 80_000]);

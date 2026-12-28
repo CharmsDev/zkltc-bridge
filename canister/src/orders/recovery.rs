@@ -123,8 +123,8 @@ fn same_inputs(recorded: &[LtcOutPoint], survivors: &[LtcOutPoint]) -> bool {
     recorded == survivors
 }
 
-/// The miner fee a recovery sweep may pay: the order fee less authorized Ethereum gas and the
-/// claim's reserved gas, so a lock that still confirms can still reach Claim.
+/// The miner fee a recovery sweep may pay: the order fee less authorized Ethereum gas, the
+/// lock's dust, and the claim's reserved gas, so a lock that still confirms can still reach Claim.
 fn recovery_fee_remaining(order: &Order) -> u64 {
     let claim_gas = state::fee_state()
         .bounds
@@ -132,6 +132,7 @@ fn recovery_fee_remaining(order: &Order) -> u64 {
     order
         .fee
         .saturating_sub(order.authorized.eth_litoshis)
+        .saturating_sub(order.authorized.dust)
         .saturating_sub(claim_cost(order, claim_gas))
 }
 
