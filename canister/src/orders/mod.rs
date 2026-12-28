@@ -8,6 +8,7 @@
 
 mod admin;
 mod credit;
+mod delivery;
 mod ethereum;
 mod guard;
 mod litecoin;
@@ -31,6 +32,7 @@ pub use credit::{
     Credited, Dropped, credit_eth, credit_ltc, drop_ltc_credit, open_order, open_route, quote, salt,
 };
 use credit::{credit_deposit, open_orders};
+pub use delivery::report_delivered;
 pub use ethereum::{SignedEth, cancel_eth, prove_eth, prove_implementation, sign_eth};
 pub use guard::{Guard, Lock};
 pub use litecoin::{

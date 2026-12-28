@@ -30,8 +30,8 @@ pub fn candidates(
                     txid: lock.txid,
                     vout: LOCK_SCROLL,
                 },
-                Step::ToLtc(ToLtcStep::Delivered { unlock }) => LtcOutPoint {
-                    txid: unlock.txid,
+                Step::ToLtc(ToLtcStep::Delivered { unlock, .. }) => LtcOutPoint {
+                    txid: *unlock,
                     vout: UNLOCK_REST,
                 },
                 Step::ToEth(
@@ -161,10 +161,18 @@ mod tests {
             proof: None,
             nonce: None,
         }));
-        let unlocked = view(Step::ToLtc(ToLtcStep::Delivered { unlock: done(2) }));
+        let unlocked = view(Step::ToLtc(ToLtcStep::Delivered {
+            unlock: [2; 32],
+            anchor: outpoint(9, 2),
+            variants: vec![],
+            settled: Some(done(2)),
+        }));
         let delivered = view(Step::ToEth(ToEthStep::Delivered {
             claim: placeholder,
-            spent_at: 0,
+            placeholder,
+            proven_at: 0,
+            tx_hash: [0; 32],
+            settled_at: Some(0),
         }));
         let unlocking = view(Step::ToLtc(ToLtcStep::Unlock {
             anchor: outpoint(9, 2),

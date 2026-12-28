@@ -72,11 +72,25 @@ const steps = {
       Claim: { lock: ltcFinal, proven_at: 0n, nonce: [], placeholder: ethUtxo, proof: [] },
     },
   },
-  toEthDelivered: { ToEth: { Delivered: { claim: ethUtxo, spent_at: 0n } } },
+  toEthDelivered: {
+    ToEth: {
+      Delivered: {
+        claim: ethUtxo,
+        placeholder: ethUtxo,
+        proven_at: 0n,
+        tx_hash: bytes(32),
+        settled_at: [0n],
+      },
+    },
+  },
   abandoned: { ToEth: { Abandoned: { nonce: [] } } },
   beamOut: { ToLtc: { BeamOut: { tx_id: bytes(32), anchor: outpoint, nonce: [], spend_sig: [] } } },
   unlock: { ToLtc: { Unlock: { beam: { signature: bytes(64) }, anchor: outpoint, variants: [] } } },
-  toLtcDelivered: { ToLtc: { Delivered: { unlock: ltcFinal } } },
+  toLtcDelivered: {
+    ToLtc: {
+      Delivered: { unlock: bytes(32), anchor: outpoint, variants: [], settled: [ltcFinal] },
+    },
+  },
 } satisfies Record<string, Step>;
 
 function orderView(id: bigint, route: Uint8Array, step: Step = steps.lock): OrderView {

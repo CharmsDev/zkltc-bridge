@@ -184,6 +184,14 @@ impl<C: Canister> BridgeClient<C> {
         self.result("prove_eth", (id, proofs)).await
     }
 
+    pub async fn report_delivered(&self, id: OrderId, tx: [u8; 32]) -> CallResult<Order> {
+        self.result(
+            "report_delivered",
+            (id, serde_bytes::ByteBuf::from(tx.to_vec())),
+        )
+        .await
+    }
+
     pub async fn prove_implementation(&self, proofs: EthProofs) -> CallResult<EthState> {
         self.result("prove_implementation", (proofs,)).await
     }

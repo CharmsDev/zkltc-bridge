@@ -5,7 +5,7 @@ use zkltc_bridge::{
     fees::BEAM_DUST,
     ltc::fixtures as ltc_fx,
     model::{
-        DepositId, DepositState, FeeTotals, LtcFinal, LtcOutPoint, LtcUtxo, Step, ToEthStep,
+        DepositId, DepositState, FeeTotals, LtcFinal, LtcOutPoint, LtcUtxo, Order, Step, ToEthStep,
         ToLtcStep, UtxoState,
     },
     orders as engine,
@@ -111,17 +111,15 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     let claim = flow.sign_claim(&b);
     assert_eq!(claim.nonce, 1);
     let (_, claim_spell) = flow.claim_spell(&b);
-    let order = flow.deliver(&mut b, claim.nonce);
-    assert_eq!(
+    let order = flow.deliver(&mut b, &claim);
+    assert!(matches!(
         order.step,
         Step::ToEth(ToEthStep::Delivered {
-            claim: EthUtxoRef {
-                tx_id: claim_spell.tx_id(CHAIN_ID, b.proxy, None),
-                index: 0,
-            },
-            spent_at: b.chain.block(),
-        })
-    );
+            claim: EthUtxoRef { tx_id, index: 0 },
+            settled_at: Some(block),
+            ..
+        }) if tx_id == claim_spell.tx_id(CHAIN_ID, b.proxy, None) && block == b.chain.block()
+    ));
     assert_eq!(
         b.fee_state().totals,
         FeeTotals {
@@ -260,15 +258,35 @@ fn zkltc_to_ltc_order_runs_to_delivery() {
     );
 
     let unlock = flow.unlock(&b, &[60_000_000, 50_000_000]);
+    let txid = verify::txid(&unlock);
+    let order: Order = b
+        .call::<Result<Order, zkltc_bridge::orders::Error>>(
+            "report_delivered",
+            (flow.id, txid.to_vec()),
+        )
+        .expect("the unlock reports delivered");
+    assert!(
+        matches!(
+            &order.step,
+            Step::ToLtc(ToLtcStep::Delivered {
+                unlock: reported,
+                settled: None,
+                ..
+            }) if *reported == txid
+        ),
+        "{order:?}"
+    );
     let order = flow
         .finalize_unlock(&b, &unlock)
         .expect("the unlock is final");
-    let txid = verify::txid(&unlock);
     assert!(
         matches!(
             order.step,
-            Step::ToLtc(ToLtcStep::Delivered { unlock: LtcFinal { txid: final_txid, block_height, .. } })
-                if final_txid == txid && block_height == LTC_FINAL_HEIGHT
+            Step::ToLtc(ToLtcStep::Delivered {
+                unlock: reported,
+                settled: Some(LtcFinal { txid: final_txid, block_height, .. }),
+                ..
+            }) if reported == txid && final_txid == txid && block_height == LTC_FINAL_HEIGHT
         ),
         "{order:?}"
     );

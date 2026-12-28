@@ -42,6 +42,8 @@ pub struct Facts<'a> {
     pub free_nonce: bool,
     /// A claim carrying the stored proof was mined and failed, which is why its nonce cleared.
     pub claim_failed: bool,
+    /// Hash of a signed claim variant that has at least one confirmation, if any.
+    pub claim_included: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +77,10 @@ pub enum Plan {
     },
     /// Build, publish, sign, and broadcast a new lock or unlock variant.
     NewVariant,
+    /// `report_delivered` for the included delivery transaction `tx`.
+    ReportDelivered {
+        tx: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +189,9 @@ pub fn plans(order: &Order, facts: &Facts) -> Vec<Plan> {
                 nonce,
                 ..
             } => {
+                if let Some(tx) = facts.claim_included {
+                    return vec![Plan::ReportDelivered { tx }];
+                }
                 let sign = if proof.is_none() || facts.claim_failed {
                     Plan::ProveClaim
                 } else {
@@ -196,7 +205,17 @@ pub fn plans(order: &Order, facts: &Facts) -> Vec<Plan> {
                     Plan::ProveEth { utxo: *placeholder },
                 )]
             }
-            ToEthStep::Delivered { .. } => vec![Plan::Wait(Wait::Delivered)],
+            ToEthStep::Delivered {
+                placeholder,
+                settled_at,
+                ..
+            } => {
+                if settled_at.is_none() {
+                    vec![Plan::ProveEth { utxo: *placeholder }]
+                } else {
+                    vec![Plan::Wait(Wait::Delivered)]
+                }
+            }
             ToEthStep::Abandoned { nonce } => vec![match nonce {
                 Some(nonce) if *nonce < facts.confirmed_nonce => Plan::ProveEth {
                     utxo: EthUtxoRef {
@@ -216,8 +235,18 @@ pub fn plans(order: &Order, facts: &Facts) -> Vec<Plan> {
                 Plan::SignEth,
                 Plan::CertifyBeamOut { tx_id: *tx_id },
             )],
-            ToLtcStep::Unlock { variants, .. } => vec![ltc_step(order, variants, facts)],
-            ToLtcStep::Delivered { .. } => vec![Plan::Wait(Wait::Delivered)],
+            ToLtcStep::Unlock { variants, .. } => vec![unlock_step(order, variants, facts)],
+            ToLtcStep::Delivered {
+                unlock,
+                variants,
+                settled,
+                ..
+            } => vec![delivered_unlock(
+                *unlock,
+                variants,
+                facts,
+                settled.is_some(),
+            )],
         },
     }
 }
@@ -239,6 +268,55 @@ fn eth_step(
             Ok(()) if !facts.free_nonce => Plan::Wait(Wait::Nonce),
             Ok(()) => sign,
         },
+    }
+}
+
+/// An unlock: report delivery once any signed variant has one confirmation, otherwise the same
+/// replacement path as a lock.
+fn unlock_step(order: &Order, variants: &[LtcSigned], facts: &Facts) -> Plan {
+    if let Some((variant, _)) =
+        variants
+            .iter()
+            .zip(facts.variants)
+            .rev()
+            .find_map(|(variant, status)| match status {
+                VariantStatus::Confirmed { height } => Some((variant, *height)),
+                _ => None,
+            })
+    {
+        return Plan::ReportDelivered { tx: variant.txid };
+    }
+    ltc_step(order, variants, facts)
+}
+
+/// After a 1-conf unlock report: rebroadcast the included variant if a reorg dropped it, and
+/// settle once any signed variant is final.
+fn delivered_unlock(
+    included: [u8; 32],
+    variants: &[LtcSigned],
+    facts: &Facts,
+    settled: bool,
+) -> Plan {
+    if settled {
+        return Plan::Wait(Wait::Delivered);
+    }
+    let statuses = || variants.iter().zip(facts.variants).rev();
+    if let Some((variant, height)) = statuses().find_map(|(variant, status)| match status {
+        VariantStatus::Confirmed { height } => Some((variant, *height)),
+        _ => None,
+    }) {
+        return if finality::is_final(height, facts.ltc_tip) {
+            Plan::ProveFinal { txid: variant.txid }
+        } else {
+            Plan::Wait(Wait::Final {
+                txid: variant.txid,
+                height,
+            })
+        };
+    }
+    Plan::Rebroadcast {
+        txid: included,
+        replace: false,
     }
 }
 
@@ -364,6 +442,9 @@ impl fmt::Display for Plan {
             }
             Self::FinishVariant { txid } => write!(f, "finish signing {}", display_hex(txid)),
             Self::NewVariant => f.write_str("sign a new variant"),
+            Self::ReportDelivered { tx } => {
+                write!(f, "report_delivered {}", display_hex(tx))
+            }
         }
     }
 }
@@ -448,6 +529,7 @@ mod tests {
             variants,
             free_nonce: true,
             claim_failed: false,
+            claim_included: None,
         }
     }
 
@@ -592,18 +674,27 @@ mod tests {
                 "to-eth delivered",
                 Step::ToEth(ToEthStep::Delivered {
                     claim: PLACEHOLDER,
-                    spent_at: 0,
+                    placeholder: PLACEHOLDER,
+                    proven_at: 0,
+                    tx_hash: [0; 32],
+                    settled_at: Some(0),
                 }),
                 Plan::Wait(Wait::Delivered),
             ),
             (
                 "to-ltc delivered",
                 Step::ToLtc(ToLtcStep::Delivered {
-                    unlock: LtcFinal {
+                    unlock: [5; 32],
+                    anchor: LtcOutPoint {
+                        txid: [4; 32],
+                        vout: 2,
+                    },
+                    variants: vec![],
+                    settled: Some(LtcFinal {
                         txid: [5; 32],
                         block_height: 1,
                         signature: vec![],
-                    },
+                    }),
                 }),
                 Plan::Wait(Wait::Delivered),
             ),
@@ -822,14 +913,55 @@ mod tests {
         ];
         for (name, statuses, signs, plan) in cases {
             let variants: Vec<LtcSigned> = (0..statuses.len() as u8).map(signed).collect();
-            for step in [lock(variants.clone()), unlock(variants.clone())] {
-                assert_eq!(
-                    decide(&order(step, signs), &facts(&statuses)),
-                    plan,
-                    "{name}"
-                );
-            }
+            assert_eq!(
+                decide(&order(lock(variants.clone()), signs), &facts(&statuses)),
+                plan,
+                "lock {name}"
+            );
+            let unlock_plan = match &plan {
+                Plan::Wait(Wait::Final { txid, .. }) | Plan::ProveFinal { txid } => {
+                    Plan::ReportDelivered { tx: *txid }
+                }
+                other => other.clone(),
+            };
+            assert_eq!(
+                decide(&order(unlock(variants), signs), &facts(&statuses)),
+                unlock_plan,
+                "unlock {name}"
+            );
         }
+    }
+
+    #[test]
+    fn a_confirmed_claim_reports_delivery() {
+        let facts = Facts {
+            claim_included: Some([0xab; 32]),
+            ..facts(&[])
+        };
+        assert_eq!(
+            decide(&order(claim(Some(vec![1]), Some(5)), FRESH), &facts),
+            Plan::ReportDelivered { tx: [0xab; 32] }
+        );
+    }
+
+    #[test]
+    fn a_delivered_unlock_rebroadcasts_the_included_variant_after_a_reorg() {
+        let step = Step::ToLtc(ToLtcStep::Delivered {
+            unlock: [1; 32],
+            anchor: LtcOutPoint {
+                txid: [4; 32],
+                vout: 2,
+            },
+            variants: vec![signed(1)],
+            settled: None,
+        });
+        assert_eq!(
+            decide(&order(step, FRESH), &facts(&[VariantStatus::Dropped])),
+            Plan::Rebroadcast {
+                txid: [1; 32],
+                replace: false,
+            }
+        );
     }
 
     fn eth_variant(fees: u128, raw: bool, signed_at: u64) -> EthVariant {

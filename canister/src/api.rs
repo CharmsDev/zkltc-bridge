@@ -349,6 +349,16 @@ async fn prove_eth(order: OrderId, proofs: EthProofs) -> Result<Order, Error> {
     engine::prove_eth(&IcHost::new(), order, proofs).await
 }
 
+/// Marks a Claim or Unlock order Delivered once the relayer reports that `tx` has one
+/// confirmation. `tx` is the Ethereum claim hash or the Litecoin unlock txid, 32 bytes.
+#[update]
+fn report_delivered(order: OrderId, tx: Vec<u8>) -> Result<Order, Error> {
+    let tx: [u8; 32] = tx
+        .try_into()
+        .map_err(|_| Error::Rejected("tx must be 32 bytes".to_string()))?;
+    engine::report_delivered(&IcHost::new(), order, tx)
+}
+
 #[update]
 async fn prove_implementation(proofs: EthProofs) -> Result<EthState, Error> {
     engine::prove_implementation(&IcHost::new(), proofs).await

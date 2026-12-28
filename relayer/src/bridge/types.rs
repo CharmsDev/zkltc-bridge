@@ -218,7 +218,10 @@ pub enum ToEthStep {
     },
     Delivered {
         claim: EthUtxoRef,
-        spent_at: u64,
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        tx_hash: [u8; 32],
+        settled_at: Option<u64>,
     },
     Abandoned {
         nonce: Option<u64>,
@@ -239,7 +242,10 @@ pub enum ToLtcStep {
         variants: Vec<LtcSigned>,
     },
     Delivered {
-        unlock: LtcFinal,
+        unlock: [u8; 32],
+        anchor: LtcOutPoint,
+        variants: Vec<LtcSigned>,
+        settled: Option<LtcFinal>,
     },
 }
 

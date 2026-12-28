@@ -82,6 +82,7 @@ fn relayer_methods_refuse_other_callers() {
     assert!(unauthorized(block_on(engine::sign_eth(host, 0, None))));
     assert!(unauthorized(block_on(engine::cancel_eth(host, 0))));
     assert!(unauthorized(block_on(engine::prove_eth(host, 0, proofs()))));
+    assert!(unauthorized(engine::report_delivered(host, 0, [0; 32])));
     assert!(unauthorized(block_on(engine::prove_implementation(
         host,
         proofs()

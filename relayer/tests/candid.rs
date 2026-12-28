@@ -215,7 +215,10 @@ fn to_eth_steps() -> Vec<ToEthStep> {
         },
         ToEthStep::Delivered {
             claim: utxo_ref(0x45),
-            spent_at: 21_000_100,
+            placeholder: utxo_ref(0x45),
+            proven_at: 21_000_000,
+            tx_hash: [0x46; 32],
+            settled_at: Some(21_000_100),
         },
         ToEthStep::Abandoned { nonce: Some(6) },
     ]
@@ -237,7 +240,10 @@ fn to_ltc_steps() -> Vec<ToLtcStep> {
             variants: vec![ltc_signed()],
         },
         ToLtcStep::Delivered {
-            unlock: ltc_final(),
+            unlock: [0x55; 32],
+            anchor: outpoint(0x51),
+            variants: vec![ltc_signed()],
+            settled: Some(ltc_final()),
         },
     ]
 }
@@ -894,6 +900,14 @@ fn updates_match_the_did() {
         |bridge| async move { bridge.prove_eth(7, eth_proofs).await },
     );
     same(&proved.unwrap(), &order);
+
+    let reported = exchange(
+        "report_delivered",
+        Shape::Result,
+        ok(order.clone()),
+        |bridge| async move { bridge.report_delivered(7, [0xab; 32]).await },
+    );
+    same(&reported.unwrap(), &order);
 
     let implementation = exchange(
         "prove_implementation",

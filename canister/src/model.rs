@@ -255,9 +255,15 @@ pub enum ToEthStep {
         nonce: Option<u64>,
     },
     Delivered {
+        placeholder: EthUtxoRef,
         claim: EthUtxoRef,
-        /// The finalized block where the placeholder's head is deleted.
-        spent_at: u64,
+        /// The finalized block that proved the placeholder, kept so settlement can require a
+        /// later block.
+        proven_at: u64,
+        /// Hash of the signed claim transaction the relayer reported included.
+        tx_hash: [u8; 32],
+        /// The finalized block where the placeholder's head is deleted. `None` until settlement.
+        settled_at: Option<u64>,
     },
     /// A 1-confirmation deposit of this order left the canonical chain. The order holds its
     /// placeholder nonce until that nonce confirms, so the gas wallet can still cancel it.
@@ -290,7 +296,13 @@ pub enum ToLtcStep {
         variants: Vec<LtcSigned>,
     },
     Delivered {
-        unlock: LtcFinal,
+        /// The unlock variant the relayer reported included.
+        unlock: [u8; 32],
+        anchor: LtcOutPoint,
+        /// Signed unlock variants, kept so settlement can certify whichever one is final.
+        variants: Vec<LtcSigned>,
+        /// `Some` once `finality_litecoin` has certified a signed unlock variant.
+        settled: Option<LtcFinal>,
     },
 }
 
@@ -313,7 +325,7 @@ struct OrderV1 {
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 enum StepV1 {
     ToEth(ToEthStepV1),
-    ToLtc(ToLtcStep),
+    ToLtc(ToLtcStepV1),
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -421,13 +433,19 @@ impl From<OrderV1> for Order {
                 order.signs,
             ),
             StepV1::ToEth(ToEthStepV1::Delivered { claim, spent_at }) => (
-                Step::ToEth(ToEthStep::Delivered { claim, spent_at }),
+                Step::ToEth(ToEthStep::Delivered {
+                    placeholder: claim,
+                    claim,
+                    proven_at: 0,
+                    tx_hash: [0; 32],
+                    settled_at: Some(spent_at),
+                }),
                 order.signs,
             ),
             StepV1::ToEth(ToEthStepV1::Abandoned { nonce }) => {
                 (Step::ToEth(ToEthStep::Abandoned { nonce }), order.signs)
             }
-            StepV1::ToLtc(step) => (Step::ToLtc(step), order.signs),
+            StepV1::ToLtc(step) => (Step::ToLtc(step.into()), order.signs),
         };
         Self {
             route: order.route,
@@ -602,6 +620,214 @@ impl ImplementationProof {
     }
 }
 
+/// Litecoin steps stored before 1-confirmation delivery. Delivered kept only the certified unlock.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum ToLtcStepV1 {
+    BeamOut {
+        anchor: LtcOutPoint,
+        tx_id: [u8; 32],
+        spend_sig: Option<SpendSignature>,
+        nonce: Option<u64>,
+    },
+    Unlock {
+        anchor: LtcOutPoint,
+        beam: EthFinal,
+        variants: Vec<LtcSigned>,
+    },
+    Delivered {
+        unlock: LtcFinal,
+    },
+}
+
+impl From<ToLtcStepV1> for ToLtcStep {
+    fn from(step: ToLtcStepV1) -> Self {
+        match step {
+            ToLtcStepV1::BeamOut {
+                anchor,
+                tx_id,
+                spend_sig,
+                nonce,
+            } => Self::BeamOut {
+                anchor,
+                tx_id,
+                spend_sig,
+                nonce,
+            },
+            ToLtcStepV1::Unlock {
+                anchor,
+                beam,
+                variants,
+            } => Self::Unlock {
+                anchor,
+                beam,
+                variants,
+            },
+            ToLtcStepV1::Delivered { unlock } => Self::Delivered {
+                unlock: unlock.txid,
+                anchor: LtcOutPoint {
+                    txid: [0; 32],
+                    vout: 0,
+                },
+                variants: vec![],
+                settled: Some(unlock),
+            },
+        }
+    }
+}
+
+/// Order layout stored after parallel placeholder/lock and before 1-confirmation delivery.
+/// Delivered records convert on read: a ToEth order is already settled at `spent_at`, and a
+/// ToLtc order is already settled with its `LtcFinal`.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct OrderV2 {
+    route: RouteId,
+    deposits: Vec<DepositId>,
+    gross: u64,
+    fee: u64,
+    net: u64,
+    step: StepV2,
+    signs: SignBudget,
+    authorized: Authorized,
+    inputs: FeeInputs,
+    opened_at: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum StepV2 {
+    ToEth(ToEthStepV2),
+    ToLtc(ToLtcStepV1),
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum ToEthStepV2 {
+    Lock {
+        placeholder: EthUtxoRef,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        proven_at: Option<u64>,
+        variants: Vec<LtcSigned>,
+        lock: Option<LtcFinal>,
+        placeholder_signs: SignBudget,
+    },
+    Recover {
+        placeholder: EthUtxoRef,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        proven_at: Option<u64>,
+        variants: Vec<LtcSigned>,
+        placeholder_signs: SignBudget,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
+    },
+    Claim {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        lock: LtcFinal,
+        proof: Option<Vec<u8>>,
+        nonce: Option<u64>,
+    },
+    Delivered {
+        claim: EthUtxoRef,
+        spent_at: u64,
+    },
+    Abandoned {
+        nonce: Option<u64>,
+    },
+}
+
+impl From<OrderV2> for Order {
+    fn from(order: OrderV2) -> Self {
+        Self {
+            route: order.route,
+            deposits: order.deposits,
+            gross: order.gross,
+            fee: order.fee,
+            net: order.net,
+            step: order.step.into(),
+            signs: order.signs,
+            authorized: order.authorized,
+            inputs: order.inputs,
+            opened_at: order.opened_at,
+        }
+    }
+}
+
+impl From<StepV2> for Step {
+    fn from(step: StepV2) -> Self {
+        match step {
+            StepV2::ToEth(step) => Self::ToEth(step.into()),
+            StepV2::ToLtc(step) => Self::ToLtc(step.into()),
+        }
+    }
+}
+
+impl From<ToEthStepV2> for ToEthStep {
+    fn from(step: ToEthStepV2) -> Self {
+        match step {
+            ToEthStepV2::Lock {
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                lock,
+                placeholder_signs,
+            } => Self::Lock {
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                lock,
+                placeholder_signs,
+            },
+            ToEthStepV2::Recover {
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            } => Self::Recover {
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            },
+            ToEthStepV2::Claim {
+                placeholder,
+                proven_at,
+                lock,
+                proof,
+                nonce,
+            } => Self::Claim {
+                placeholder,
+                proven_at,
+                lock,
+                proof,
+                nonce,
+            },
+            ToEthStepV2::Delivered { claim, spent_at } => Self::Delivered {
+                placeholder: claim,
+                claim,
+                proven_at: 0,
+                tx_hash: [0; 32],
+                settled_at: Some(spent_at),
+            },
+            ToEthStepV2::Abandoned { nonce } => Self::Abandoned { nonce },
+        }
+    }
+}
+
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EthState {
     /// The gas wallet's account nonce at `confirmed_block`.
@@ -644,7 +870,7 @@ macro_rules! versioned {
 versioned!(
     Route => StoredRoute { V2 from V1(RouteV1) },
     Deposit => StoredDeposit { V1 },
-    Order => StoredOrder { V2 from V1(OrderV1) },
+    Order => StoredOrder { V3 from V1(OrderV1), V2(OrderV2) },
     LtcUtxo => StoredLtcUtxo { V1 },
     EthTxRef => StoredEthTxRef { V1 },
     FeeState => StoredFeeState { V1 },
@@ -885,8 +1111,11 @@ pub(crate) mod samples {
             })],
             step: Step::ToLtc(step),
             ..to_eth(ToEthStep::Delivered {
+                placeholder: placeholder(),
                 claim: placeholder(),
-                spent_at: 0,
+                proven_at: 0,
+                tx_hash: [0; 32],
+                settled_at: Some(0),
             })
         };
         vec![
@@ -950,11 +1179,17 @@ pub(crate) mod samples {
             (
                 "delivered_eth",
                 to_eth(ToEthStep::Delivered {
+                    placeholder: EthUtxoRef {
+                        tx_id: [0x44; 32],
+                        index: 0,
+                    },
                     claim: EthUtxoRef {
                         tx_id: [0x44; 32],
                         index: 0,
                     },
-                    spent_at: 21_000_100,
+                    proven_at: 0,
+                    tx_hash: [0; 32],
+                    settled_at: Some(21_000_100),
                 }),
             ),
             (
@@ -979,7 +1214,13 @@ pub(crate) mod samples {
             (
                 "delivered_ltc",
                 to_ltc(ToLtcStep::Delivered {
-                    unlock: ltc_final(),
+                    unlock: ltc_final().txid,
+                    anchor: LtcOutPoint {
+                        txid: [0; 32],
+                        vout: 0,
+                    },
+                    variants: vec![],
+                    settled: Some(ltc_final()),
                 }),
             ),
         ]
@@ -1227,6 +1468,13 @@ mod tests {
         check_fixture("controls_v2", controls());
         for (name, order) in orders() {
             check_fixture(&format!("order_v2_{name}"), order);
+        }
+    }
+
+    #[test]
+    fn reads_v3_records() {
+        for (name, order) in orders() {
+            check_fixture(&format!("order_v3_{name}"), order);
         }
     }
 

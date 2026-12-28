@@ -1056,6 +1056,23 @@ impl<'a, P: Ports> Run<'a, P> {
                 Err(stop) => self.record(Action::Variants { id: *id }, Err(stop))?,
             }
         }
+        let mut claim_included = BTreeMap::new();
+        for (id, order) in &view.orders {
+            if matches!(order.order.step, Step::ToEth(ToEthStep::Claim { .. })) {
+                match self.included_claim(order).await {
+                    Ok(hash) => {
+                        claim_included.insert(*id, hash);
+                    }
+                    Err(stop) => self.record(
+                        Action::Order {
+                            id: *id,
+                            plan: Plan::Wait(Wait::Delivered),
+                        },
+                        Err(stop),
+                    )?,
+                }
+            }
+        }
         for (id, statuses) in &drive.statuses {
             let variants = live_variants(&view.orders[id].order.step);
             for (variant, status) in variants.iter().zip(statuses) {
@@ -1080,6 +1097,7 @@ impl<'a, P: Ports> Run<'a, P> {
                 variants: &statuses,
                 free_nonce: drive.in_flight < rules::MAX_IN_FLIGHT,
                 claim_failed,
+                claim_included: claim_included.get(id).copied().flatten(),
             };
             let mut order = snapshot.clone();
             let mut placeholder_ready = placeholder_broadcast_ready(&order.order.step, confirmed);
@@ -1121,7 +1139,10 @@ impl<'a, P: Ports> Run<'a, P> {
     /// What the chain shows for each variant of a lock or unlock step, newest first until one
     /// is confirmed or pending, which settles the older ones.
     async fn observe(&self, step: &Step) -> Result<Vec<VariantStatus>, Stop> {
-        let every_input = matches!(step, Step::ToLtc(ToLtcStep::Unlock { .. }));
+        let every_input = matches!(
+            step,
+            Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. })
+        );
         let variants = live_variants(step);
         let mut statuses = vec![VariantStatus::Dead; variants.len()];
         for (i, variant) in variants.iter().enumerate().rev() {
@@ -1168,6 +1189,30 @@ impl<'a, P: Ports> Run<'a, P> {
             }
         }
         Ok(VariantStatus::Dropped)
+    }
+
+    /// The hash of a signed claim variant that already has a receipt, if any.
+    async fn included_claim(&self, order: &OrderView) -> Result<Option<[u8; 32]>, Stop> {
+        let Step::ToEth(ToEthStep::Claim {
+            nonce: Some(nonce), ..
+        }) = order.order.step
+        else {
+            return Ok(None);
+        };
+        let entries = self.ports.bridge().gas_ledger(nonce, 1).await?;
+        let Some(entry) = entries.into_iter().find(|entry| entry.nonce == nonce) else {
+            return Ok(None);
+        };
+        for variant in entry.tx.variants.iter().rev() {
+            let Some(raw) = &variant.raw else {
+                continue;
+            };
+            let hash = keccak256(raw).0;
+            if self.ports.ethereum().included(hash).await? {
+                return Ok(Some(hash));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether a claim with the order's stored proof was mined and failed: a confirmed nonce
@@ -1251,6 +1296,10 @@ impl<'a, P: Ports> Run<'a, P> {
             Plan::ProveFinal { txid } => {
                 let proof = self.ports.litecoin().finality_proof(txid).await?;
                 let order = self.ports.bridge().prove_ltc_final(id, proof).await?;
+                Ok(format!("now {}", step_name(&order.step)))
+            }
+            Plan::ReportDelivered { tx } => {
+                let order = self.ports.bridge().report_delivered(id, *tx).await?;
                 Ok(format!("now {}", step_name(&order.step)))
             }
             Plan::Rebroadcast { txid, replace } => {
@@ -2058,11 +2107,13 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
             &[]
         }
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
-        | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
+        | Step::ToLtc(ToLtcStep::Unlock { variants, .. } | ToLtcStep::Delivered { variants, .. }) => {
+            variants
+        }
         Step::ToEth(
             ToEthStep::Claim { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
         )
-        | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => &[],
+        | Step::ToLtc(ToLtcStep::BeamOut { .. }) => &[],
     }
 }
 

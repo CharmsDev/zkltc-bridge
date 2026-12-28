@@ -52,6 +52,9 @@ pub trait Ethereum {
 
     fn broadcast(&self, raw: &[u8]) -> impl Future<Output = anyhow::Result<Broadcast>>;
 
+    /// Whether `tx_hash` has a receipt in a block, which is one confirmation.
+    fn included(&self, tx_hash: [u8; 32]) -> impl Future<Output = anyhow::Result<bool>>;
+
     /// EIP-1559 fees that land a transaction in the next few blocks.
     fn fees(&self) -> impl Future<Output = anyhow::Result<EthFees>>;
 
