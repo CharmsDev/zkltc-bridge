@@ -1,9 +1,44 @@
-# zkltc-bridge
-Litecoin–Ethereum (LTC &lt;-> zkLTC) bridge powered by Charms v16 and ICP threshold custody
+# zkLTC bridge
 
-The bridge is not live. This repository holds the design and a buildable scaffold. No component holds keys or moves funds yet. [DESIGN.md](DESIGN.md) describes the bridge this scaffold grows into.
+Litecoin and Ethereum bridge for LTC and zkLTC, powered by Charms v16 and ICP threshold custody.
+
+The bridge is live on mainnet. [DESIGN.md](DESIGN.md) describes the flows, fees, and custody rules.
 
 The user pays one fee out of the bridged amount. Let `c` be the order's `total_cost`. Below `1000*c` the fee is `5*c`. From `1000*c` through `2000*c` the fee is 0.5% of the amount. Above `2000*c` the fee is `10*c` plus 0.25% of the excess. There is no minimum amount. An order opens when the amount covers the fee and leaves the payout dust.
+
+## Live deployment
+
+| Piece | Value |
+| --- | --- |
+| Bridge canister | `qg3zf-4qaaa-aaaao-qqq6q-cai` |
+| UI canister | `qb27r-riaaa-aaaao-qqq6a-cai` ([https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io)) |
+| zkLTC wasm | [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm). SHA-256 `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, equal to the zkLTC vk. |
+| Relayer Worker | `zkltc-bridge-relayer` at [https://bridge-relayer.charms.dev](https://bridge-relayer.charms.dev). Cron every minute. |
+| Relayer cycles wallet | `k26bi-uqaaa-aaaak-qzqoq-cai`. Pays `charms_blobs` when the relayer publishes a spell. |
+| Relayer wasm URL | `https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm` |
+| Treasury LTC address | `ltc1q5ryemkl792tvsuxefpw6g739pxh7vqj6e6aw3n` |
+| ETH gas wallet | `0x7A24E450039640A00C431050Bb60b8733D20FeB9` |
+| zkLTC identity | `aa7fb464aca7d20ebf1edd5f6a5f0a0f17ce447cea851d3a09ff9cb1817f79e6` |
+| Charms v16 proxy | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
+
+The treasury address and the gas wallet are derived from the bridge canister's threshold key. `controls` returns the derived public keys.
+
+`GET /health` on the relayer reports the bridge canister id and the relayer principal.
+
+## zkLTC app identity
+
+The zkLTC token is the Charms app `t/<identity>/<vk>`, and its scrolls are `s/<identity>/<vk>`.
+
+- Identity: `aa7fb464aca7d20ebf1edd5f6a5f0a0f17ce447cea851d3a09ff9cb1817f79e6`, the SHA-256 of the ASCII string `zkLTC` with no trailing newline.
+
+  ```bash
+  printf 'zkLTC' | sha256sum
+  ```
+
+  Charms apps often take the SHA-256 of a UTXO outpoint as their identity. zkLTC does not, because there is no reference NFT and the zkLTC contract never reads `app.identity`. The fixed string keeps the identity reproducible without a funding transaction.
+- Verification key: `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, the SHA-256 of the zkLTC wasm. It is the `zkltc_vk` init argument in `icp.yaml`.
+
+The bridge canister stores the identity as the write-once `zkltc_identity` pin. The live canister has it set. The init args in `icp.yaml` still leave it null, so a fresh install needs an upgrade to pin it.
 
 ## Layout
 
@@ -18,6 +53,8 @@ The user pays one fee out of the bridged amount. Let `c` be the order's `total_c
 ## Develop
 
 Toolchains: Rust 1.101.0 (`rust-toolchain.toml`), Node 26.15.1 (`.nvmrc`), [icp-cli](https://github.com/dfinity/icp-cli) 1.11.0, and `ic-wasm` 1.0.0.
+
+Use icp-cli. Do not use `dfx`.
 
 ```bash
 cargo test --locked
@@ -37,4 +74,36 @@ icp canister call bridge config '()' --query
 
 The UI is then at `http://<ui canister id>.localhost:8000/`, where `icp canister status ui --id-only` prints the id.
 
-Set `VITE_RELAYER_ORIGIN` to the relayer origin before `npm run build --prefix ui` (or before `icp deploy`) so the UI can `POST /destinations`. Leave it unset until the relayer is deployed. The deposit address still comes from `open_route`.
+Set `VITE_RELAYER_ORIGIN` to the relayer origin before `npm run build --prefix ui` so the UI can `POST /destinations`. Leave it unset until a relayer is available. The deposit address still comes from `open_route`.
+
+## Deploy
+
+Do not deploy or upgrade from a docs change. These are the live steps.
+
+Canisters use icp-cli, never `dfx`. The `ic` environment in `icp.yaml` holds the mainnet init args.
+
+Build the UI with the relayer origin set, then sync the already built assets:
+
+```bash
+export VITE_RELAYER_ORIGIN=https://bridge-relayer.charms.dev
+npm ci --prefix ui
+npm run build --prefix ui
+icp sync ui -e ic
+```
+
+`icp deploy ui` rebuilds from `icp.yaml`, which does not set `VITE_RELAYER_ORIGIN`. That build drops the origin, and the UI cannot `POST /destinations`.
+
+Deploy the relayer with Wrangler from `relayer/`. Set the secrets named in `relayer/wrangler.toml`. Do not put secret values in the repo or in docs.
+
+Proving needs two vars. `ZKLTC_APP_WASM_URL` is the hosted zkLTC wasm. `CYCLES_WALLET_ID` is the wallet that pays `charms_blobs`. If the wasm URL is unset, the relayer still answers `/health` and can post fee inputs, but it proves nothing. If the wasm URL is set and the cycles wallet is unset, configuration fails.
+
+```bash
+npx wrangler deploy \
+  --var BRIDGE_CANISTER_ID:qg3zf-4qaaa-aaaao-qqq6q-cai \
+  --var CYCLES_WALLET_ID:k26bi-uqaaa-aaaak-qzqoq-cai \
+  --var ZKLTC_APP_WASM_URL:https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm
+```
+
+## Contributors
+
+Any PR that changes bridge behavior, fees, endpoints, or the deployment must update `DESIGN.md` and/or the README in the same PR.

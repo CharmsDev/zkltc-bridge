@@ -1,6 +1,6 @@
 # zkLTC bridge design
 
-This document explains how the bridge moves Litecoin to Ethereum as zkLTC and back. Later pull requests implement the canister, relayer, and UI logic it describes. The last section lists what PR #1 builds.
+This document explains how the bridge moves Litecoin to Ethereum as zkLTC and back. The canister, relayer, and UI in this repository implement it. The README names the live mainnet deployment. The last sections list what the early pull requests built.
 
 ## Summary
 
@@ -15,21 +15,22 @@ This document explains how the bridge moves Litecoin to Ethereum as zkLTC and ba
 | Name | Value |
 | --- | --- |
 | zkLTC app | `t/<identity>/<vk>` (token) and `s/<identity>/<vk>` (scroll) |
-| zkLTC vk | `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3` |
-| zkLTC identity | Unset until the v16 mainnet deploy and the zkLTC deploy finish. An init argument. |
+| zkLTC vk | `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, the SHA-256 of the zkLTC wasm |
+| zkLTC identity | `aa7fb464aca7d20ebf1edd5f6a5f0a0f17ce447cea851d3a09ff9cb1817f79e6`, the SHA-256 of the ASCII string `zkLTC` with no trailing newline. Write-once pin. The live canister has it set. `icp.yaml` still leaves the init argument null. |
 | `finality_litecoin` | `jgsgy-rqaaa-aaaay-aagka-cai` |
 | `scrolls_ethereum` | `j2w4j-gqaaa-aaaay-aagia-cai` |
 | teeVM | `tacke-5iaaa-aaaay-aae4q-cai` |
 | Charms proxy, Ethereum mainnet | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
-| Charms implementation | The ERC-1967 implementation behind the proxy, pinned with its `APPLY().ETH_VERIFIER_PUBKEY()`, which must be nonzero (see Proof support). |
-| Spell vk and v16 Falcon public key | `None` in `charms-client/src/pins.rs` until the v16 mainnet deploy pins them. Write-once config. |
+| Charms implementation | Live pin `0xce7dB74EA5A0da5C0F0A0dF718b3CeCfbB4A771a`, with its `APPLY().ETH_VERIFIER_PUBKEY()`, which must be nonzero (see Proof support). Controllers can change the pair. |
+| Spell vk | Live pin `24b4bc9285031c655b0eb2f24c7869a7c833b78cabed73888ce26b85ff0dc672`. Write-once config. |
+| v16 Falcon public key | Pinned on the live canister. `config` returns the 1,793-byte key. Write-once config. |
 | Header relayer | <https://headers.charms.dev>, keeps `finality_litecoin` fresh |
 
 One zkLTC unit is one litoshi. All amounts in this document are litoshis.
 
 ## User flow
 
-The inspected repositories do not define a user flow, so this design defines these four steps.
+The UI walks these four steps.
 
 1. Choose a direction and enter the destination address. LTC to zkLTC takes an Ethereum address. zkLTC to LTC takes a Litecoin address.
 2. Get a quote and a deposit address. The quote shows the fee tiers at the current fee inputs, and when to ask again.
@@ -151,7 +152,7 @@ The canister uses `ic-stable-structures` with one `MemoryManager`. Upgrades keep
 
 Regions 12 to 15 are indexes. The single write path for each primary record updates its indexes in the same message, so they cannot drift.
 
-Spell verification (Invariant 7) passes `spell_vk` and `v16_falcon_pubkey` to `charms-client`. At `78edd763` both are `None` in `charms-client/src/pins.rs` until the v16 deploy pins them. They are write-once pins in `StoredConfig::V3`, with `zkltc_identity`. The canister still reads V1 and V2 records. An install argument or a `post_upgrade` argument sets each pin once, repeating its value changes nothing, and a different value fails the upgrade. Until all three are set, the canister opens no orders. V3 also holds the pinned Charms implementation and its BIP-340 x-only `ETH_VERIFIER_PUBKEY`. The pair is the one config value that controllers can change, and the audited `set_implementation` sets both at once. An install argument sets both or neither. A V2 record's implementation has no key to check claims under, so it reads as unpinned, and locks and beam-outs pause until a controller pins both.
+Spell verification (Invariant 7) passes `spell_vk` and `v16_falcon_pubkey` to `charms-client`. They are write-once pins in `StoredConfig::V3`, with `zkltc_identity`. The live canister has all three set. The canister still reads V1 and V2 records. An install argument or a `post_upgrade` argument sets each pin once, repeating its value changes nothing, and a different value fails the upgrade. Until all three are set, the canister opens no orders. V3 also holds the pinned Charms implementation and its BIP-340 x-only `ETH_VERIFIER_PUBKEY`. The pair is the one config value that controllers can change, and the audited `set_implementation` sets both at once. An install argument sets both or neither. A V2 record's implementation has no key to check claims under, so it reads as unpinned, and locks and beam-outs pause until a controller pins both.
 
 ### Fee accounting
 
@@ -250,7 +251,13 @@ net              = amount - fee
 
 An example with assumed inputs: if `total_cost` is 20,000 litoshis, then `fee_floor` is 100,000 litoshis, `tier1_threshold` is 20,000,000 litoshis (0.2 LTC), and `tier2_threshold` is 40,000,000 litoshis (0.4 LTC). A 1 LTC deposit is above the second breakpoint, pays 350,000 litoshis, and receives 99,650,000.
 
-A quote shows what one deposit pays at the current fee inputs, and `expires_at` says when to ask again. It binds nothing. An order uses the inputs current when it opens, so inputs posted after a quote change what the deposit pays. A route stores no quote, which keeps `open_route` free of writes. The relayer posts fee inputs. The canister clamps each input to controller-set bounds and rejects stale inputs. It refuses bounds whose minimum Litecoin fee rate, `max_fee_per_gas`, or LTC/ETH rate is zero, and gas limits of zero, because a zero would price a network fee at nothing. If gas rises above an order's budget, the order waits without taking a gas wallet nonce.
+A quote shows what one deposit pays at the current fee inputs, and `expires_at` says when to ask again. It binds nothing. An order uses the inputs current when it opens, so inputs posted after a quote change what the deposit pays. A route stores no quote, which keeps `open_route` free of writes.
+
+The relayer posts fee inputs. For the Litecoin feerate it reads `<esplora>/v1/fees/recommended` and picks `fastestFee`, `halfHourFee`, `hourFee`, or `economyFee` from `ltc_confirm_blocks` (default 3, which is `halfHourFee`). Recommended fees are sat/vB. The relayer multiplies by 1,000 to convert sat/vB to per-kvB. A 404 on that path falls back to `/fee-estimates`. Any other failure, including 5xx and a non-finite, negative, or overflowing value, fails closed and posts nothing.
+
+The relayer clamps every fee input to the controller-set bounds before `post_fee_inputs`. The canister clamps again on every read of the posted inputs. Live `ltc_feerate_kvb` bounds are 1,000 to 100,000 litoshis per kvB. Live `proving` bounds are 0 to 1,000,000 litoshis. Read them with `icp canister call qg3zf-4qaaa-aaaao-qqq6q-cai fee_state '()' --query -n ic`. `PROVING_FEE` is the relayer env var for the `proving` input. It defaults to 0 until the teeVM charge is measured. Live posted `proving` is 0.
+
+The canister rejects stale inputs. It refuses bounds whose minimum Litecoin fee rate, `max_fee_per_gas`, or LTC/ETH rate is zero, and gas limits of zero, because a zero would price a network fee at nothing. If gas rises above an order's budget, the order waits without taking a gas wallet nonce.
 
 ## Order selection
 
@@ -302,8 +309,8 @@ The relayer is a Rust Cloudflare Worker, in the style of `scrolls/header-relayer
 - Broadcast every signed transaction the canister returns. Rebroadcast from the work list after a failure.
 - Submit finality proofs for deposits, locks, unlocks, and beam-outs.
 - Submit beacon light client updates and `eth_getProof` results for the facts in Ethereum proofs.
-- Post fee inputs from public sources.
-- Consolidate small scrolls into larger ones with a zkLTC spell that moves scrolls and mints or burns nothing. An unlock spends at most 16 scrolls, and each lock creates one, so a large redemption waits in Unlock until the pool has scrolls big enough.
+- Post fee inputs from public sources. The Litecoin feerate comes from `<esplora>/v1/fees/recommended`, converted from sat/vB to per-kvB, with `/fee-estimates` only after a 404.
+- An unlock spends at most 16 scrolls, and each lock creates one. Scroll consolidation is not implemented. A large redemption waits in Unlock until the pool has scrolls big enough.
 
 Every canister method the relayer calls is idempotent, so two relayers can run at once. Cycle-spending methods accept only allow-listed relayer principals. The relayer verifies IC response certificates as `header-relayer` does. Its secrets are the ICP identity and RPC credentials. A leak costs teeVM credit or liveness, not funds. `GET /health` reports the relayer configuration.
 
@@ -337,8 +344,8 @@ The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/s
 These are real protocol or security gaps. Each has the default this design uses until someone decides otherwise.
 
 1. **Where proving runs.** The relayer runs the `charms` library in the Worker and implements `TeeVmTransport` (`public_keys`, `run_sealed`) over the IC HTTP API, because the library's own teeVM session transport compiles only for WASI p3. The release bundle is 7.9 MB, 2.9 MB gzipped, under the Workers Paid limit of 10 MB. Worker CPU per proof is unmeasured, so cron invocations get the 5 minute maximum. The fallback is the canister calling teeVM itself, which needs HPKE sealing in the canister.
-2. **Spell verification in the canister.** Invariant 7 needs `charms-client` spell verification inside the canister. At `78edd763` the crate exposes `extract_and_verify_op_return_spell_with_pins`, but its `cml-chain` dependency pulls `wasm-bindgen` imports into a `wasm32-unknown-unknown` build. One probe canister that calls that method and `eth_tx_id` (Rust 1.101.0, `opt-level = "s"`, LTO) measured 1,404,239 bytes before `ic-wasm shrink`, and a local replica refused to install it because it imports `__wbindgen_placeholder__`. With the patches in `charms/scrolls/Cargo.toml` (no-JS `getrandom` and `chrono`, stub `wasm-bindgen`) and a custom `getrandom`, the same probe measured 930,154 bytes before shrink and 726,580 after, and it installed. Each figure is one build, not a final number. Instruction cost is unmeasured. Without this check, a bad lock proof leaves LTC at a scroll address with no `s` charm. The Scrolls guest signs any valid spell that spends such an output, so anyone could take it (inferred from the Scrolls guest rules).
-3. **Host chain authentication.** The zkLTC README says not to lock mainnet LTC until Charms authenticates the host chain. Charms `78edd763` (#321) commits `host_chain` in spell proofs, so the spell checker, not the app, closes the gap. Mainnet deposits stay off until the deployed `SPELL_VK` includes #321. zkLTC still pins `charms-sdk` `344654d`, from before #321. A rebuild on a newer `charms-sdk` changes the zkLTC vk, which is why the vk is an init argument.
+2. **Spell verification in the canister.** The canister verifies Litecoin spells with `extract_and_verify_op_return_spell_with_pins`. Instruction cost on mainnet is still unmeasured.
+3. **Host chain authentication.** Charms `78edd763` (#321) commits `host_chain` in spell proofs, so the spell checker, not the app, closes the gap. The live canister pins `spell_vk`. A rebuild of zkLTC on a newer `charms-sdk` changes the zkLTC vk, which is why the vk is an init argument.
 4. **Shared scroll pool.** Any zkLTC holder can redeem any scroll, so the bridge cannot reserve scrolls. The inspected repositories have no scroll indexer. The bridge knows only the scrolls it created. A partial unlock must leave at least 3,300 litoshis in the new scroll. The zkLTC contract also lets anyone move a scroll with no burn, so a third party can spend an unlock variant's scrolls at the cost of a miner fee. Each loss uses one of the step's signed variants, and a controller's `reset_sign_budget` restores them.
 5. **A second light client.** The bridge runs a beacon light client next to the one in `scrolls_ethereum`. It costs cycles and trusts a controller-set checkpoint. If `scrolls_ethereum` gained a method that returns its finalized execution state root, or one that checks a caller's storage proof, the bridge could drop its own client. That is a Charms change.
 6. **Fee input trust.** The inspected repositories have no authenticated source for the Litecoin fee rate, Ethereum gas price, LTC/ETH rate, or teeVM prices. `teevm prices` is a CLI command, and its canister interface was not inspected. The default is relayer-posted inputs inside controller bounds, with the per-order spend cap limiting the loss.
@@ -363,7 +370,7 @@ PR #2 implements the `bridge` canister: both flows, the data model and stable me
 
 PR #5 fixes four findings of a pre-mainnet review of the `bridge` canister. The relayer and the UI stay stubs.
 
-- **Cleared nonces keep their gas (Low).** A cleared nonce no longer refunds its gas when a cancel was signed, because a proof cannot show which transaction took the nonce. An order's Ethereum gas stays within its fee (Gas wallet nonces). The upgrade restores no gas the old code refunded. The refund ran only after a light-client proof that the mainnet gas wallet used a cancelled nonce, and the bridge has not launched on mainnet.
+- **Cleared nonces keep their gas (Low).** A cleared nonce no longer refunds its gas when a cancel was signed, because a proof cannot show which transaction took the nonce. An order's Ethereum gas stays within its fee (Gas wallet nonces). The upgrade restores no gas the old code refunded. The refund ran only after a light-client proof that the mainnet gas wallet used a cancelled nonce, and the bridge had not launched on mainnet at that review.
 - **Withdrawal redirects (Info).** The canister records the cold script each treasury withdrawal pays and audits a replacement that pays another one (Signatures).
 - **Claim proof signatures (Medium).** Controllers pin each implementation with its `ETH_VERIFIER_PUBKEY`, and the canister checks a claim proof's BIP-340 signature under it before the claim takes a nonce (Proof support).
 - **Route spam (Medium).** `open_route` derives the deposit address from a cached root key and writes nothing. The first credit stores the route, with the destination the relayer passes (Custody, Relayer).
