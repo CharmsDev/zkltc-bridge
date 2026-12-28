@@ -20,10 +20,17 @@ const PLACEHOLDER: [u8; 32] = [0xb0; 32];
 const DEPOSIT: u64 = 5_000_000;
 
 fn placeholder_step(nonce: Option<u64>) -> Step {
-    Step::ToEth(ToEthStep::Placeholder {
+    Step::ToEth(ToEthStep::Lock {
+        placeholder: EthUtxoRef {
+            tx_id: PLACEHOLDER,
+            index: 0,
+        },
         salt: [0; 32],
-        tx_id: PLACEHOLDER,
         nonce,
+        proven_at: None,
+        variants: Vec::new(),
+        lock: None,
+        placeholder_signs: SignBudget::default(),
     })
 }
 
@@ -103,8 +110,12 @@ fn lock_order() -> (World, OrderId) {
             tx_id: PLACEHOLDER,
             index: 0,
         },
-        proven_at: ETH_BLOCK,
+        salt: [0; 32],
+        nonce: None,
+        proven_at: Some(ETH_BLOCK),
         variants: Vec::new(),
+        lock: None,
+        placeholder_signs: SignBudget::default(),
     }))
 }
 
@@ -163,7 +174,12 @@ fn unlock_order() -> (World, OrderId) {
 fn held_nonce(fees: EthFees, age: u64, signs: SignBudget) -> (Fakes, OrderId) {
     let (mut world, id) = to_eth_order(placeholder_step(Some(0)));
     world.add_gas(0, id, fees, NOW - age);
-    world.orders.get_mut(&id).unwrap().order.signs = signs;
+    if let Step::ToEth(ToEthStep::Lock {
+        placeholder_signs, ..
+    }) = &mut world.orders.get_mut(&id).unwrap().order.step
+    {
+        *placeholder_signs = signs;
+    }
     (Fakes::new(world), id)
 }
 
@@ -249,7 +265,15 @@ fn credits_a_litecoin_deposit_once_it_has_one_confirmation_and_opens_its_order()
     run(&fakes);
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
     assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
-    assert_eq!(step(&fakes, 1), placeholder_step(Some(0)));
+    assert_eq!(calls(&fakes, "sign_lock"), ["sign_lock 1"]);
+    assert!(matches!(
+        step(&fakes, 1),
+        Step::ToEth(ToEthStep::Lock {
+            nonce: Some(0),
+            proven_at: None,
+            ..
+        })
+    ));
     run(&fakes);
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
     assert!(calls(&fakes, "open_order").is_empty());
@@ -338,6 +362,10 @@ fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
 
     run(&fakes);
     assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+    assert_eq!(calls(&fakes, "spells.publish").len(), 1);
+    let lock = variants(&fakes, id)[0].txid;
+    assert_eq!(calls(&fakes, "ltc.broadcast").len(), 1);
 
     {
         let mut world = fakes.world.borrow_mut();
@@ -348,14 +376,11 @@ fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
     run(&fakes);
     assert!(matches!(
         step(&fakes, id),
-        Step::ToEth(ToEthStep::Lock { .. })
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: Some(_),
+            ..
+        })
     ));
-
-    run(&fakes);
-    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
-    assert_eq!(calls(&fakes, "spells.publish").len(), 1);
-    let lock = variants(&fakes, id)[0].txid;
-    assert_eq!(calls(&fakes, "ltc.broadcast").len(), 1);
 
     let report = run(&fakes);
     assert_eq!(
@@ -828,13 +853,27 @@ fn signs_again_after_the_nonce_clears() {
     }
     run(&fakes);
     assert_eq!(calls(&fakes, "prove_eth"), [format!("prove_eth {id}")]);
-    assert_eq!(step(&fakes, id), placeholder_step(None));
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Lock {
+            nonce: None,
+            proven_at: None,
+            ..
+        })
+    ));
     assert!(calls(&fakes, "sign_eth").is_empty());
 
     fakes.world.borrow_mut().now += 600;
     run(&fakes);
     assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
-    assert_eq!(step(&fakes, id), placeholder_step(Some(1)));
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Lock {
+            nonce: Some(1),
+            proven_at: None,
+            ..
+        })
+    ));
     assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 1.0"]);
 }
 
@@ -1186,11 +1225,19 @@ fn drops_a_reorged_litecoin_deposit_and_abandons_its_order() {
     let mut world = World::new();
     let txid = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
     world.open_steps.push_back(placeholder_step(None));
+    world
+        .sign_errors
+        .extend(std::iter::repeat_n(BridgeError::Busy, 8));
     let fakes = Fakes::new(world);
-    run(&fakes);
+    let opened = fakes.tick();
+    assert!(!opened.ended_early, "{opened:?}");
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
-    run(&fakes);
     assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    assert!(
+        variants(&fakes, 1)
+            .iter()
+            .all(|variant| variant.raw.is_none())
+    );
     fakes.world.borrow_mut().set_seen(&txid, Seen::Dropped);
     run(&fakes);
     assert_eq!(

@@ -189,15 +189,14 @@ pub enum Step {
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ToEthStep {
-    Placeholder {
-        salt: [u8; 32],
-        tx_id: [u8; 32],
-        nonce: Option<u64>,
-    },
     Lock {
         placeholder: EthUtxoRef,
-        proven_at: u64,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
+        lock: Option<LtcFinal>,
+        placeholder_signs: SignBudget,
     },
     Claim {
         placeholder: EthUtxoRef,

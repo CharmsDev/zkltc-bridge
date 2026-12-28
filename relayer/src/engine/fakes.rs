@@ -597,6 +597,40 @@ impl World {
         };
     }
 
+    fn eth_budget(&self, id: OrderId) -> budget::SignBudget {
+        match &self.orders[&id].order.step {
+            Step::ToEth(ToEthStep::Lock {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            }) => budget::SignBudget {
+                variants: placeholder_signs.variants,
+                last_signed_at: placeholder_signs.last_signed_at,
+            },
+            _ => self.budget(id),
+        }
+    }
+
+    fn set_eth_budget(&mut self, id: OrderId, signs: budget::SignBudget) {
+        let order = &mut self.orders.get_mut(&id).expect("an order").order;
+        if let Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            placeholder_signs,
+            ..
+        }) = &mut order.step
+        {
+            *placeholder_signs = SignBudget {
+                variants: signs.variants,
+                last_signed_at: signs.last_signed_at,
+            };
+        } else {
+            order.signs = SignBudget {
+                variants: signs.variants,
+                last_signed_at: signs.last_signed_at,
+            };
+        }
+    }
+
     fn set_step(&mut self, id: OrderId, step: Step) {
         self.orders.get_mut(&id).expect("an order").order.step = step;
     }
@@ -961,16 +995,19 @@ impl World {
         for id in orders {
             let step = self.orders[&id].order.step.clone();
             let nonce = match step {
-                Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
-                Step::ToEth(ToEthStep::Lock { ref variants, .. })
-                    if variants.iter().all(|variant| {
-                        variant.raw.is_none()
-                            && variant.inputs.iter().all(|input| input.signature.is_none())
-                    }) =>
+                Step::ToEth(ToEthStep::Lock {
+                    nonce,
+                    lock: None,
+                    ref variants,
+                    ..
+                }) if variants.iter().all(|variant| {
+                    variant.raw.is_none()
+                        && variant.inputs.iter().all(|input| input.signature.is_none())
+                }) =>
                 {
-                    None
+                    nonce
                 }
-                Step::ToEth(ToEthStep::Lock { .. }) => {
+                Step::ToEth(ToEthStep::Lock { lock: None, .. }) => {
                     return Err(BridgeError::Waiting("signed lock".to_string()));
                 }
                 _ => {
@@ -1086,7 +1123,14 @@ impl World {
     fn sign_eth(&mut self, id: OrderId, proof: Option<Vec<u8>>) -> Result<SignedEth, BridgeError> {
         let order = self.order(id)?;
         let held = match &order.step {
-            Step::ToEth(ToEthStep::Placeholder { nonce, .. } | ToEthStep::Claim { nonce, .. })
+            Step::ToEth(
+                ToEthStep::Lock {
+                    nonce,
+                    proven_at: None,
+                    ..
+                }
+                | ToEthStep::Claim { nonce, .. },
+            )
             | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
             Step::ToEth(
                 ToEthStep::Lock { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
@@ -1102,7 +1146,7 @@ impl World {
             self.current_eth_fees(),
             self.eth.state.confirmed_nonce,
         );
-        let mut signs = self.budget(id);
+        let mut signs = self.eth_budget(id);
         let Some(nonce) = held else {
             signs
                 .admit(now)
@@ -1125,7 +1169,11 @@ impl World {
                         self.violation("sign_eth of a claim without a proof".to_string())
                     })?
                 }
-                Step::ToEth(ToEthStep::Placeholder { nonce, .. })
+                Step::ToEth(ToEthStep::Lock {
+                    nonce,
+                    proven_at: None,
+                    ..
+                })
                 | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => {
                     *nonce = Some(self.next_nonce);
                     b"call".to_vec()
@@ -1145,7 +1193,7 @@ impl World {
             self.gas.get_mut(&nonce).expect("the new entry").call = call;
             self.set_step(id, step);
             signs.record(now);
-            self.set_budget(id, signs);
+            self.set_eth_budget(id, signs);
             return Ok(SignedEth {
                 raw: format!("tx {nonce}.0").into_bytes(),
                 nonce,
@@ -1175,7 +1223,7 @@ impl World {
                 signed_at: now,
             });
             signs.record(now);
-            self.set_budget(id, signs);
+            self.set_eth_budget(id, signs);
             return Ok(SignedEth { raw, nonce });
         }
         let raw = entry
@@ -1231,26 +1279,46 @@ impl World {
         let clears =
             |world: &Self, nonce: u64| nonce < confirmed && world.proves_gas_wallet(proofs);
         let next = match order.step.clone() {
-            Step::ToEth(ToEthStep::Placeholder {
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
                 salt,
-                tx_id,
                 nonce: Some(nonce),
+                proven_at: None,
+                variants,
+                lock,
+                placeholder_signs,
             }) => {
-                let placeholder = EthUtxoRef { tx_id, index: 0 };
                 if self.proves(proofs, &slots::head_slots(&placeholder))
-                    && self.eth_landed.contains(&tx_id)
+                    && self.eth_landed.contains(&placeholder.tx_id)
                 {
-                    self.set_budget(id, budget::SignBudget::default());
+                    if let Some(done) = lock {
+                        Step::ToEth(ToEthStep::Claim {
+                            placeholder,
+                            proven_at: proofs.block_number,
+                            lock: done,
+                            proof: None,
+                            nonce: None,
+                        })
+                    } else {
+                        Step::ToEth(ToEthStep::Lock {
+                            placeholder,
+                            salt,
+                            nonce: None,
+                            proven_at: Some(proofs.block_number),
+                            variants,
+                            lock: None,
+                            placeholder_signs,
+                        })
+                    }
+                } else if clears(self, nonce) {
                     Step::ToEth(ToEthStep::Lock {
                         placeholder,
-                        proven_at: proofs.block_number,
-                        variants: Vec::new(),
-                    })
-                } else if clears(self, nonce) {
-                    Step::ToEth(ToEthStep::Placeholder {
                         salt,
-                        tx_id,
                         nonce: None,
+                        proven_at: None,
+                        variants,
+                        lock,
+                        placeholder_signs,
                     })
                 } else {
                     return Err(BridgeError::Waiting("no effect yet".to_string()));
@@ -1443,10 +1511,7 @@ impl World {
                 .get_or_insert(tx)
                 .clone(),
             Step::ToEth(
-                ToEthStep::Placeholder { .. }
-                | ToEthStep::Claim { .. }
-                | ToEthStep::Delivered { .. }
-                | ToEthStep::Abandoned { .. },
+                ToEthStep::Claim { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
             )
             | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => {
                 unreachable!("checked above")
@@ -1475,8 +1540,10 @@ impl World {
         let (next, treasury_vout) = match order.step {
             Step::ToEth(ToEthStep::Lock {
                 placeholder,
-                proven_at,
+                proven_at: Some(proven_at),
                 variants,
+                lock: None,
+                ..
             }) if is_variant(&variants) => (
                 Step::ToEth(ToEthStep::Claim {
                     placeholder,
@@ -1484,6 +1551,26 @@ impl World {
                     lock,
                     proof: None,
                     nonce: None,
+                }),
+                2,
+            ),
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                lock: None,
+                placeholder_signs,
+            }) if is_variant(&variants) => (
+                Step::ToEth(ToEthStep::Lock {
+                    placeholder,
+                    salt,
+                    nonce,
+                    proven_at: None,
+                    variants,
+                    lock: Some(lock),
+                    placeholder_signs,
                 }),
                 2,
             ),

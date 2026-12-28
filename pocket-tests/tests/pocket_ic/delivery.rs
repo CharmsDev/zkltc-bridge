@@ -1,4 +1,4 @@
-use bitcoin::OutPoint;
+use bitcoin::{OutPoint, hashes::Hash};
 use zkltc_bridge::{
     api::{DepositEntry, TreasuryEntry, TreasuryView},
     eth::{self, EthUtxoRef},
@@ -13,7 +13,7 @@ use zkltc_bridge::{
 };
 
 use crate::{
-    relay::{Bridge, LTC_FINAL_HEIGHT},
+    relay::{self, Bridge, LTC_FINAL_HEIGHT},
     steps::{CHAIN_ID, ToEth, ToLtc},
     verify,
 };
@@ -72,14 +72,16 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     );
 
     let order = flow.land_placeholder(&mut b);
-    assert_eq!(
+    assert!(matches!(
         order.step,
         Step::ToEth(ToEthStep::Lock {
-            placeholder: utxo,
-            proven_at: b.chain.block(),
-            variants: vec![],
-        })
-    );
+            placeholder,
+            proven_at: Some(proven_at),
+            ref variants,
+            lock: None,
+            ..
+        }) if placeholder == utxo && proven_at == b.chain.block() && variants.is_empty()
+    ));
 
     let lock = flow.lock(&mut b, 2_500);
     let order = flow.finalize_lock(&b, &lock).expect("the lock is final");
@@ -138,10 +140,80 @@ fn an_order_of_32_deposits_locks() {
     let mut b = Bridge::start();
     let flow = ToEth::open(&b, 0xd1, &[30_000_000; MAX_ORDER_DEPOSITS]);
     assert_eq!(b.order(flow.id).deposits.len(), MAX_ORDER_DEPOSITS);
+    let lock = flow.lock(&mut b, 2_000);
+    assert_eq!(lock.input.len(), MAX_ORDER_DEPOSITS);
     flow.sign_placeholder(&b);
     flow.land_placeholder(&mut b);
-    let lock = flow.lock(&mut b, 2_500);
-    assert_eq!(lock.input.len(), MAX_ORDER_DEPOSITS);
+}
+
+#[test]
+fn lock_runs_before_placeholder_finality_and_claim_waits_for_the_proof() {
+    let mut b = Bridge::start();
+    let flow = ToEth::open(&b, 0xd1, &[60_000_000]);
+    assert!(matches!(
+        flow.order(&b).step,
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            ..
+        })
+    ));
+    let lock = flow.lock(&mut b, 2_000);
+    flow.sign_placeholder(&b);
+    let order = flow.finalize_lock(&b, &lock).expect("the lock is final");
+    assert!(matches!(
+        order.step,
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            lock: Some(_),
+            ..
+        })
+    ));
+    let order = flow.land_placeholder(&mut b);
+    assert!(matches!(order.step, Step::ToEth(ToEthStep::Claim { .. })));
+}
+
+#[test]
+fn placeholder_retries_after_a_dropped_nonce_while_the_lock_is_open() {
+    let mut b = Bridge::start();
+    let flow = ToEth::open(&b, 0xd1, &[60_000_000]);
+    let first = flow.sign_placeholder(&b);
+    assert_eq!(first.nonce, 0);
+    let lock = flow.lock(&mut b, 2_000);
+    b.chain.set_gas_nonce(1);
+    b.finalize();
+    let (utxo, _) = flow.placeholder(&b);
+    let order = flow.prove(&b, &utxo).expect("the dropped nonce clears");
+    assert!(matches!(
+        order.step,
+        Step::ToEth(ToEthStep::Lock {
+            nonce: None,
+            proven_at: None,
+            ..
+        })
+    ));
+    b.env.advance_secs(600);
+    b.post_fee_inputs(relay::fee_inputs());
+    let again = flow.sign_placeholder(&b);
+    assert_eq!(again.nonce, 1);
+    assert_eq!(flow.placeholder(&b).0.tx_id, utxo.tx_id);
+    let _ = lock;
+}
+
+#[test]
+fn drop_ltc_credit_abandons_an_unsigned_to_eth_lock() {
+    let b = Bridge::start();
+    let flow = ToEth::open(&b, 0xd1, &[60_000_000]);
+    flow.sign_placeholder(&b);
+    let dropped: Result<zkltc_bridge::orders::Dropped, zkltc_bridge::orders::Error> = b.call(
+        "drop_ltc_credit",
+        (flow.deposit.compute_txid().to_byte_array(),),
+    );
+    let dropped = dropped.expect("the unsigned lock abandons");
+    assert_eq!(dropped.orders, [flow.id]);
+    assert!(matches!(
+        flow.order(&b).step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: Some(0) })
+    ));
 }
 
 #[test]

@@ -35,8 +35,7 @@ pub fn candidates(
                     vout: UNLOCK_REST,
                 },
                 Step::ToEth(
-                    ToEthStep::Placeholder { .. }
-                    | ToEthStep::Lock { .. }
+                    ToEthStep::Lock { .. }
                     | ToEthStep::Delivered { .. }
                     | ToEthStep::Abandoned { .. },
                 )

@@ -114,11 +114,12 @@ impl ToEth {
 
     pub fn placeholder(&self, b: &Bridge) -> (EthUtxoRef, u64) {
         match self.order(b).step {
-            Step::ToEth(ToEthStep::Placeholder {
-                tx_id,
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
                 nonce: Some(nonce),
+                proven_at: None,
                 ..
-            }) => (EthUtxoRef { tx_id, index: 0 }, nonce),
+            }) => (placeholder, nonce),
             step => panic!("the order is at {}", step.name()),
         }
     }
@@ -153,7 +154,11 @@ impl ToEth {
             &deposit_values(&view),
             &b.treasury_key,
             b.posted_inputs().ltc_feerate_kvb,
-            relay::bounds().gas.claim,
+            engine::lock_eth_reserve(
+                &view.order,
+                relay::bounds().gas.placeholder,
+                relay::bounds().gas.claim,
+            ),
             ltc_fx::apps(),
         )
         .expect("the order is at Lock")

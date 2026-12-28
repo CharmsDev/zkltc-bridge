@@ -235,16 +235,27 @@ pub fn lock_miner_fee(
     treasury_script: &[u8],
     feerate_kvb: u64,
     claim_gas: u64,
+    placeholder_gas: u64,
 ) -> Option<u64> {
     let claim = eth_cost_litoshis(
         claim_gas,
         order.inputs.eth_max_fee_per_gas,
         order.inputs.litoshis_per_eth,
     );
+    let placeholder = if order.authorized.eth_litoshis == 0 {
+        eth_cost_litoshis(
+            placeholder_gas,
+            order.inputs.eth_max_fee_per_gas,
+            order.inputs.litoshis_per_eth,
+        )
+    } else {
+        0
+    };
     let budget = order
         .fee
         .saturating_sub(order.authorized.eth_litoshis)
         .saturating_sub(claim)
+        .saturating_sub(placeholder)
         .saturating_sub(BEAM_DUST);
     let rest_floor = order
         .fee
@@ -721,7 +732,11 @@ mod tests {
                     tx_id: [7; 32],
                     index: 0,
                 },
-                proven_at: 0,
+                salt: [0; 32],
+                nonce: None,
+                proven_at: Some(0),
+                lock: None,
+                placeholder_signs: SignBudget::default(),
                 variants: vec![],
             }),
             signs: SignBudget::default(),
@@ -787,7 +802,7 @@ mod tests {
         ];
         for (name, feerate, variants, fee) in cases {
             assert_eq!(
-                lock_miner_fee(&order, &variants, &treasury_script(), feerate, claim_gas),
+                lock_miner_fee(&order, &variants, &treasury_script(), feerate, claim_gas, 0,),
                 fee,
                 "{name}"
             );
@@ -797,7 +812,7 @@ mod tests {
     #[test]
     fn lock_miner_fee_leaves_a_treasury_rest_above_dust() {
         let order = lock_order(10_000, 0, 1);
-        let fee = lock_miner_fee(&order, &[], &treasury_script(), 1_000_000, 0).unwrap();
+        let fee = lock_miner_fee(&order, &[], &treasury_script(), 1_000_000, 0, 0).unwrap();
         assert_eq!(fee, 10_000 - BEAM_DUST - 2_940);
         assert_eq!(
             lock_miner_fee(
@@ -805,7 +820,8 @@ mod tests {
                 &[],
                 &treasury_script(),
                 1_000_000,
-                0
+                0,
+                0,
             ),
             None
         );

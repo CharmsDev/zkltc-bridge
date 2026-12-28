@@ -70,7 +70,6 @@ const PAGE = 100n;
 type KeysOfUnion<T> = T extends T ? keyof T : never;
 
 const toEthStages: Record<KeysOfUnion<ToEthStep>, Stage> = {
-  Placeholder: { step: 1, of: 4, label: "Preparing the Ethereum mint" },
   Lock: { step: 2, of: 4, label: "Locking your LTC on Litecoin" },
   Claim: { step: 3, of: 4, label: "Minting zkLTC on Ethereum" },
   Delivered: { step: 4, of: 4, label: "Delivered" },

@@ -268,6 +268,32 @@ fn claim_cost(order: &Order, claim_gas: u64) -> u64 {
     )
 }
 
+/// What the order's fee priced for its placeholder's gas.
+fn placeholder_cost(order: &Order, placeholder_gas: u64) -> u64 {
+    fees::eth_cost_litoshis(
+        placeholder_gas,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    )
+}
+
+/// Gas a lock still has to leave for the placeholder and the claim.
+pub fn lock_eth_reserve(order: &Order, placeholder_gas: u64, claim_gas: u64) -> u64 {
+    let placeholder = if order.authorized.eth_litoshis == 0 {
+        placeholder_cost(order, placeholder_gas)
+    } else {
+        0
+    };
+    placeholder.saturating_add(claim_cost(order, claim_gas))
+}
+
+/// Lock miner fee and dust the placeholder still has to leave unspent.
+fn remaining_lock_cost(order: &Order) -> u64 {
+    lock_cost(order)
+        .saturating_sub(order.authorized.ltc_miner)
+        .saturating_sub(order.authorized.dust)
+}
+
 /// What the order's fee priced for its unlock's miner fee.
 fn unlock_cost(order: &Order) -> u64 {
     fees::ltc_fee(
