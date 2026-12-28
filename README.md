@@ -120,3 +120,9 @@ npx wrangler deploy --keep-vars \
 ## Contributors
 
 Any PR that changes bridge behavior, fees, endpoints, or the deployment must update `DESIGN.md` and/or the README in the same PR.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 Charms Technology
