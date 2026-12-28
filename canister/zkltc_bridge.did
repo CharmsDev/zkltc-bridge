@@ -305,10 +305,18 @@ type ToEthStep = variant {
   // A 1-confirmation deposit of this order left the canonical chain. The order holds its
   // placeholder nonce until that nonce confirms, so the gas wallet can still cancel it.
   Abandoned : record { nonce : opt nat64 };
+  // Placeholder signing and Litecoin lock run together. `proven_at` is set once a finalized
+  // block shows the placeholder. `lock` is set if that lock certifies first.
   Lock : record {
-    // The finalized block that proved the placeholder.
-    proven_at : nat64;
+    // Placeholder replacements use this budget. Lock variants use `Order::signs`.
+    placeholder_signs : SignBudget;
+    // The certified lock, held until the placeholder is proved.
+    lock : opt LtcFinal;
+    salt : blob;
+    // The finalized block that proved the placeholder, once it exists.
+    proven_at : opt nat64;
     variants : vec LtcSigned;
+    nonce : opt nat64;
     placeholder : EthUtxoRef;
   };
   Delivered : record {
@@ -316,7 +324,6 @@ type ToEthStep = variant {
     // The finalized block where the placeholder's head is deleted.
     spent_at : nat64;
   };
-  Placeholder : record { tx_id : blob; salt : blob; nonce : opt nat64 };
   Claim : record {
     lock : LtcFinal;
     proven_at : nat64;
@@ -329,8 +336,11 @@ type ToEthStep = variant {
   // lock variant or a sweep is certified final.
   Recover : record {
     survivors : vec LtcOutPoint;
-    proven_at : nat64;
+    placeholder_signs : SignBudget;
+    salt : blob;
+    proven_at : opt nat64;
     variants : vec LtcSigned;
+    nonce : opt nat64;
     placeholder : EthUtxoRef;
     sweeps : vec LtcSigned;
     sweep_inputs : vec vec LtcOutPoint;

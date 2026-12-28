@@ -37,7 +37,7 @@ use crate::{
     unsigned::{Unsigned, UnsignedTx},
 };
 
-use super::{Ports, Report, TickConfig, tick};
+use super::{Ports, Report, TickConfig, rules, tick};
 
 /// The Charms proxy's storage keys from the canister's own code, which the fake bridge checks
 /// the relayer's `ethereum::slots` proofs against.
@@ -158,6 +158,8 @@ pub struct World {
     pub ltc_feerate: u64,
     /// The error every Litecoin read fails with.
     pub ltc_down: Option<String>,
+    /// How many more `order` reads succeed before each one fails.
+    pub order_reads_left: Option<u32>,
     /// How many more script reads succeed before each one fails as over the subrequest limit.
     pub script_reads_left: Option<u32>,
 
@@ -308,6 +310,7 @@ impl World {
             ltc_refused: BTreeSet::new(),
             ltc_feerate: inputs.ltc_feerate_kvb,
             ltc_down: None,
+            order_reads_left: None,
             script_reads_left: None,
             eth_utxos: BTreeMap::new(),
             eth_refused: BTreeSet::new(),
@@ -595,6 +598,54 @@ impl World {
             variants: signs.variants,
             last_signed_at: signs.last_signed_at,
         };
+    }
+
+    fn eth_budget(&self, id: OrderId) -> budget::SignBudget {
+        match &self.orders[&id].order.step {
+            Step::ToEth(
+                ToEthStep::Lock {
+                    proven_at: None,
+                    placeholder_signs,
+                    ..
+                }
+                | ToEthStep::Recover {
+                    proven_at: None,
+                    placeholder_signs,
+                    ..
+                },
+            ) => budget::SignBudget {
+                variants: placeholder_signs.variants,
+                last_signed_at: placeholder_signs.last_signed_at,
+            },
+            _ => self.budget(id),
+        }
+    }
+
+    fn set_eth_budget(&mut self, id: OrderId, signs: budget::SignBudget) {
+        let order = &mut self.orders.get_mut(&id).expect("an order").order;
+        if let Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            }
+            | ToEthStep::Recover {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            },
+        ) = &mut order.step
+        {
+            *placeholder_signs = SignBudget {
+                variants: signs.variants,
+                last_signed_at: signs.last_signed_at,
+            };
+        } else {
+            order.signs = SignBudget {
+                variants: signs.variants,
+                last_signed_at: signs.last_signed_at,
+            };
+        }
     }
 
     fn set_step(&mut self, id: OrderId, step: Step) {
@@ -980,16 +1031,19 @@ impl World {
         for id in orders {
             let step = self.orders[&id].order.step.clone();
             let nonce = match step {
-                Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
-                Step::ToEth(ToEthStep::Lock { ref variants, .. })
-                    if variants.iter().all(|variant| {
-                        variant.raw.is_none()
-                            && variant.inputs.iter().all(|input| input.signature.is_none())
-                    }) =>
+                Step::ToEth(ToEthStep::Lock {
+                    nonce,
+                    lock: None,
+                    ref variants,
+                    ..
+                }) if variants.iter().all(|variant| {
+                    variant.raw.is_none()
+                        && variant.inputs.iter().all(|input| input.signature.is_none())
+                }) =>
                 {
-                    None
+                    nonce
                 }
-                Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => {
+                Step::ToEth(ToEthStep::Lock { lock: None, .. } | ToEthStep::Recover { .. }) => {
                     return Err(BridgeError::Waiting("signed lock".to_string()));
                 }
                 _ => {
@@ -1105,7 +1159,19 @@ impl World {
     fn sign_eth(&mut self, id: OrderId, proof: Option<Vec<u8>>) -> Result<SignedEth, BridgeError> {
         let order = self.order(id)?;
         let held = match &order.step {
-            Step::ToEth(ToEthStep::Placeholder { nonce, .. } | ToEthStep::Claim { nonce, .. })
+            Step::ToEth(
+                ToEthStep::Lock {
+                    nonce,
+                    proven_at: None,
+                    ..
+                }
+                | ToEthStep::Recover {
+                    nonce,
+                    proven_at: None,
+                    ..
+                }
+                | ToEthStep::Claim { nonce, .. },
+            )
             | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
             Step::ToEth(
                 ToEthStep::Lock { .. }
@@ -1124,7 +1190,7 @@ impl World {
             self.current_eth_fees(),
             self.eth.state.confirmed_nonce,
         );
-        let mut signs = self.budget(id);
+        let mut signs = self.eth_budget(id);
         let Some(nonce) = held else {
             signs
                 .admit(now)
@@ -1147,7 +1213,18 @@ impl World {
                         self.violation("sign_eth of a claim without a proof".to_string())
                     })?
                 }
-                Step::ToEth(ToEthStep::Placeholder { nonce, .. })
+                Step::ToEth(
+                    ToEthStep::Lock {
+                        nonce,
+                        proven_at: None,
+                        ..
+                    }
+                    | ToEthStep::Recover {
+                        nonce,
+                        proven_at: None,
+                        ..
+                    },
+                )
                 | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => {
                     *nonce = Some(self.next_nonce);
                     b"call".to_vec()
@@ -1166,9 +1243,27 @@ impl World {
             self.next_nonce += 1;
             self.add_gas(nonce, id, fees, now);
             self.gas.get_mut(&nonce).expect("the new entry").call = call;
+            let gas = self.fees.bounds.expect("fee bounds").gas;
+            let gas_limit = match &order.step {
+                Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => gas.placeholder,
+                Step::ToEth(ToEthStep::Claim { .. }) => gas.claim,
+                Step::ToLtc(ToLtcStep::BeamOut { .. }) => gas.beam_out_base.saturating_add(
+                    gas.beam_out_per_input
+                        .saturating_mul(order.deposits.len() as u64),
+                ),
+                Step::ToEth(ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. })
+                | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => 0,
+            };
+            let cost = gas::authorized(
+                gas_limit,
+                &[canister_fees(&fees)],
+                order.inputs.litoshis_per_eth,
+            );
             self.set_step(id, step);
+            let stored = &mut self.orders.get_mut(&id).expect("an order").order;
+            stored.authorized.eth_litoshis = stored.authorized.eth_litoshis.saturating_add(cost);
             signs.record(now);
-            self.set_budget(id, signs);
+            self.set_eth_budget(id, signs);
             return Ok(SignedEth {
                 raw: format!("tx {nonce}.0").into_bytes(),
                 nonce,
@@ -1198,7 +1293,7 @@ impl World {
                 signed_at: now,
             });
             signs.record(now);
-            self.set_budget(id, signs);
+            self.set_eth_budget(id, signs);
             return Ok(SignedEth { raw, nonce });
         }
         let raw = entry
@@ -1254,26 +1349,87 @@ impl World {
         let clears =
             |world: &Self, nonce: u64| nonce < confirmed && world.proves_gas_wallet(proofs);
         let next = match order.step.clone() {
-            Step::ToEth(ToEthStep::Placeholder {
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
                 salt,
-                tx_id,
                 nonce: Some(nonce),
+                proven_at: None,
+                variants,
+                lock,
+                placeholder_signs,
             }) => {
-                let placeholder = EthUtxoRef { tx_id, index: 0 };
                 if self.proves(proofs, &slots::head_slots(&placeholder))
-                    && self.eth_landed.contains(&tx_id)
+                    && self.eth_landed.contains(&placeholder.tx_id)
                 {
-                    self.set_budget(id, budget::SignBudget::default());
+                    if let Some(done) = lock {
+                        Step::ToEth(ToEthStep::Claim {
+                            placeholder,
+                            proven_at: proofs.block_number,
+                            lock: done,
+                            proof: None,
+                            nonce: None,
+                        })
+                    } else {
+                        Step::ToEth(ToEthStep::Lock {
+                            placeholder,
+                            salt,
+                            nonce: None,
+                            proven_at: Some(proofs.block_number),
+                            variants,
+                            lock: None,
+                            placeholder_signs,
+                        })
+                    }
+                } else if clears(self, nonce) {
                     Step::ToEth(ToEthStep::Lock {
                         placeholder,
-                        proven_at: proofs.block_number,
-                        variants: Vec::new(),
+                        salt,
+                        nonce: None,
+                        proven_at: None,
+                        variants,
+                        lock,
+                        placeholder_signs,
+                    })
+                } else {
+                    return Err(BridgeError::Waiting("no effect yet".to_string()));
+                }
+            }
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce: Some(nonce),
+                proven_at: None,
+                variants,
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            }) => {
+                if self.proves(proofs, &slots::head_slots(&placeholder))
+                    && self.eth_landed.contains(&placeholder.tx_id)
+                {
+                    Step::ToEth(ToEthStep::Recover {
+                        placeholder,
+                        salt,
+                        nonce: None,
+                        proven_at: Some(proofs.block_number),
+                        variants,
+                        placeholder_signs,
+                        survivors,
+                        sweeps,
+                        sweep_inputs,
                     })
                 } else if clears(self, nonce) {
-                    Step::ToEth(ToEthStep::Placeholder {
+                    Step::ToEth(ToEthStep::Recover {
+                        placeholder,
                         salt,
-                        tx_id,
                         nonce: None,
+                        proven_at: None,
+                        variants,
+                        placeholder_signs,
+                        survivors,
+                        sweeps,
+                        sweep_inputs,
                     })
                 } else {
                     return Err(BridgeError::Waiting("no effect yet".to_string()));
@@ -1426,6 +1582,46 @@ impl World {
                     self.violation(format!("variant of order {id} does not raise the rate"))
                 );
             }
+            if !unlock {
+                let bounds = self.fees.bounds.expect("fee bounds");
+                let unpaid = matches!(
+                    &order.step,
+                    Step::ToEth(
+                        ToEthStep::Lock {
+                            proven_at: None,
+                            ..
+                        } | ToEthStep::Recover {
+                            proven_at: None,
+                            ..
+                        }
+                    )
+                );
+                let claim = rules::eth_cost_litoshis(
+                    bounds.gas.claim,
+                    order.inputs.eth_max_fee_per_gas,
+                    order.inputs.litoshis_per_eth,
+                );
+                let placeholder = if unpaid {
+                    rules::eth_cost_litoshis(
+                        bounds.gas.placeholder,
+                        order.inputs.eth_max_fee_per_gas,
+                        order.inputs.litoshis_per_eth,
+                    )
+                } else {
+                    0
+                };
+                let remaining = order
+                    .fee
+                    .saturating_sub(order.authorized.eth_litoshis)
+                    .saturating_sub(claim)
+                    .saturating_sub(placeholder);
+                if built.miner_fee.saturating_add(rules::BEAM_DUST) > remaining {
+                    return Err(self.violation(format!(
+                        "lock miner fee {} exceeds the remaining fee",
+                        built.miner_fee
+                    )));
+                }
+            }
             let created: BTreeSet<[u8; 32]> = scroll_txs.iter().map(|raw| txid_of(raw)).collect();
             if built
                 .scrolls
@@ -1470,10 +1666,7 @@ impl World {
                 .get_or_insert(tx)
                 .clone(),
             Step::ToEth(
-                ToEthStep::Placeholder { .. }
-                | ToEthStep::Claim { .. }
-                | ToEthStep::Delivered { .. }
-                | ToEthStep::Abandoned { .. },
+                ToEthStep::Claim { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
             )
             | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => {
                 unreachable!("checked above")
@@ -1500,25 +1693,74 @@ impl World {
         let is_variant =
             |variants: &[LtcSigned]| variants.iter().any(|variant| variant.txid == txid);
         let (next, treasury_vout) = match order.step {
-            Step::ToEth(
-                ToEthStep::Lock {
-                    placeholder,
-                    proven_at,
-                    variants,
-                }
-                | ToEthStep::Recover {
-                    placeholder,
-                    proven_at,
-                    variants,
-                    ..
-                },
-            ) if is_variant(&variants) => (
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                proven_at: Some(proven_at),
+                variants,
+                lock: None,
+                ..
+            }) if is_variant(&variants) => (
                 Step::ToEth(ToEthStep::Claim {
                     placeholder,
                     proven_at,
                     lock,
                     proof: None,
                     nonce: None,
+                }),
+                2,
+            ),
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                proven_at: Some(proven_at),
+                variants,
+                ..
+            }) if is_variant(&variants) => (
+                Step::ToEth(ToEthStep::Claim {
+                    placeholder,
+                    proven_at,
+                    lock,
+                    proof: None,
+                    nonce: None,
+                }),
+                2,
+            ),
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                placeholder_signs,
+                ..
+            }) if is_variant(&variants) => (
+                Step::ToEth(ToEthStep::Lock {
+                    placeholder,
+                    salt,
+                    nonce,
+                    proven_at: None,
+                    variants,
+                    lock: Some(lock),
+                    placeholder_signs,
+                }),
+                2,
+            ),
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                lock: None,
+                placeholder_signs,
+            }) if is_variant(&variants) => (
+                Step::ToEth(ToEthStep::Lock {
+                    placeholder,
+                    salt,
+                    nonce,
+                    proven_at: None,
+                    variants,
+                    lock: Some(lock),
+                    placeholder_signs,
                 }),
                 2,
             ),
@@ -1638,20 +1880,54 @@ impl World {
             scroll_inputs: Vec::new(),
             signed_at: self.now,
         };
-        let (placeholder, proven_at, variants, mut sweeps, mut sweep_inputs) = match order.step {
+        let (
+            placeholder,
+            salt,
+            nonce,
+            proven_at,
+            variants,
+            placeholder_signs,
+            mut sweeps,
+            mut sweep_inputs,
+        ) = match order.step {
             Step::ToEth(ToEthStep::Lock {
                 placeholder,
+                salt,
+                nonce,
                 proven_at,
                 variants,
-            }) => (placeholder, proven_at, variants, Vec::new(), Vec::new()),
+                lock: None,
+                placeholder_signs,
+            }) => (
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                placeholder_signs,
+                Vec::new(),
+                Vec::new(),
+            ),
             Step::ToEth(ToEthStep::Recover {
                 placeholder,
+                salt,
+                nonce,
                 proven_at,
                 variants,
+                placeholder_signs,
                 sweeps,
                 sweep_inputs,
                 ..
-            }) => (placeholder, proven_at, variants, sweeps, sweep_inputs),
+            }) => (
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                placeholder_signs,
+                sweeps,
+                sweep_inputs,
+            ),
             _ => unreachable!("checked above"),
         };
         sweeps.push(sweep);
@@ -1660,8 +1936,11 @@ impl World {
             id,
             Step::ToEth(ToEthStep::Recover {
                 placeholder,
+                salt,
+                nonce,
                 proven_at,
                 variants,
+                placeholder_signs,
                 survivors,
                 sweeps,
                 sweep_inputs,
@@ -1678,7 +1957,11 @@ impl World {
         let order = self.order(id)?;
         let txid = txid_of(&proof.tx);
         let Step::ToEth(ToEthStep::Recover {
-            sweeps, survivors, ..
+            sweeps,
+            survivors,
+            nonce,
+            proven_at,
+            ..
         }) = order.step
         else {
             return Err(BridgeError::WrongStep("not recovering".to_string()));
@@ -1705,7 +1988,13 @@ impl World {
             amount: value,
         });
         let _ = survivors;
-        self.set_step(id, Step::ToEth(ToEthStep::Abandoned { nonce: None }));
+        let abandoned_nonce = if proven_at.is_none() { nonce } else { None };
+        self.set_step(
+            id,
+            Step::ToEth(ToEthStep::Abandoned {
+                nonce: abandoned_nonce,
+            }),
+        );
         self.order(id)
     }
 }
@@ -1933,6 +2222,14 @@ impl Canister for Fake {
             }));
         }
         assert_eq!(canister, BRIDGE);
+        if method == "order"
+            && let Some(left) = &mut world.order_reads_left
+        {
+            if *left == 0 {
+                return Err(IcError::Transport("order read failed".to_string()));
+            }
+            *left -= 1;
+        }
         Ok(world.bridge(method, &arg))
     }
 }

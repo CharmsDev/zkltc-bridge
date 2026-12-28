@@ -14,7 +14,7 @@ use crate::{
     fees::{FeeBounds, FeeInputs, Posted},
     light::LightError,
     ltc,
-    model::{LtcOutPoint, OrderId, UtxoState, Withdrawal},
+    model::{LtcOutPoint, OrderId, Step, ToEthStep, UtxoState, Withdrawal},
     state,
 };
 
@@ -140,6 +140,17 @@ pub fn reset_sign_budget(host: &impl Host, id: OrderId) -> Result<(), Error> {
     let _guard = Guard::acquire(Lock::Order(id))?;
     let mut order = load_order(id)?;
     order.signs = Default::default();
+    if let Step::ToEth(
+        ToEthStep::Lock {
+            placeholder_signs, ..
+        }
+        | ToEthStep::Recover {
+            placeholder_signs, ..
+        },
+    ) = &mut order.step
+    {
+        *placeholder_signs = Default::default();
+    }
     state::put_order(id, order);
     controller_action(host, format!("reset_sign_budget {id}"));
     Ok(())

@@ -39,14 +39,28 @@ const ethUtxo = { tx_id: bytes(32), index: 0 };
 const outpoint = { txid: bytes(32), vout: 0 };
 
 const steps = {
-  placeholder: { ToEth: { Placeholder: { tx_id: bytes(32), salt: bytes(32), nonce: [] } } },
-  lock: { ToEth: { Lock: { proven_at: 0n, variants: [], placeholder: ethUtxo } } },
+  lock: {
+    ToEth: {
+      Lock: {
+        placeholder: ethUtxo,
+        salt: bytes(32),
+        nonce: [],
+        proven_at: [],
+        variants: [],
+        lock: [],
+        placeholder_signs: { last_signed_at: 0n, variants: 0 },
+      },
+    },
+  },
   recover: {
     ToEth: {
       Recover: {
-        proven_at: 0n,
-        variants: [],
         placeholder: ethUtxo,
+        salt: bytes(32),
+        nonce: [],
+        proven_at: [],
+        variants: [],
+        placeholder_signs: { last_signed_at: 0n, variants: 0 },
         survivors: [],
         sweeps: [],
         sweep_inputs: [],
@@ -65,7 +79,7 @@ const steps = {
   toLtcDelivered: { ToLtc: { Delivered: { unlock: ltcFinal } } },
 } satisfies Record<string, Step>;
 
-function orderView(id: bigint, route: Uint8Array, step: Step = steps.placeholder): OrderView {
+function orderView(id: bigint, route: Uint8Array, step: Step = steps.lock): OrderView {
   return {
     id,
     order: {
@@ -261,9 +275,9 @@ describe("watch", () => {
     assert.deepEqual(
       first.orders.map((order) => [order.id, order.stage.label]),
       [
-        [5n, "Preparing the Ethereum mint"],
+        [5n, "Locking your LTC on Litecoin"],
         [120n, "Delivered"],
-        [230n, "Preparing the Ethereum mint"],
+        [230n, "Locking your LTC on Litecoin"],
       ],
     );
     assert.deepEqual(first.orders[0], {
@@ -271,7 +285,7 @@ describe("watch", () => {
       gross: 100_000_000n,
       fee: 500_000n,
       net: 99_500_000n,
-      stage: { step: 1, of: 4, label: "Preparing the Ethereum mint" },
+      stage: { step: 2, of: 4, label: "Locking your LTC on Litecoin" },
     });
     assert.equal(first.held, 15_000_000n);
 
@@ -288,8 +302,8 @@ describe("watch", () => {
       [
         [5n, "Locking your LTC on Litecoin"],
         [120n, "Delivered"],
-        [230n, "Preparing the Ethereum mint"],
-        [250n, "Preparing the Ethereum mint"],
+        [230n, "Locking your LTC on Litecoin"],
+        [250n, "Locking your LTC on Litecoin"],
       ],
     );
     assert.equal(second.held, 0n);
@@ -319,7 +333,6 @@ describe("watch", () => {
 
   test("maps every step of both directions to its stage", async () => {
     const expected = [
-      [steps.placeholder, { step: 1, of: 4, label: "Preparing the Ethereum mint" }],
       [steps.lock, { step: 2, of: 4, label: "Locking your LTC on Litecoin" }],
       [steps.claim, { step: 3, of: 4, label: "Minting zkLTC on Ethereum" }],
       [steps.toEthDelivered, { step: 4, of: 4, label: "Delivered" }],

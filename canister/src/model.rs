@@ -202,7 +202,6 @@ pub enum Step {
 impl Step {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::ToEth(ToEthStep::Placeholder { .. }) => "Placeholder",
             Self::ToEth(ToEthStep::Lock { .. }) => "Lock",
             Self::ToEth(ToEthStep::Recover { .. }) => "Recover",
             Self::ToEth(ToEthStep::Claim { .. }) => "Claim",
@@ -217,24 +216,32 @@ impl Step {
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ToEthStep {
-    Placeholder {
-        salt: [u8; 32],
-        tx_id: [u8; 32],
-        nonce: Option<u64>,
-    },
+    /// Placeholder signing and Litecoin lock run together. `proven_at` is set once a finalized
+    /// block shows the placeholder. `lock` is set if that lock certifies first.
     Lock {
         placeholder: EthUtxoRef,
-        /// The finalized block that proved the placeholder.
-        proven_at: u64,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        /// The finalized block that proved the placeholder, once it exists.
+        proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
+        /// The certified lock, held until the placeholder is proved.
+        lock: Option<LtcFinal>,
+        /// Placeholder replacements use this budget. Lock variants use `Order::signs`.
+        placeholder_signs: SignBudget,
     },
     /// A signed lock cannot confirm because at least one of its deposits left the chain.
     /// `sweeps` spend `survivors` back to the deposit address. The order stays here until a
     /// lock variant or a sweep is certified final.
     Recover {
         placeholder: EthUtxoRef,
-        proven_at: u64,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        /// The finalized block that proved the placeholder, once it exists.
+        proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
+        /// Placeholder replacements use this budget while the placeholder is unproven.
+        placeholder_signs: SignBudget,
         survivors: Vec<LtcOutPoint>,
         sweeps: Vec<LtcSigned>,
         /// The surviving deposits each sweep spends, in the same order as `sweeps`.
@@ -257,6 +264,18 @@ pub enum ToEthStep {
     Abandoned { nonce: Option<u64> },
 }
 
+impl ToEthStep {
+    /// The placeholder this order beams to, once the order has opened.
+    pub fn placeholder(&self) -> Option<EthUtxoRef> {
+        match self {
+            Self::Lock { placeholder, .. }
+            | Self::Recover { placeholder, .. }
+            | Self::Claim { placeholder, .. } => Some(*placeholder),
+            Self::Delivered { .. } | Self::Abandoned { .. } => None,
+        }
+    }
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ToLtcStep {
     BeamOut {
@@ -273,6 +292,156 @@ pub enum ToLtcStep {
     Delivered {
         unlock: LtcFinal,
     },
+}
+
+/// V1 stored a sequential Placeholder step. Decode converts it to Lock so in-flight orders keep
+/// their salt, tx id, and nonce.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct OrderV1 {
+    route: RouteId,
+    deposits: Vec<DepositId>,
+    gross: u64,
+    fee: u64,
+    net: u64,
+    step: StepV1,
+    signs: SignBudget,
+    authorized: Authorized,
+    inputs: FeeInputs,
+    opened_at: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum StepV1 {
+    ToEth(ToEthStepV1),
+    ToLtc(ToLtcStep),
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum ToEthStepV1 {
+    Placeholder {
+        salt: [u8; 32],
+        tx_id: [u8; 32],
+        nonce: Option<u64>,
+    },
+    Lock {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+    },
+    Recover {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
+    },
+    Claim {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        lock: LtcFinal,
+        proof: Option<Vec<u8>>,
+        nonce: Option<u64>,
+    },
+    Delivered {
+        claim: EthUtxoRef,
+        spent_at: u64,
+    },
+    Abandoned {
+        nonce: Option<u64>,
+    },
+}
+
+impl From<OrderV1> for Order {
+    fn from(order: OrderV1) -> Self {
+        let (step, signs) = match order.step {
+            StepV1::ToEth(ToEthStepV1::Placeholder { salt, tx_id, nonce }) => (
+                Step::ToEth(ToEthStep::Lock {
+                    placeholder: EthUtxoRef { tx_id, index: 0 },
+                    salt,
+                    nonce,
+                    proven_at: None,
+                    variants: vec![],
+                    lock: None,
+                    placeholder_signs: order.signs,
+                }),
+                SignBudget::default(),
+            ),
+            StepV1::ToEth(ToEthStepV1::Lock {
+                placeholder,
+                proven_at,
+                variants,
+            }) => (
+                Step::ToEth(ToEthStep::Lock {
+                    placeholder,
+                    salt: [0; 32],
+                    nonce: None,
+                    proven_at: Some(proven_at),
+                    variants,
+                    lock: None,
+                    placeholder_signs: SignBudget::default(),
+                }),
+                order.signs,
+            ),
+            StepV1::ToEth(ToEthStepV1::Recover {
+                placeholder,
+                proven_at,
+                variants,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            }) => (
+                Step::ToEth(ToEthStep::Recover {
+                    placeholder,
+                    salt: [0; 32],
+                    nonce: None,
+                    proven_at: Some(proven_at),
+                    variants,
+                    placeholder_signs: SignBudget::default(),
+                    survivors,
+                    sweeps,
+                    sweep_inputs,
+                }),
+                order.signs,
+            ),
+            StepV1::ToEth(ToEthStepV1::Claim {
+                placeholder,
+                proven_at,
+                lock,
+                proof,
+                nonce,
+            }) => (
+                Step::ToEth(ToEthStep::Claim {
+                    placeholder,
+                    proven_at,
+                    lock,
+                    proof,
+                    nonce,
+                }),
+                order.signs,
+            ),
+            StepV1::ToEth(ToEthStepV1::Delivered { claim, spent_at }) => (
+                Step::ToEth(ToEthStep::Delivered { claim, spent_at }),
+                order.signs,
+            ),
+            StepV1::ToEth(ToEthStepV1::Abandoned { nonce }) => {
+                (Step::ToEth(ToEthStep::Abandoned { nonce }), order.signs)
+            }
+            StepV1::ToLtc(step) => (Step::ToLtc(step), order.signs),
+        };
+        Self {
+            route: order.route,
+            deposits: order.deposits,
+            gross: order.gross,
+            fee: order.fee,
+            net: order.net,
+            step,
+            signs,
+            authorized: order.authorized,
+            inputs: order.inputs,
+            opened_at: order.opened_at,
+        }
+    }
 }
 
 /// One signed variant of a Litecoin transaction. `raw` is `None` until every input in `inputs`
@@ -475,7 +644,7 @@ macro_rules! versioned {
 versioned!(
     Route => StoredRoute { V2 from V1(RouteV1) },
     Deposit => StoredDeposit { V1 },
-    Order => StoredOrder { V1 },
+    Order => StoredOrder { V2 from V1(OrderV1) },
     LtcUtxo => StoredLtcUtxo { V1 },
     EthTxRef => StoredEthTxRef { V1 },
     FeeState => StoredFeeState { V1 },
@@ -722,27 +891,41 @@ pub(crate) mod samples {
         };
         vec![
             (
-                "placeholder",
-                to_eth(ToEthStep::Placeholder {
-                    salt: [0x42; 32],
-                    tx_id: [0x41; 32],
-                    nonce: Some(3),
-                }),
-            ),
-            (
                 "lock",
                 to_eth(ToEthStep::Lock {
                     placeholder: placeholder(),
-                    proven_at: 21_000_000,
+                    salt: [0x42; 32],
+                    nonce: Some(3),
+                    proven_at: None,
+                    variants: vec![],
+                    lock: None,
+                    placeholder_signs: SignBudget {
+                        variants: 1,
+                        last_signed_at: 1_800_000_100,
+                    },
+                }),
+            ),
+            (
+                "lock_proved",
+                to_eth(ToEthStep::Lock {
+                    placeholder: placeholder(),
+                    salt: [0x42; 32],
+                    nonce: None,
+                    proven_at: Some(21_000_000),
                     variants: vec![ltc_signed()],
+                    lock: None,
+                    placeholder_signs: SignBudget::default(),
                 }),
             ),
             (
                 "recover",
                 to_eth(ToEthStep::Recover {
                     placeholder: placeholder(),
-                    proven_at: 21_000_000,
+                    salt: [0x42; 32],
+                    nonce: None,
+                    proven_at: Some(21_000_000),
                     variants: vec![ltc_signed()],
+                    placeholder_signs: SignBudget::default(),
                     survivors: vec![LtcOutPoint {
                         txid: [0x12; 32],
                         vout: 0,
@@ -918,12 +1101,111 @@ mod tests {
         assert_eq!(T::from_bytes(Cow::Owned(value.clone().into_bytes())), value);
     }
 
+    fn v1_order(step: StepV1, signs: SignBudget) -> OrderV1 {
+        OrderV1 {
+            route: RouteId([0x11; 32]),
+            deposits: vec![DepositId::Ltc(LtcOutPoint {
+                txid: [0x12; 32],
+                vout: 0,
+            })],
+            gross: 100_000_000,
+            fee: 3_000_000,
+            net: 97_000_000,
+            step,
+            signs,
+            authorized: Authorized {
+                ltc_miner: 2_500,
+                dust: 5_880,
+                eth_litoshis: 400_000,
+            },
+            inputs: inputs(),
+            opened_at: 1_800_000_000,
+        }
+    }
+
     #[test]
     fn reads_v1_records() {
         check_fixture("route_v1", route());
         check_fixture("deposit_v1", deposit());
+        let signs = SignBudget {
+            variants: 1,
+            last_signed_at: 1_800_000_100,
+        };
+        check_fixture(
+            "order_v1_placeholder",
+            Order::from(v1_order(
+                StepV1::ToEth(ToEthStepV1::Placeholder {
+                    salt: [0x42; 32],
+                    tx_id: [0x41; 32],
+                    nonce: Some(3),
+                }),
+                signs,
+            )),
+        );
+        check_fixture(
+            "order_v1_lock",
+            Order::from(v1_order(
+                StepV1::ToEth(ToEthStepV1::Lock {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    variants: vec![ltc_signed()],
+                }),
+                signs,
+            )),
+        );
+        check_fixture(
+            "order_v1_recover",
+            Order::from(v1_order(
+                StepV1::ToEth(ToEthStepV1::Recover {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    variants: vec![ltc_signed()],
+                    survivors: vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }],
+                    sweeps: vec![ltc_signed()],
+                    sweep_inputs: vec![vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }]],
+                }),
+                signs,
+            )),
+        );
+        check_fixture(
+            "order_v1_claim",
+            Order::from(v1_order(
+                StepV1::ToEth(ToEthStepV1::Claim {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    lock: ltc_final(),
+                    proof: Some(vec![0x43; 8]),
+                    nonce: Some(4),
+                }),
+                signs,
+            )),
+        );
+        check_fixture(
+            "order_v1_delivered_eth",
+            Order::from(v1_order(
+                StepV1::ToEth(ToEthStepV1::Delivered {
+                    claim: EthUtxoRef {
+                        tx_id: [0x44; 32],
+                        index: 0,
+                    },
+                    spent_at: 21_000_100,
+                }),
+                signs,
+            )),
+        );
         for (name, order) in orders() {
-            check_fixture(&format!("order_v1_{name}"), order);
+            if name.starts_with("beam_")
+                || name.starts_with("unlock")
+                || name.starts_with("delivered_ltc")
+            {
+                check_fixture(&format!("order_v1_{name}"), order);
+            }
         }
         check_fixture("ltc_utxo_v1", ltc_utxo());
         check_fixture("eth_tx_ref_v1", eth_tx_ref());
@@ -943,6 +1225,9 @@ mod tests {
     fn reads_v2_records() {
         check_fixture("route_v2", route());
         check_fixture("controls_v2", controls());
+        for (name, order) in orders() {
+            check_fixture(&format!("order_v2_{name}"), order);
+        }
     }
 
     #[test]

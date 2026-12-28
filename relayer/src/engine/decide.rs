@@ -4,7 +4,9 @@
 use std::fmt;
 
 use crate::{
-    bridge::types::{EthFees, EthTxRef, EthUtxoRef, LtcSigned, Order, Step, ToEthStep, ToLtcStep},
+    bridge::types::{
+        EthFees, EthTxRef, EthUtxoRef, LtcSigned, Order, SignBudget, Step, ToEthStep, ToLtcStep,
+    },
     finality,
     litecoin::display_hex,
 };
@@ -94,29 +96,85 @@ pub enum Wait {
     Recovery,
 }
 
+#[cfg(test)]
 pub fn decide(order: &Order, facts: &Facts) -> Plan {
+    plans(order, facts)
+        .into_iter()
+        .next()
+        .unwrap_or(Plan::Wait(Wait::Delivered))
+}
+
+/// Every action a tick takes for `order`. A Lock order drives the placeholder and the Litecoin
+/// lock together until the placeholder is proved.
+pub fn plans(order: &Order, facts: &Facts) -> Vec<Plan> {
     match &order.step {
         Step::ToEth(step) => match step {
-            ToEthStep::Placeholder { tx_id, nonce, .. } => eth_step(
-                order,
-                *nonce,
-                facts,
-                Plan::SignEth,
-                Plan::ProveEth {
-                    utxo: EthUtxoRef {
-                        tx_id: *tx_id,
-                        index: 0,
-                    },
-                },
-            ),
-            ToEthStep::Lock { variants, .. } => ltc_step(order, variants, facts),
-            ToEthStep::Recover {
-                variants, sweeps, ..
+            ToEthStep::Lock {
+                placeholder,
+                nonce,
+                proven_at,
+                variants,
+                lock,
+                placeholder_signs,
+                ..
             } => {
-                if sweeps.iter().any(|sweep| sweep.raw.is_some()) {
-                    Plan::Wait(Wait::Recovery)
+                let mut out = Vec::new();
+                if proven_at.is_none() {
+                    out.push(eth_step(
+                        *nonce,
+                        facts,
+                        placeholder_signs,
+                        Plan::SignEth,
+                        Plan::ProveEth { utxo: *placeholder },
+                    ));
+                }
+                if lock.is_none() {
+                    out.push(ltc_step(order, variants, facts));
+                } else if proven_at.is_some() {
+                    out.push(Plan::Wait(Wait::Delivered));
+                }
+                let live: Vec<Plan> = out
+                    .into_iter()
+                    .filter(|plan| *plan != Plan::Wait(Wait::Delivered))
+                    .collect();
+                if live.is_empty() {
+                    vec![Plan::Wait(Wait::Delivered)]
                 } else {
-                    ltc_step(order, variants, facts)
+                    live
+                }
+            }
+            ToEthStep::Recover {
+                placeholder,
+                nonce,
+                proven_at,
+                variants,
+                sweeps,
+                placeholder_signs,
+                ..
+            } => {
+                let mut out = Vec::new();
+                if proven_at.is_none() {
+                    out.push(eth_step(
+                        *nonce,
+                        facts,
+                        placeholder_signs,
+                        Plan::SignEth,
+                        Plan::ProveEth { utxo: *placeholder },
+                    ));
+                }
+                if sweeps.iter().any(|sweep| sweep.raw.is_some()) {
+                    out.push(Plan::Wait(Wait::Recovery));
+                } else {
+                    out.push(ltc_step(order, variants, facts));
+                }
+                let live: Vec<Plan> = out
+                    .into_iter()
+                    .filter(|plan| *plan != Plan::Wait(Wait::Delivered))
+                    .collect();
+                if live.is_empty() {
+                    vec![Plan::Wait(Wait::Recovery)]
+                } else {
+                    live
                 }
             }
             ToEthStep::Claim {
@@ -130,16 +188,16 @@ pub fn decide(order: &Order, facts: &Facts) -> Plan {
                 } else {
                     Plan::SignEth
                 };
-                eth_step(
-                    order,
+                vec![eth_step(
                     *nonce,
                     facts,
+                    &order.signs,
                     sign,
                     Plan::ProveEth { utxo: *placeholder },
-                )
+                )]
             }
-            ToEthStep::Delivered { .. } => Plan::Wait(Wait::Delivered),
-            ToEthStep::Abandoned { nonce } => match nonce {
+            ToEthStep::Delivered { .. } => vec![Plan::Wait(Wait::Delivered)],
+            ToEthStep::Abandoned { nonce } => vec![match nonce {
                 Some(nonce) if *nonce < facts.confirmed_nonce => Plan::ProveEth {
                     utxo: EthUtxoRef {
                         tx_id: order.route.0,
@@ -148,29 +206,35 @@ pub fn decide(order: &Order, facts: &Facts) -> Plan {
                 },
                 Some(nonce) => Plan::Wait(Wait::Mined { nonce: *nonce }),
                 None => Plan::Wait(Wait::Delivered),
-            },
+            }],
         },
         Step::ToLtc(step) => match step {
-            ToLtcStep::BeamOut { tx_id, nonce, .. } => eth_step(
-                order,
+            ToLtcStep::BeamOut { tx_id, nonce, .. } => vec![eth_step(
                 *nonce,
                 facts,
+                &order.signs,
                 Plan::SignEth,
                 Plan::CertifyBeamOut { tx_id: *tx_id },
-            ),
-            ToLtcStep::Unlock { variants, .. } => ltc_step(order, variants, facts),
-            ToLtcStep::Delivered { .. } => Plan::Wait(Wait::Delivered),
+            )],
+            ToLtcStep::Unlock { variants, .. } => vec![ltc_step(order, variants, facts)],
+            ToLtcStep::Delivered { .. } => vec![Plan::Wait(Wait::Delivered)],
         },
     }
 }
 
 /// An Ethereum step: sign while it holds no nonce, prove once its nonce confirmed, and otherwise
 /// leave it to the gas loop.
-fn eth_step(order: &Order, nonce: Option<u64>, facts: &Facts, sign: Plan, prove: Plan) -> Plan {
+fn eth_step(
+    nonce: Option<u64>,
+    facts: &Facts,
+    signs: &SignBudget,
+    sign: Plan,
+    prove: Plan,
+) -> Plan {
     match nonce {
         Some(nonce) if nonce < facts.confirmed_nonce => prove,
         Some(nonce) => Plan::Wait(Wait::Mined { nonce }),
-        None => match rules::sign_due(&order.signs, facts.now) {
+        None => match rules::sign_due(signs, facts.now) {
             Err(wait) => Plan::Wait(Wait::SignBudget(wait)),
             Ok(()) if !facts.free_nonce => Plan::Wait(Wait::Nonce),
             Ok(()) => sign,
@@ -417,10 +481,14 @@ mod tests {
     };
 
     fn placeholder(nonce: Option<u64>) -> Step {
-        Step::ToEth(ToEthStep::Placeholder {
+        Step::ToEth(ToEthStep::Lock {
+            placeholder: PLACEHOLDER,
             salt: [0; 32],
-            tx_id: TX_ID,
             nonce,
+            proven_at: None,
+            variants: vec![],
+            lock: None,
+            placeholder_signs: FRESH,
         })
     }
 
@@ -453,8 +521,12 @@ mod tests {
     fn lock(variants: Vec<LtcSigned>) -> Step {
         Step::ToEth(ToEthStep::Lock {
             placeholder: PLACEHOLDER,
-            proven_at: 0,
+            salt: [0; 32],
+            nonce: None,
+            proven_at: Some(0),
             variants,
+            lock: None,
+            placeholder_signs: SignBudget::default(),
         })
     }
 
@@ -539,6 +611,10 @@ mod tests {
         for (name, step, plan) in cases {
             assert_eq!(decide(&order(step, FRESH), &facts(&[])), plan, "{name}");
         }
+        assert_eq!(
+            plans(&order(placeholder(None), FRESH), &facts(&[])),
+            vec![Plan::SignEth, Plan::NewVariant]
+        );
     }
 
     #[test]
@@ -560,7 +636,17 @@ mod tests {
             beam_out(None),
         ];
         for step in steps {
-            let at = |signs| decide(&order(step.clone(), signs), &facts(&[]));
+            let with_budget = |signs| {
+                let mut order = order(step.clone(), signs);
+                if let Step::ToEth(ToEthStep::Lock {
+                    placeholder_signs, ..
+                }) = &mut order.step
+                {
+                    *placeholder_signs = signs;
+                }
+                order
+            };
+            let at = |signs| decide(&with_budget(signs), &facts(&[]));
             assert_ne!(at(DUE), Plan::Wait(Wait::Nonce), "{step:?}");
             assert_eq!(
                 at(TOO_SOON),
@@ -577,7 +663,7 @@ mod tests {
                 ..facts(&[])
             };
             assert_eq!(
-                decide(&order(step.clone(), DUE), &busy),
+                decide(&with_budget(DUE), &busy),
                 Plan::Wait(Wait::Nonce),
                 "{step:?}"
             );

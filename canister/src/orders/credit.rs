@@ -385,10 +385,14 @@ fn open_next(
             let salt = salt(id);
             let anchor = eth::placeholder_anchor(gas_wallet, &salt);
             let tx_id = eth::placeholder_spell(gas_wallet).tx_id(chain_id, proxy, Some(anchor));
-            Step::ToEth(ToEthStep::Placeholder {
+            Step::ToEth(ToEthStep::Lock {
+                placeholder: eth::EthUtxoRef { tx_id, index: 0 },
                 salt,
-                tx_id,
                 nonce: None,
+                proven_at: None,
+                variants: vec![],
+                lock: None,
+                placeholder_signs: Default::default(),
             })
         }
         Direction::ToLtc => {
@@ -499,12 +503,14 @@ pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Erro
         guards.push(Guard::acquire(Lock::Order(*order))?);
         let live = state::order(*order).ok_or_else(|| Error::NotFound(format!("order {order}")))?;
         match &live.step {
-            Step::ToEth(ToEthStep::Placeholder { .. }) => {}
-            Step::ToEth(ToEthStep::Lock { variants, .. })
-                if variants
-                    .iter()
-                    .all(|variant| !super::lock_variant_signed(variant)) => {}
-            Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => {
+            Step::ToEth(ToEthStep::Lock {
+                variants,
+                lock: None,
+                ..
+            }) if variants
+                .iter()
+                .all(|variant| !super::lock_variant_signed(variant)) => {}
+            Step::ToEth(ToEthStep::Lock { lock: None, .. } | ToEthStep::Recover { .. }) => {
                 return Err(Error::Waiting(format!(
                     "order {order} still has a signed lock"
                 )));
@@ -547,13 +553,16 @@ fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Resul
         return Ok(());
     }
     let nonce = match &order.step {
-        Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => *nonce,
-        Step::ToEth(ToEthStep::Lock { variants, .. })
-            if variants
-                .iter()
-                .all(|variant| !super::lock_variant_signed(variant)) =>
+        Step::ToEth(ToEthStep::Lock {
+            nonce,
+            variants,
+            lock: None,
+            ..
+        }) if variants
+            .iter()
+            .all(|variant| !super::lock_variant_signed(variant)) =>
         {
-            None
+            *nonce
         }
         _ => {
             return Err(Error::Rejected(format!("order {id} has a certified lock")));

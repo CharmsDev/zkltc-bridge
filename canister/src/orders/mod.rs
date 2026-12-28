@@ -50,7 +50,7 @@ use crate::{
     ltc::{self, SpellPins, ZkltcApps},
     model::{
         Authorized, Destination, FeeState, ImplementationProof, LtcOutPoint, Order, OrderId,
-        PublicKey, RootKey, Route, RouteId,
+        PublicKey, RootKey, Route, RouteId, Step, ToEthStep,
     },
     state,
 };
@@ -270,6 +270,50 @@ fn claim_cost(order: &Order, claim_gas: u64) -> u64 {
         order.inputs.eth_max_fee_per_gas,
         order.inputs.litoshis_per_eth,
     )
+}
+
+/// What the order's fee priced for its placeholder's gas.
+fn placeholder_cost(order: &Order, placeholder_gas: u64) -> u64 {
+    fees::eth_cost_litoshis(
+        placeholder_gas,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    )
+}
+
+/// Whether the placeholder is still unproven, so a later attempt may still need gas.
+pub fn placeholder_unproven(order: &Order) -> bool {
+    matches!(
+        &order.step,
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                ..
+            } | ToEthStep::Recover {
+                proven_at: None,
+                ..
+            }
+        )
+    )
+}
+
+/// Gas a lock still has to leave for the placeholder and the claim. An unproven placeholder
+/// still needs a retry after a live nonce cancels or reverts, even when that attempt already
+/// charged.
+pub fn lock_eth_reserve(order: &Order, placeholder_gas: u64, claim_gas: u64) -> u64 {
+    let placeholder = if placeholder_unproven(order) {
+        placeholder_cost(order, placeholder_gas)
+    } else {
+        0
+    };
+    placeholder.saturating_add(claim_cost(order, claim_gas))
+}
+
+/// Lock miner fee and dust the placeholder still has to leave unspent.
+fn remaining_lock_cost(order: &Order) -> u64 {
+    lock_cost(order)
+        .saturating_sub(order.authorized.ltc_miner)
+        .saturating_sub(order.authorized.dust)
 }
 
 /// What the order's fee priced for its unlock's miner fee.

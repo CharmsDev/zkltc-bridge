@@ -8,6 +8,7 @@ use charms_client::scrolls::SCROLLS_WITNESS_WEIGHT_UNITS;
 use crate::{
     bridge::types::{
         EthFees, EthTxRef, FeeBounds, FeeInputs, LtcOutPoint, LtcSigned, Order, Posted, SignBudget,
+        Step, ToEthStep,
     },
     prover::build::dust_limit,
 };
@@ -226,6 +227,22 @@ fn raises_rate(prev: &LtcSigned, miner_fee: u64, vsize: u64) -> bool {
         > u128::from(prev.miner_fee) * u128::from(vsize)
 }
 
+/// Whether the placeholder is still unproven, so a later attempt may still need gas.
+fn placeholder_unproven(order: &Order) -> bool {
+    matches!(
+        &order.step,
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                ..
+            } | ToEthStep::Recover {
+                proven_at: None,
+                ..
+            }
+        )
+    )
+}
+
 /// The miner fee of the order's next lock: the most `check_lock` accepts at `feerate_kvb`, within
 /// the fee left after the Ethereum gas, the claim, and the beam dust, and leaving a treasury
 /// output above dust. `None` when that fee does not raise the rate over the last variant.
@@ -235,16 +252,27 @@ pub fn lock_miner_fee(
     treasury_script: &[u8],
     feerate_kvb: u64,
     claim_gas: u64,
+    placeholder_gas: u64,
 ) -> Option<u64> {
     let claim = eth_cost_litoshis(
         claim_gas,
         order.inputs.eth_max_fee_per_gas,
         order.inputs.litoshis_per_eth,
     );
+    let placeholder = if placeholder_unproven(order) {
+        eth_cost_litoshis(
+            placeholder_gas,
+            order.inputs.eth_max_fee_per_gas,
+            order.inputs.litoshis_per_eth,
+        )
+    } else {
+        0
+    };
     let budget = order
         .fee
         .saturating_sub(order.authorized.eth_litoshis)
         .saturating_sub(claim)
+        .saturating_sub(placeholder)
         .saturating_sub(BEAM_DUST);
     let rest_floor = order
         .fee
@@ -721,7 +749,11 @@ mod tests {
                     tx_id: [7; 32],
                     index: 0,
                 },
-                proven_at: 0,
+                salt: [0; 32],
+                nonce: None,
+                proven_at: Some(0),
+                lock: None,
+                placeholder_signs: SignBudget::default(),
                 variants: vec![],
             }),
             signs: SignBudget::default(),
@@ -787,7 +819,7 @@ mod tests {
         ];
         for (name, feerate, variants, fee) in cases {
             assert_eq!(
-                lock_miner_fee(&order, &variants, &treasury_script(), feerate, claim_gas),
+                lock_miner_fee(&order, &variants, &treasury_script(), feerate, claim_gas, 0,),
                 fee,
                 "{name}"
             );
@@ -795,9 +827,51 @@ mod tests {
     }
 
     #[test]
+    fn lock_miner_fee_reserves_placeholder_retry_gas() {
+        let mut order = lock_order(800_000, 100_000, 2);
+        match &mut order.step {
+            Step::ToEth(ToEthStep::Lock {
+                nonce, proven_at, ..
+            }) => {
+                *nonce = None;
+                *proven_at = None;
+            }
+            other => panic!("lock order is at {other:?}"),
+        }
+        let claim_gas = 340_000;
+        let placeholder_gas = 200_000;
+        assert_eq!(
+            lock_miner_fee(
+                &order,
+                &[],
+                &treasury_script(),
+                10_000_000,
+                claim_gas,
+                placeholder_gas,
+            ),
+            Some(800_000 - 100_000 - 340_000 - 200_000 - BEAM_DUST)
+        );
+        match &mut order.step {
+            Step::ToEth(ToEthStep::Lock { nonce, .. }) => *nonce = Some(0),
+            other => panic!("lock order is at {other:?}"),
+        }
+        assert_eq!(
+            lock_miner_fee(
+                &order,
+                &[],
+                &treasury_script(),
+                10_000_000,
+                claim_gas,
+                placeholder_gas,
+            ),
+            Some(800_000 - 100_000 - 340_000 - 200_000 - BEAM_DUST)
+        );
+    }
+
+    #[test]
     fn lock_miner_fee_leaves_a_treasury_rest_above_dust() {
         let order = lock_order(10_000, 0, 1);
-        let fee = lock_miner_fee(&order, &[], &treasury_script(), 1_000_000, 0).unwrap();
+        let fee = lock_miner_fee(&order, &[], &treasury_script(), 1_000_000, 0, 0).unwrap();
         assert_eq!(fee, 10_000 - BEAM_DUST - 2_940);
         assert_eq!(
             lock_miner_fee(
@@ -805,7 +879,8 @@ mod tests {
                 &[],
                 &treasury_script(),
                 1_000_000,
-                0
+                0,
+                0,
             ),
             None
         );

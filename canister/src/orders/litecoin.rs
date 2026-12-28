@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, consensus, hashes::Hash};
 
 use super::{
-    Error, Guard, Host, Lock, MAX_SCROLL_INPUTS, Wallet, apps, audit, charge, claim_cost,
-    current_inputs, deposit_path, load_order, load_route, pins, rejected,
+    Error, Guard, Host, Lock, MAX_SCROLL_INPUTS, Wallet, apps, audit, charge, current_inputs,
+    deposit_path, load_order, load_route, lock_eth_reserve, pins, rejected,
     require_fresh_implementation, require_relayer, sign_batches, step_advanced, token,
     treasury_script, waiting, wallet_key, wrong_step,
 };
@@ -31,13 +31,16 @@ pub fn lock_rules(
     deposits: &[(LtcOutPoint, u64)],
     treasury_key: &PublicKey,
     feerate_kvb: u64,
-    claim_gas: u64,
+    eth_reserve: u64,
     apps: ZkltcApps,
 ) -> Result<LockRules, Error> {
     let placeholder = match &order.step {
-        Step::ToEth(
-            ToEthStep::Lock { placeholder, .. } | ToEthStep::Recover { placeholder, .. },
-        ) => placeholder,
+        Step::ToEth(ToEthStep::Lock {
+            placeholder,
+            lock: None,
+            ..
+        })
+        | Step::ToEth(ToEthStep::Recover { placeholder, .. }) => placeholder,
         _ => return Err(wrong_step(order)),
     };
     let DepositAddress::Litecoin(script) = &route.deposit else {
@@ -63,7 +66,7 @@ pub fn lock_rules(
         fee_remaining: order
             .fee
             .saturating_sub(order.authorized.eth_litoshis)
-            .saturating_sub(claim_cost(order, claim_gas)),
+            .saturating_sub(eth_reserve),
         feerate_kvb,
         placeholder: placeholder.utxo_id(),
         apps,
@@ -256,9 +259,12 @@ pub async fn sign_lock(
     let mut order = load_order(id)?;
     let route = load_route(&order.route)?;
     let recorded = match &order.step {
-        Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. }) => {
-            variants.clone()
-        }
+        Step::ToEth(ToEthStep::Lock {
+            variants,
+            lock: None,
+            ..
+        })
+        | Step::ToEth(ToEthStep::Recover { variants, .. }) => variants.clone(),
         _ => return Err(wrong_step(&order)),
     };
     require_fresh_implementation(host.now())?;
@@ -271,14 +277,16 @@ pub async fn sign_lock(
             let now = host.now();
             let fee_state = state::fee_state();
             let feerate = current_inputs(&fee_state, now)?.ltc_feerate_kvb;
-            let claim_gas = fee_state.bounds.map_or(0, |bounds| bounds.gas.claim);
+            let eth_reserve = fee_state.bounds.map_or(0, |bounds| {
+                lock_eth_reserve(&order, bounds.gas.placeholder, bounds.gas.claim)
+            });
             let rules = lock_rules(
                 &order,
                 &route,
                 &deposit_values(&order)?,
                 &treasury,
                 feerate,
-                claim_gas,
+                eth_reserve,
                 apps(&token()?),
             )?;
             let variant = ltc::check_lock(&rules, &tx, &spell, &pins()?).map_err(rejected)?;
@@ -452,18 +460,17 @@ pub async fn prove_ltc_final(
         signature: cert.signature,
     };
     match order.step.clone() {
-        Step::ToEth(
-            ToEthStep::Lock {
-                placeholder,
-                proven_at,
-                ..
-            }
-            | ToEthStep::Recover {
-                placeholder,
-                proven_at,
-                ..
-            },
-        ) => {
+        Step::ToEth(ToEthStep::Lock {
+            placeholder,
+            proven_at: Some(proven_at),
+            lock: None,
+            ..
+        })
+        | Step::ToEth(ToEthStep::Recover {
+            placeholder,
+            proven_at: Some(proven_at),
+            ..
+        }) => {
             if let Step::ToEth(ToEthStep::Recover {
                 variants, sweeps, ..
             }) = &order.step
@@ -488,6 +495,64 @@ pub async fn prove_ltc_final(
                 lock: done,
                 proof: None,
                 nonce: None,
+            });
+            settle_deposits(&order, id);
+            credit_treasury_output(host, &tx, 2, &treasury);
+        }
+        Step::ToEth(ToEthStep::Recover {
+            placeholder,
+            salt,
+            nonce,
+            proven_at: None,
+            variants,
+            placeholder_signs,
+            survivors: _,
+            sweeps,
+            sweep_inputs: _,
+        }) => {
+            for sweep in &sweeps {
+                state::remove_recovery_sweep(&sweep.txid);
+            }
+            state::remove_recovery_conflict_from(id);
+            if let Some(lock) = variants.iter().find(|variant| variant.txid == txid) {
+                let before = order.authorized;
+                order.authorized.ltc_miner = lock.miner_fee;
+                let mut fee_state = state::fee_state();
+                fee_state.totals.ltc_miner = fee_state
+                    .totals
+                    .ltc_miner
+                    .saturating_sub(before.ltc_miner.saturating_sub(order.authorized.ltc_miner));
+                state::set_fee_state(fee_state);
+            }
+            order.step = Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                lock: Some(done),
+                placeholder_signs,
+            });
+            settle_deposits(&order, id);
+            credit_treasury_output(host, &tx, 2, &treasury);
+        }
+        Step::ToEth(ToEthStep::Lock {
+            placeholder,
+            salt,
+            nonce,
+            proven_at: None,
+            variants,
+            placeholder_signs,
+            lock: None,
+        }) => {
+            order.step = Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                lock: Some(done),
+                placeholder_signs,
             });
             settle_deposits(&order, id);
             credit_treasury_output(host, &tx, 2, &treasury);

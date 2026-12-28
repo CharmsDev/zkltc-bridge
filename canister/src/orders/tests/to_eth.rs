@@ -8,6 +8,7 @@ use bitcoin::{
 use charms_data::{TxId, UtxoId};
 
 use super::harness::*;
+use crate::budget::SignBudget;
 use crate::{
     audit::AuditEvent,
     config::{self, InitArgs, UpgradeArgs},
@@ -16,8 +17,8 @@ use crate::{
     gas,
     ltc::{LockRules, fixtures as ltc_fx},
     model::{
-        DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order, OrderId, Route, Step,
-        ToEthStep, UtxoState,
+        DepositId, DepositState, Destination, LtcFinal, LtcOutPoint, LtcUtxo, Order, OrderId,
+        Route, Step, ToEthStep, UtxoState,
     },
     orders::{self as engine, Error, SignedEth},
     selection::{self, Candidate, MAX_ORDER_DEPOSITS},
@@ -44,7 +45,12 @@ fn sign(b: &Bridge, id: OrderId) -> Result<SignedEth, Error> {
 
 fn placeholder_tx(order: &Order) -> ([u8; 32], Option<u64>) {
     match order.step {
-        Step::ToEth(ToEthStep::Placeholder { tx_id, nonce, .. }) => (tx_id, nonce),
+        Step::ToEth(ToEthStep::Lock {
+            placeholder,
+            nonce,
+            proven_at: None,
+            ..
+        }) => (placeholder.tx_id, nonce),
         _ => panic!("the order is at {}", order.step.name()),
     }
 }
@@ -114,7 +120,7 @@ fn lock_rules(b: &Bridge, id: OrderId, feerate: u64) -> LockRules {
         &deposits,
         &treasury_key(),
         feerate,
-        bounds().gas.claim,
+        engine::lock_eth_reserve(&order, bounds().gas.placeholder, bounds().gas.claim),
         ltc_fx::apps(),
     )
     .expect("the order is at Lock")
@@ -236,14 +242,16 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     );
 
     let order = land_placeholder(&mut b, id);
-    assert_eq!(
+    assert!(matches!(
         order.step,
         Step::ToEth(ToEthStep::Lock {
-            placeholder: EthUtxoRef { tx_id, index: 0 },
-            proven_at: b.chain.block,
-            variants: vec![],
-        })
-    );
+            placeholder: EthUtxoRef { tx_id: id_bytes, index: 0 },
+            proven_at: Some(block),
+            nonce: None,
+            lock: None,
+            ..
+        }) if id_bytes == tx_id && block == b.chain.block
+    ));
     b.prove_implementation();
     let rules = lock_rules(&b, id, LOCK_FEERATE);
     assert!(
@@ -400,8 +408,10 @@ fn placeholder_salts_come_from_the_order_id() {
     let second = payment(0xd2, &deposit_script(&route), &[60_000_000]);
     let ids = [first, second].map(|tx| b.credit_ltc(&tx).unwrap().orders[0]);
     let salts = ids.map(|id| match b.order(id).step {
-        Step::ToEth(ToEthStep::Placeholder { salt, tx_id, .. }) => (salt, tx_id),
-        _ => panic!("a new order is at Placeholder"),
+        Step::ToEth(ToEthStep::Lock {
+            salt, placeholder, ..
+        }) => (salt, placeholder.tx_id),
+        _ => panic!("a new order is at Lock"),
     });
     assert_eq!(ids, [0, 1]);
     assert_eq!(
@@ -415,13 +425,12 @@ fn placeholder_salts_come_from_the_order_id() {
 }
 
 #[test]
-fn lock_waits_for_proof_of_the_gas_wallet_placeholder() {
+fn lock_starts_before_placeholder_proof_and_claim_waits_for_it() {
     let mut b = Bridge::new();
     let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
-    assert!(matches!(
-        block_on(engine::sign_lock(&b.host, id, vec![], vec![])),
-        Err(Error::WrongStep(_))
-    ));
+    b.prove_implementation();
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_000);
+    sign_lock(&b, id, &tx, &spell).expect("the lock signs before the placeholder lands");
     sign(&b, id).unwrap();
     let (tx_id, _) = placeholder_tx(&b.order(id));
     let utxo = EthUtxoRef { tx_id, index: 0 };
@@ -429,7 +438,10 @@ fn lock_waits_for_proof_of_the_gas_wallet_placeholder() {
     b.chain.finalize();
     assert!(matches!(
         prove(&b, id, &utxo).unwrap().step,
-        Step::ToEth(ToEthStep::Placeholder { .. })
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            ..
+        })
     ));
 
     let foreign = Head {
@@ -446,7 +458,11 @@ fn lock_waits_for_proof_of_the_gas_wallet_placeholder() {
         b.chain.finalize();
         assert!(matches!(
             prove(&b, id, &utxo).unwrap().step,
-            Step::ToEth(ToEthStep::Placeholder { nonce: Some(0), .. })
+            Step::ToEth(ToEthStep::Lock {
+                nonce: Some(0),
+                proven_at: None,
+                ..
+            })
         ));
     }
 
@@ -454,8 +470,12 @@ fn lock_waits_for_proof_of_the_gas_wallet_placeholder() {
     b.chain.finalize();
     assert!(matches!(
         prove(&b, id, &utxo).unwrap().step,
-        Step::ToEth(ToEthStep::Lock { .. })
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: Some(_),
+            ..
+        })
     ));
+    assert!(matches!(sign(&b, id), Err(Error::WrongStep(_))));
 }
 
 #[test]
@@ -505,7 +525,10 @@ fn steps_advance_only_on_proofs_of_the_pinned_implementation() {
     assert!(matches!(prove(&b, id, &utxo), Err(Error::Paused(_))));
     assert!(matches!(
         b.order(id).step,
-        Step::ToEth(ToEthStep::Placeholder { .. })
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            ..
+        })
     ));
     assert_eq!(state::eth_state().confirmed_nonce, 0);
 
@@ -666,6 +689,88 @@ fn lock_miner_fee_leaves_the_claim_its_gas() {
     let rules = lock_rules(&b, id, high.ltc_feerate_kvb);
 
     let (over, spell) = ltc_fx::lock_tx(&rules, most + 1);
+    assert!(matches!(
+        sign_lock(&b, id, &over, &spell),
+        Err(Error::Rejected(_))
+    ));
+    let (exact, spell) = ltc_fx::lock_tx(&rules, most);
+    sign_lock(&b, id, &exact, &spell).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, most);
+}
+
+#[test]
+fn lock_leaves_gas_for_a_placeholder_retry() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000, 45_000_000]);
+    sign(&b, id).unwrap();
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    let (tx_id, _) = placeholder_tx(&b.order(id));
+    b.chain.set_gas_nonce(1);
+    b.chain.finalize();
+    prove(&b, id, &EthUtxoRef { tx_id, index: 0 }).unwrap();
+    assert_eq!(placeholder_tx(&b.order(id)).1, None);
+    assert!(b.order(id).authorized.eth_litoshis > 0);
+
+    b.prove_implementation();
+    let high = FeeInputs {
+        ltc_feerate_kvb: 2_000_000,
+        ..fee_inputs()
+    };
+    b.post(0, high);
+    let order = b.order(id);
+    let claim_cost = fees::eth_cost_litoshis(
+        bounds().gas.claim,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let retry = fees::eth_cost_litoshis(
+        bounds().gas.placeholder,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let most = order.fee - order.authorized.eth_litoshis - claim_cost - retry - BEAM_DUST;
+    let rules = lock_rules(&b, id, high.ltc_feerate_kvb);
+
+    let (over, spell) = ltc_fx::lock_tx(&rules, most + retry);
+    assert!(matches!(
+        sign_lock(&b, id, &over, &spell),
+        Err(Error::Rejected(_))
+    ));
+    let (exact, spell) = ltc_fx::lock_tx(&rules, most);
+    sign_lock(&b, id, &exact, &spell).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, most);
+
+    b.post(600, fee_inputs());
+    sign(&b, id).expect("the placeholder retry still fits");
+}
+
+#[test]
+fn lock_leaves_retry_gas_while_the_placeholder_nonce_is_live() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000, 45_000_000]);
+    sign(&b, id).unwrap();
+    b.prove_implementation();
+    let high = FeeInputs {
+        ltc_feerate_kvb: 2_000_000,
+        ..fee_inputs()
+    };
+    b.post(0, high);
+    let order = b.order(id);
+    let claim_cost = fees::eth_cost_litoshis(
+        bounds().gas.claim,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let retry = fees::eth_cost_litoshis(
+        bounds().gas.placeholder,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let most = order.fee - order.authorized.eth_litoshis - claim_cost - retry - BEAM_DUST;
+    let rules = lock_rules(&b, id, high.ltc_feerate_kvb);
+
+    let (over, spell) = ltc_fx::lock_tx(&rules, most + retry);
     assert!(matches!(
         sign_lock(&b, id, &over, &spell),
         Err(Error::Rejected(_))
@@ -1778,7 +1883,7 @@ fn placeholder_waits_for(args: InitArgs, pin: UpgradeArgs) {
     let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
     assert!(matches!(
         b.order(opened[0]).step,
-        Step::ToEth(ToEthStep::Placeholder { .. })
+        Step::ToEth(ToEthStep::Lock { .. })
     ));
 }
 
@@ -1826,7 +1931,7 @@ fn a_reorged_committed_deposit_abandons_the_order_and_releases_the_rest() {
     let id = credited.orders[0];
     sign(&b, id).expect("the placeholder signs");
     let nonce = match b.order(id).step {
-        Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
+        Step::ToEth(ToEthStep::Lock { nonce, .. }) => nonce,
         other => panic!("the order is at {}", other.name()),
     };
     let dropped = engine::drop_ltc_credit(&b.host, second.compute_txid().to_byte_array()).unwrap();
@@ -1932,6 +2037,58 @@ fn a_certified_lock_keeps_its_deposit_after_drop_ltc_credit() {
 }
 
 #[test]
+fn lock_finality_before_placeholder_proof_waits_in_lock_then_claims() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    b.prove_implementation();
+    sign(&b, id).unwrap();
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_000);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    let order = finalize_lock(&b, id, &lock).unwrap();
+    assert!(matches!(
+        order.step,
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            lock: Some(_),
+            ..
+        })
+    ));
+    sign(&b, id).expect("the placeholder can still sign after the lock is final");
+    let (tx_id, nonce) = placeholder_tx(&b.order(id));
+    let utxo = EthUtxoRef { tx_id, index: 0 };
+    b.chain.set_head(&utxo, Some(placeholder_head(tx_id)));
+    b.chain
+        .set_gas_nonce(nonce.expect("the placeholder is signed") + 1);
+    b.chain.finalize();
+    let order = prove(&b, id, &utxo).unwrap();
+    assert!(matches!(
+        order.step,
+        Step::ToEth(ToEthStep::Claim {
+            proven_at,
+            lock: LtcFinal { txid, .. },
+            ..
+        }) if proven_at == b.chain.block && txid == lock.compute_txid().to_byte_array()
+    ));
+}
+
+#[test]
+fn drop_ltc_credit_abandons_an_unsigned_lock_and_keeps_the_placeholder_nonce() {
+    let b = Bridge::new();
+    let (_, tx, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
+    sign(&b, id).unwrap();
+    let nonce = match b.order(id).step {
+        Step::ToEth(ToEthStep::Lock { nonce, .. }) => nonce,
+        other => panic!("the order is at {}", other.name()),
+    };
+    let dropped = engine::drop_ltc_credit(&b.host, tx.compute_txid().to_byte_array()).unwrap();
+    assert_eq!(dropped.orders, [id]);
+    assert_eq!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Abandoned { nonce })
+    );
+}
+
+#[test]
 fn no_placeholder_opens_before_the_zkltc_identity() {
     placeholder_waits_for(
         InitArgs {
@@ -1990,6 +2147,86 @@ fn prove_recovery(b: &Bridge, id: OrderId, sweep: &Transaction) -> Result<Order,
         id,
         finality_proof(sweep),
     ))
+}
+
+#[test]
+fn a_signed_lock_recovers_before_the_placeholder_is_proved() {
+    let mut b = Bridge::new();
+    let route = route_to_user(&b);
+    let first = payment(0xd1, &deposit_script(&route), &[80_000]);
+    let second = payment(0xd2, &deposit_script(&route), &[80_000]);
+    b.credit_ltc(&first).unwrap();
+    b.credit_ltc(&second).unwrap();
+    let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
+    let id = state::orders(0, 10)
+        .into_iter()
+        .find(|(_, order)| order.route == route.dest.route_id())
+        .map(|(id, _)| id)
+        .or_else(|| opened.first().copied())
+        .expect("the deposits open an order");
+    sign(&b, id).unwrap();
+    b.prove_implementation();
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    let lock = sign_lock(&b, id, &tx, &spell).unwrap();
+    let survivors = survivors_without(&b.order(id), &first);
+    sign_recovery(&b, id, survivors);
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover {
+            proven_at: None,
+            nonce: Some(0),
+            ..
+        })
+    ));
+    let mut order = state::order(id).unwrap();
+    if let Step::ToEth(ToEthStep::Recover {
+        placeholder_signs, ..
+    }) = &mut order.step
+    {
+        placeholder_signs.variants = 8;
+    }
+    state::put_order(id, order);
+    b.as_controller(|host| engine::reset_sign_budget(host, id))
+        .unwrap();
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover {
+            placeholder_signs: SignBudget { variants: 0, .. },
+            ..
+        })
+    ));
+    finalize_lock(&b, id, &lock).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, 2_500);
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Lock {
+            lock: Some(_),
+            proven_at: None,
+            ..
+        })
+    ));
+    let survivors = survivors_without(&b.order(id), &first);
+    assert!(matches!(
+        block_on(engine::sign_lock(
+            &b.host,
+            id,
+            serialize(&lock),
+            spell.clone()
+        )),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(&b.host, id, survivors)),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        b.as_controller(|host| engine::reset_recovery_sweeps(host, id)),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        prove_recovery(&b, id, &lock),
+        Err(Error::WrongStep(_))
+    ));
 }
 
 #[test]

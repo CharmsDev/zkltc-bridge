@@ -1066,13 +1066,13 @@ impl<'a, P: Ports> Run<'a, P> {
                 }
             }
         }
-        for (id, order) in &view.orders {
+        for (id, snapshot) in &view.orders {
             let statuses = match drive.statuses.get(id) {
                 Some(statuses) => statuses.clone(),
-                None if live_variants(&order.order.step).is_empty() => Vec::new(),
+                None if live_variants(&snapshot.order.step).is_empty() => Vec::new(),
                 None => continue,
             };
-            let claim_failed = self.claim_failed(order, view, drive).await?;
+            let claim_failed = self.claim_failed(snapshot, view, drive).await?;
             let facts = Facts {
                 now: self.now,
                 confirmed_nonce: confirmed,
@@ -1081,12 +1081,39 @@ impl<'a, P: Ports> Run<'a, P> {
                 free_nonce: drive.in_flight < rules::MAX_IN_FLIGHT,
                 claim_failed,
             };
-            let plan = decide::decide(&order.order, &facts);
-            if plan == Plan::Wait(Wait::Delivered) {
-                continue;
+            let mut order = snapshot.clone();
+            let mut placeholder_ready = placeholder_broadcast_ready(&order.order.step, confirmed);
+            for plan in decide::plans(&order.order, &facts) {
+                if plan == Plan::Wait(Wait::Delivered) {
+                    continue;
+                }
+                if is_lock_plan(&plan) && !placeholder_ready {
+                    match self.placeholder_on_chain(&order).await {
+                        Ok(true) => placeholder_ready = true,
+                        Ok(false) => continue,
+                        Err(err) => {
+                            self.record(Action::Order { id: *id, plan }, Err(err))?;
+                            continue;
+                        }
+                    }
+                }
+                let signed_eth = plan == Plan::SignEth;
+                let result = self.execute(*id, &order, &plan, view, drive).await;
+                if signed_eth && result.is_ok() {
+                    placeholder_ready = true;
+                }
+                self.record(Action::Order { id: *id, plan }, result)?;
+                if signed_eth {
+                    match self.ports.bridge().order(*id).await {
+                        Ok(Some(fresh)) => order = fresh,
+                        Ok(None) => break,
+                        Err(err) => {
+                            self.record(Action::Read, Err(err.into()))?;
+                            break;
+                        }
+                    }
+                }
             }
-            let result = self.execute(*id, order, &plan, view, drive).await;
-            self.record(Action::Order { id: *id, plan }, result)?;
         }
         Ok(())
     }
@@ -1286,6 +1313,32 @@ impl<'a, P: Ports> Run<'a, P> {
             ))
         })?;
         Ok(format!("signed nonce {}; {sent}", signed.nonce))
+    }
+
+    /// Rebroadcasts the signed placeholder. `true` once Ethereum accepts it or already has it.
+    async fn placeholder_on_chain(&self, order: &OrderView) -> Result<bool, Stop> {
+        let Some(nonce) = step_nonce(&order.order.step) else {
+            return Ok(false);
+        };
+        let entries = self.ports.bridge().gas_ledger(nonce, 1).await?;
+        let Some(raw) = entries
+            .into_iter()
+            .find(|entry| entry.nonce == nonce)
+            .and_then(|entry| {
+                entry
+                    .tx
+                    .variants
+                    .last()
+                    .and_then(|variant| variant.raw.clone())
+            })
+        else {
+            return Ok(false);
+        };
+        match self.broadcast_eth(&raw).await {
+            Ok(_) => Ok(true),
+            Err(stop) if stop.exhausts_budget() => Err(stop),
+            Err(_) => Ok(false),
+        }
     }
 
     async fn broadcast_eth(&self, raw: &[u8]) -> Result<String, Stop> {
@@ -1518,18 +1571,17 @@ impl<'a, P: Ports> Run<'a, P> {
         drive: &mut Drive,
     ) -> Result<String, Stop> {
         match &order.order.step {
-            Step::ToEth(
-                ToEthStep::Lock {
-                    placeholder,
-                    variants,
-                    ..
-                }
-                | ToEthStep::Recover {
-                    placeholder,
-                    variants,
-                    ..
-                },
-            ) => self.new_lock(id, order, *placeholder, variants, view).await,
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                variants,
+                lock: None,
+                ..
+            })
+            | Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                variants,
+                ..
+            }) => self.new_lock(id, order, *placeholder, variants, view).await,
             Step::ToLtc(ToLtcStep::Unlock {
                 anchor,
                 beam,
@@ -1539,7 +1591,7 @@ impl<'a, P: Ports> Run<'a, P> {
                     .await
             }
             Step::ToEth(
-                ToEthStep::Placeholder { .. }
+                ToEthStep::Lock { lock: Some(_), .. }
                 | ToEthStep::Claim { .. }
                 | ToEthStep::Delivered { .. }
                 | ToEthStep::Abandoned { .. },
@@ -1597,13 +1649,17 @@ impl<'a, P: Ports> Run<'a, P> {
         };
         let treasury_script = Self::treasury_script(view)?;
         let feerate = self.feerate(view)?;
-        let claim_gas = view.fees.bounds.map_or(0, |bounds| bounds.gas.claim);
+        let (claim_gas, placeholder_gas) = view
+            .fees
+            .bounds
+            .map_or((0, 0), |bounds| (bounds.gas.claim, bounds.gas.placeholder));
         let miner_fee = rules::lock_miner_fee(
             &order.order,
             variants,
             &treasury_script,
             feerate,
             claim_gas,
+            placeholder_gas,
         )
         .ok_or_else(|| {
             Stop::Idle(format!(
@@ -1819,7 +1875,7 @@ impl<'a, P: Ports> Run<'a, P> {
             scroll_txs,
         } = unsigned;
         match step {
-            Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => Ok(self
+            Step::ToEth(ToEthStep::Lock { lock: None, .. } | ToEthStep::Recover { .. }) => Ok(self
                 .with_retries(async || bridge.sign_lock(id, tx.clone(), spell.clone()).await)
                 .await?),
             Step::ToLtc(ToLtcStep::Unlock { .. }) => Ok(self
@@ -1830,7 +1886,7 @@ impl<'a, P: Ports> Run<'a, P> {
                 })
                 .await?),
             Step::ToEth(
-                ToEthStep::Placeholder { .. }
+                ToEthStep::Lock { .. }
                 | ToEthStep::Claim { .. }
                 | ToEthStep::Delivered { .. }
                 | ToEthStep::Abandoned { .. },
@@ -1883,7 +1939,22 @@ impl<'a, P: Ports> Run<'a, P> {
             let holds =
                 holder.is_some_and(|holder| step_nonce(&holder.order.step) == Some(entry.nonce));
             let signs = holder.map_or(Err(BudgetWait::Exhausted), |holder| {
-                rules::sign_due(&holder.order.signs, self.now)
+                let budget = match &holder.order.step {
+                    Step::ToEth(
+                        ToEthStep::Lock {
+                            proven_at: None,
+                            placeholder_signs,
+                            ..
+                        }
+                        | ToEthStep::Recover {
+                            proven_at: None,
+                            placeholder_signs,
+                            ..
+                        },
+                    ) => placeholder_signs,
+                    _ => &holder.order.signs,
+                };
+                rules::sign_due(budget, self.now)
             });
             let abandoned = holder.is_some_and(|holder| {
                 matches!(holder.order.step, Step::ToEth(ToEthStep::Abandoned { .. }))
@@ -1989,20 +2060,65 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
         Step::ToEth(
-            ToEthStep::Placeholder { .. }
-            | ToEthStep::Claim { .. }
-            | ToEthStep::Delivered { .. }
-            | ToEthStep::Abandoned { .. },
+            ToEthStep::Claim { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
         )
         | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => &[],
     }
+}
+
+/// Whether a lock plan may run: the placeholder is proved, its nonce confirmed, or this tick
+/// has not yet learned that the signed placeholder is missing from Ethereum.
+fn placeholder_broadcast_ready(step: &Step, confirmed: u64) -> bool {
+    match step {
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: Some(_), ..
+            }
+            | ToEthStep::Recover {
+                proven_at: Some(_), ..
+            },
+        ) => true,
+        Step::ToEth(
+            ToEthStep::Lock {
+                nonce: Some(nonce),
+                proven_at: None,
+                ..
+            }
+            | ToEthStep::Recover {
+                nonce: Some(nonce),
+                proven_at: None,
+                ..
+            },
+        ) => *nonce < confirmed,
+        Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => false,
+        _ => true,
+    }
+}
+
+fn is_lock_plan(plan: &Plan) -> bool {
+    matches!(
+        plan,
+        Plan::NewVariant
+            | Plan::FinishVariant { .. }
+            | Plan::Rebroadcast { .. }
+            | Plan::ProveFinal { .. }
+    )
 }
 
 /// The gas wallet nonce an Ethereum step holds.
 fn step_nonce(step: &Step) -> Option<u64> {
     match step {
         Step::ToEth(
-            ToEthStep::Placeholder { nonce, .. }
+            ToEthStep::Lock {
+                nonce,
+                proven_at: None,
+                ..
+            }
+            | ToEthStep::Recover {
+                nonce,
+                proven_at: None,
+                ..
+            }
             | ToEthStep::Claim { nonce, .. }
             | ToEthStep::Abandoned { nonce },
         )
@@ -2022,7 +2138,6 @@ fn txid_of(raw: &[u8]) -> Result<[u8; 32], Stop> {
 
 fn step_name(step: &Step) -> &'static str {
     match step {
-        Step::ToEth(ToEthStep::Placeholder { .. }) => "Placeholder",
         Step::ToEth(ToEthStep::Lock { .. }) => "Lock",
         Step::ToEth(ToEthStep::Recover { .. }) => "Recover",
         Step::ToEth(ToEthStep::Claim { .. }) => "Claim",

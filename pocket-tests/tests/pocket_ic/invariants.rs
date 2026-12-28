@@ -177,7 +177,10 @@ fn ethereum_state_is_read_only_under_the_pinned_implementation() {
     );
     assert!(matches!(
         to_eth.order(&b).step,
-        Step::ToEth(ToEthStep::Placeholder { .. })
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: None,
+            ..
+        })
     ));
 
     assert_eq!(

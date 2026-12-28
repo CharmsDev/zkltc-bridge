@@ -276,8 +276,13 @@ impl World {
         let order = self.bridge.borrow().order(id).order;
         let mut bridge = self.bridge.borrow_mut();
         match order.step {
-            Step::ToEth(ToEthStep::Placeholder { tx_id, .. }) => {
-                let utxo = eth::EthUtxoRef { tx_id, index: 0 };
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                proven_at: None,
+                ..
+            }) => {
+                let utxo = placeholder;
+                let tx_id = placeholder.tx_id;
                 let head = Head {
                     owner: bridge.gas_wallet,
                     kind: Kind::Empty,
@@ -1002,15 +1007,32 @@ fn the_relayer_drops_a_reorged_deposit_and_abandons_its_order() {
     assert!(!signed.failed(), "{signed:?}");
     assert!(matches!(
         sim.step(0),
-        Some(Step::ToEth(ToEthStep::Placeholder { nonce: Some(0), .. }))
+        Some(Step::ToEth(ToEthStep::Lock {
+            nonce: Some(0),
+            proven_at: None,
+            ..
+        }))
     ));
+    let lock_signed = matches!(
+        sim.step(0),
+        Some(Step::ToEth(ToEthStep::Lock { ref variants, .. }))
+            if variants.iter().any(|variant| variant.raw.is_some()
+                || variant.inputs.iter().any(|input| input.signature.is_some()))
+    );
     sim.world.litecoin.borrow_mut().reorg(tx.compute_txid());
     let dropped = sim.tick();
     assert!(!dropped.failed(), "{dropped:?}");
-    assert!(matches!(
-        sim.step(0),
-        Some(Step::ToEth(ToEthStep::Abandoned { nonce: Some(0), .. }))
-    ));
+    if lock_signed {
+        assert!(matches!(
+            sim.step(0),
+            Some(Step::ToEth(ToEthStep::Lock { .. }))
+        ));
+    } else {
+        assert!(matches!(
+            sim.step(0),
+            Some(Step::ToEth(ToEthStep::Abandoned { nonce: Some(0), .. }))
+        ));
+    }
 }
 
 fn drive_until_signed_lock(sim: &Sim, id: OrderId) {
@@ -1021,9 +1043,20 @@ fn drive_until_signed_lock(sim: &Sim, id: OrderId) {
         if let Some(Step::ToEth(ToEthStep::Lock { variants, .. })) = sim.step(id)
             && variants.iter().any(|variant| variant.raw.is_some())
         {
-            return;
+            break;
         }
         sim.world.mine_ltc(1);
+    }
+    for _ in 0..10 {
+        if let Some(Step::ToEth(ToEthStep::Lock {
+            proven_at: Some(_), ..
+        })) = sim.step(id)
+        {
+            return;
+        }
+        let report = sim.tick();
+        assert!(!report.failed(), "{report:?}");
+        sim.world.mine_eth();
     }
     panic!("order {id} is at {:?}", sim.step(id));
 }

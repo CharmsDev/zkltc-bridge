@@ -174,20 +174,34 @@ fn ltc_final() -> model::LtcFinal {
 
 fn to_eth_steps() -> Vec<ToEthStep> {
     vec![
-        ToEthStep::Placeholder {
+        ToEthStep::Lock {
+            placeholder: utxo_ref(0x43),
             salt: [0x41; 32],
-            tx_id: [0x42; 32],
             nonce: Some(3),
+            proven_at: None,
+            variants: vec![],
+            lock: None,
+            placeholder_signs: budget::SignBudget {
+                variants: 1,
+                last_signed_at: 1,
+            },
         },
         ToEthStep::Lock {
             placeholder: utxo_ref(0x43),
-            proven_at: 21_000_000,
+            salt: [0x41; 32],
+            nonce: None,
+            proven_at: Some(21_000_000),
             variants: vec![ltc_signed()],
+            lock: None,
+            placeholder_signs: budget::SignBudget::default(),
         },
         ToEthStep::Recover {
             placeholder: utxo_ref(0x43),
-            proven_at: 21_000_000,
+            salt: [0x41; 32],
+            nonce: None,
+            proven_at: Some(21_000_000),
             variants: vec![ltc_signed()],
+            placeholder_signs: budget::SignBudget::default(),
             survivors: vec![outpoint(0xd1)],
             sweeps: vec![ltc_signed()],
             sweep_inputs: vec![vec![outpoint(0xd1)]],

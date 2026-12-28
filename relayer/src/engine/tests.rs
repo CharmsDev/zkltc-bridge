@@ -20,10 +20,17 @@ const PLACEHOLDER: [u8; 32] = [0xb0; 32];
 const DEPOSIT: u64 = 5_000_000;
 
 fn placeholder_step(nonce: Option<u64>) -> Step {
-    Step::ToEth(ToEthStep::Placeholder {
+    Step::ToEth(ToEthStep::Lock {
+        placeholder: EthUtxoRef {
+            tx_id: PLACEHOLDER,
+            index: 0,
+        },
         salt: [0; 32],
-        tx_id: PLACEHOLDER,
         nonce,
+        proven_at: None,
+        variants: Vec::new(),
+        lock: None,
+        placeholder_signs: SignBudget::default(),
     })
 }
 
@@ -103,8 +110,12 @@ fn lock_order() -> (World, OrderId) {
             tx_id: PLACEHOLDER,
             index: 0,
         },
-        proven_at: ETH_BLOCK,
+        salt: [0; 32],
+        nonce: None,
+        proven_at: Some(ETH_BLOCK),
         variants: Vec::new(),
+        lock: None,
+        placeholder_signs: SignBudget::default(),
     }))
 }
 
@@ -163,7 +174,12 @@ fn unlock_order() -> (World, OrderId) {
 fn held_nonce(fees: EthFees, age: u64, signs: SignBudget) -> (Fakes, OrderId) {
     let (mut world, id) = to_eth_order(placeholder_step(Some(0)));
     world.add_gas(0, id, fees, NOW - age);
-    world.orders.get_mut(&id).unwrap().order.signs = signs;
+    if let Step::ToEth(ToEthStep::Lock {
+        placeholder_signs, ..
+    }) = &mut world.orders.get_mut(&id).unwrap().order.step
+    {
+        *placeholder_signs = signs;
+    }
     (Fakes::new(world), id)
 }
 
@@ -249,7 +265,15 @@ fn credits_a_litecoin_deposit_once_it_has_one_confirmation_and_opens_its_order()
     run(&fakes);
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
     assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
-    assert_eq!(step(&fakes, 1), placeholder_step(Some(0)));
+    assert_eq!(calls(&fakes, "sign_lock"), ["sign_lock 1"]);
+    assert!(matches!(
+        step(&fakes, 1),
+        Step::ToEth(ToEthStep::Lock {
+            nonce: Some(0),
+            proven_at: None,
+            ..
+        })
+    ));
     run(&fakes);
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
     assert!(calls(&fakes, "open_order").is_empty());
@@ -332,12 +356,89 @@ fn credits_an_ethereum_deposit_once_and_opens_its_order() {
 }
 
 #[test]
+fn an_unfunded_placeholder_does_not_lock() {
+    let (world, id) = to_eth_order(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    fakes
+        .world
+        .borrow_mut()
+        .eth_refused
+        .insert(b"tx 0.0".to_vec());
+    let report = fakes.tick();
+    assert!(
+        calls(&fakes, "sign_lock").is_empty(),
+        "{:?}",
+        report.entries
+    );
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+
+    fakes.world.borrow_mut().eth_refused.clear();
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+}
+
+#[test]
+fn a_failed_order_reread_does_not_price_the_lock() {
+    let (world, id) = to_eth_order(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    // The tick's first order listing succeeds. The re-read after `sign_eth` fails.
+    fakes.world.borrow_mut().order_reads_left = Some(0);
+    let report = fakes.tick();
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+    assert!(
+        calls(&fakes, "sign_lock").is_empty(),
+        "{:?}",
+        report.entries
+    );
+}
+
+#[test]
+fn lock_fee_uses_the_placeholder_charge_from_the_same_tick() {
+    let (mut world, id) = to_eth_order(placeholder_step(None));
+    {
+        let order = &mut world.orders.get_mut(&id).unwrap().order;
+        order.authorized.eth_litoshis = 0;
+        order.fee = 1_950_000;
+        order.net = order.gross - order.fee;
+    }
+    world.eth_fees.max_fee_per_gas *= 2;
+    world.eth_fees.max_priority_fee_per_gas *= 2;
+    world.ltc_feerate = 1_000_000;
+    let fakes = Fakes::new(world);
+
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+
+    let order = fakes.world.borrow().orders[&id].order.clone();
+    let bounds = fakes.world.borrow().fees.bounds.unwrap();
+    let expected = super::rules::lock_miner_fee(
+        &order,
+        &[],
+        &treasury_script(),
+        1_000_000,
+        bounds.gas.claim,
+        bounds.gas.placeholder,
+    )
+    .expect("the lock still fits");
+    assert_eq!(variants(&fakes, id)[0].miner_fee, expected);
+    assert!(
+        expected < 200_000,
+        "the charged placeholder must bind the miner fee, got {expected}"
+    );
+}
+
+#[test]
 fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
     let (world, id) = to_eth_order(placeholder_step(None));
     let fakes = Fakes::new(world);
 
     run(&fakes);
     assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+    assert_eq!(calls(&fakes, "spells.publish").len(), 1);
+    let lock = variants(&fakes, id)[0].txid;
+    assert_eq!(calls(&fakes, "ltc.broadcast").len(), 1);
 
     {
         let mut world = fakes.world.borrow_mut();
@@ -348,14 +449,11 @@ fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
     run(&fakes);
     assert!(matches!(
         step(&fakes, id),
-        Step::ToEth(ToEthStep::Lock { .. })
+        Step::ToEth(ToEthStep::Lock {
+            proven_at: Some(_),
+            ..
+        })
     ));
-
-    run(&fakes);
-    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
-    assert_eq!(calls(&fakes, "spells.publish").len(), 1);
-    let lock = variants(&fakes, id)[0].txid;
-    assert_eq!(calls(&fakes, "ltc.broadcast").len(), 1);
 
     let report = run(&fakes);
     assert_eq!(
@@ -730,7 +828,10 @@ fn signs_a_replacement_when_fees_rise() {
         Some(Plan::Wait(Wait::Mined { nonce: 0 }))
     );
     assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
-    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.1"]);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast tx 0.1"]
+    );
     assert!(calls(&fakes, "cancel_eth").is_empty());
 }
 
@@ -744,7 +845,10 @@ fn rebroadcasts_when_fees_hold() {
     let (fakes, _) = held_nonce(current, 100, signs);
     run(&fakes);
     assert!(calls(&fakes, "sign_eth").is_empty());
-    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast tx 0.0"]
+    );
 }
 
 fn gas_outcome(report: &Report, nonce: u64) -> Option<Outcome> {
@@ -775,7 +879,11 @@ fn rebroadcasts_the_cancel_when_the_node_refuses_the_variant() {
     let report = run(&fakes);
     assert_eq!(
         calls(&fakes, "eth.broadcast"),
-        ["eth.broadcast cancel 0.0", "eth.broadcast tx 0.0"]
+        [
+            "eth.broadcast tx 0.0",
+            "eth.broadcast cancel 0.0",
+            "eth.broadcast tx 0.0"
+        ]
     );
     let outcome = gas_outcome(&report, 0);
     assert!(
@@ -810,7 +918,10 @@ fn cancels_a_stuck_nonce_once_the_holder_cannot_sign() {
     run(&fakes);
     assert!(calls(&fakes, "sign_eth").is_empty());
     assert_eq!(calls(&fakes, "cancel_eth"), ["cancel_eth 0"]);
-    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast cancel 0.0"]);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast cancel 0.0"]
+    );
 }
 
 #[test]
@@ -828,13 +939,27 @@ fn signs_again_after_the_nonce_clears() {
     }
     run(&fakes);
     assert_eq!(calls(&fakes, "prove_eth"), [format!("prove_eth {id}")]);
-    assert_eq!(step(&fakes, id), placeholder_step(None));
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Lock {
+            nonce: None,
+            proven_at: None,
+            ..
+        })
+    ));
     assert!(calls(&fakes, "sign_eth").is_empty());
 
     fakes.world.borrow_mut().now += 600;
     run(&fakes);
     assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
-    assert_eq!(step(&fakes, id), placeholder_step(Some(1)));
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Lock {
+            nonce: Some(1),
+            proven_at: None,
+            ..
+        })
+    ));
     assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 1.0"]);
 }
 
@@ -1186,11 +1311,19 @@ fn drops_a_reorged_litecoin_deposit_and_abandons_its_order() {
     let mut world = World::new();
     let txid = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
     world.open_steps.push_back(placeholder_step(None));
+    world
+        .sign_errors
+        .extend(std::iter::repeat_n(BridgeError::Busy, 8));
     let fakes = Fakes::new(world);
-    run(&fakes);
+    let opened = fakes.tick();
+    assert!(!opened.ended_early, "{opened:?}");
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
-    run(&fakes);
     assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    assert!(
+        variants(&fakes, 1)
+            .iter()
+            .all(|variant| variant.raw.is_none())
+    );
     fakes.world.borrow_mut().set_seen(&txid, Seen::Dropped);
     run(&fakes);
     assert_eq!(
@@ -1239,7 +1372,9 @@ fn recovers_surviving_deposits_of_a_signed_lock_after_a_reorg() {
                 tx_id: PLACEHOLDER,
                 index: 0,
             },
-            proven_at: ETH_BLOCK,
+            salt: [0; 32],
+            nonce: None,
+            proven_at: Some(ETH_BLOCK),
             variants: vec![LtcSigned {
                 txid: lock,
                 raw: Some(lock_raw),
@@ -1249,6 +1384,8 @@ fn recovers_surviving_deposits_of_a_signed_lock_after_a_reorg() {
                 scroll_inputs: vec![],
                 signed_at: NOW,
             }],
+            lock: None,
+            placeholder_signs: SignBudget::default(),
         }),
     );
     world.set_seen(&missing, Seen::Dropped);
@@ -1314,7 +1451,9 @@ fn a_confirmed_recovery_sweep_is_not_replaced() {
                 tx_id: PLACEHOLDER,
                 index: 0,
             },
-            proven_at: ETH_BLOCK,
+            salt: [0; 32],
+            nonce: None,
+            proven_at: Some(ETH_BLOCK),
             variants: vec![LtcSigned {
                 txid: lock,
                 raw: Some(lock_raw),
@@ -1324,6 +1463,8 @@ fn a_confirmed_recovery_sweep_is_not_replaced() {
                 scroll_inputs: vec![],
                 signed_at: NOW,
             }],
+            lock: None,
+            placeholder_signs: SignBudget::default(),
         }),
     );
     world.set_seen(&missing, Seen::Dropped);
