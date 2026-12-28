@@ -237,6 +237,8 @@ pub enum ToEthStep {
         variants: Vec<LtcSigned>,
         survivors: Vec<LtcOutPoint>,
         sweeps: Vec<LtcSigned>,
+        /// The surviving deposits each sweep spends, in the same order as `sweeps`.
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
     },
     Claim {
         placeholder: EthUtxoRef,
@@ -746,6 +748,10 @@ pub(crate) mod samples {
                         vout: 0,
                     }],
                     sweeps: vec![ltc_signed()],
+                    sweep_inputs: vec![vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }]],
                 }),
             ),
             (

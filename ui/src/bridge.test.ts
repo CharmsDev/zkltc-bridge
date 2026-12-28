@@ -49,6 +49,7 @@ const steps = {
         placeholder: ethUtxo,
         survivors: [],
         sweeps: [],
+        sweep_inputs: [],
       },
     },
   },

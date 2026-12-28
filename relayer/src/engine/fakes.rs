@@ -1638,22 +1638,24 @@ impl World {
             scroll_inputs: Vec::new(),
             signed_at: self.now,
         };
-        let (placeholder, proven_at, variants, mut sweeps) = match order.step {
+        let (placeholder, proven_at, variants, mut sweeps, mut sweep_inputs) = match order.step {
             Step::ToEth(ToEthStep::Lock {
                 placeholder,
                 proven_at,
                 variants,
-            }) => (placeholder, proven_at, variants, Vec::new()),
+            }) => (placeholder, proven_at, variants, Vec::new(), Vec::new()),
             Step::ToEth(ToEthStep::Recover {
                 placeholder,
                 proven_at,
                 variants,
                 sweeps,
+                sweep_inputs,
                 ..
-            }) => (placeholder, proven_at, variants, sweeps),
+            }) => (placeholder, proven_at, variants, sweeps, sweep_inputs),
             _ => unreachable!("checked above"),
         };
         sweeps.push(sweep);
+        sweep_inputs.push(survivors.clone());
         self.set_step(
             id,
             Step::ToEth(ToEthStep::Recover {
@@ -1662,6 +1664,7 @@ impl World {
                 variants,
                 survivors,
                 sweeps,
+                sweep_inputs,
             }),
         );
         Ok(ByteBuf::from(raw))

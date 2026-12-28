@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use bitcoin::{OutPoint, ScriptBuf, consensus, hashes::Hash};
 
 use super::{
-    Error, Guard, Host, Lock, Wallet, credit_deposit, current_inputs, deposit_path,
-    gas_wallet_address, load_order, load_route, open_orders, rejected, require_relayer,
-    sign_batches, step_advanced, waiting, wallet_key, wrong_step,
+    Error, Guard, Host, Lock, Wallet, charge, claim_cost, credit_deposit, current_inputs,
+    deposit_path, gas_wallet_address, load_order, load_route, open_orders, rejected,
+    require_relayer, sign_batches, step_advanced, waiting, wallet_key, wrong_step,
 };
 use crate::{
     calls::FinalityProof,
@@ -38,6 +38,7 @@ struct RecoverParts {
     variants: Vec<LtcSigned>,
     survivors: Vec<LtcOutPoint>,
     sweeps: Vec<LtcSigned>,
+    sweep_inputs: Vec<Vec<LtcOutPoint>>,
 }
 
 fn recover_parts(order: &Order) -> Result<RecoverParts, Error> {
@@ -48,12 +49,14 @@ fn recover_parts(order: &Order) -> Result<RecoverParts, Error> {
             variants,
             survivors,
             sweeps,
+            sweep_inputs,
         }) => Ok(RecoverParts {
             placeholder: *placeholder,
             proven_at: *proven_at,
             variants: variants.clone(),
             survivors: survivors.clone(),
             sweeps: sweeps.clone(),
+            sweep_inputs: sweep_inputs.clone(),
         }),
         Step::ToEth(ToEthStep::Lock {
             placeholder,
@@ -65,6 +68,7 @@ fn recover_parts(order: &Order) -> Result<RecoverParts, Error> {
             variants: variants.clone(),
             survivors: Vec::new(),
             sweeps: Vec::new(),
+            sweep_inputs: Vec::new(),
         }),
         _ => Err(wrong_step(order)),
     }
@@ -115,8 +119,20 @@ fn survivor_inputs(
         .collect()
 }
 
-fn same_inputs(sweep: &LtcSigned, survivors: &[LtcOutPoint]) -> bool {
-    sweep.inputs.len() == survivors.len()
+fn same_inputs(recorded: &[LtcOutPoint], survivors: &[LtcOutPoint]) -> bool {
+    recorded == survivors
+}
+
+/// The miner fee a recovery sweep may pay: the order fee less authorized Ethereum gas and the
+/// claim's reserved gas, so a lock that still confirms can still reach Claim.
+fn recovery_fee_remaining(order: &Order) -> u64 {
+    let claim_gas = state::fee_state()
+        .bounds
+        .map_or(0, |bounds| bounds.gas.claim);
+    order
+        .fee
+        .saturating_sub(order.authorized.eth_litoshis)
+        .saturating_sub(claim_cost(order, claim_gas))
 }
 
 fn raises_rate(prev: &LtcSigned, new: &LtcVariant) -> bool {
@@ -191,17 +207,25 @@ pub async fn sign_lock_recovery(
         variants,
         survivors: recorded_survivors,
         sweeps,
+        sweep_inputs,
     } = recover_parts(&order)?;
+    let now = host.now();
+    let last_inputs = sweep_inputs.last().map(Vec::as_slice).unwrap_or(&[]);
     if let Some(last) = sweeps.last()
         && recorded_survivors == survivors
         && last.raw.is_some()
-        && same_inputs(last, &survivors)
+        && same_inputs(last_inputs, &survivors)
     {
-        return Ok(last.raw.clone().expect("raw is some"));
+        let feerate = current_inputs(&state::fee_state(), now)?.ltc_feerate_kvb;
+        let (_, bumped) = ltc::build_recovery(&inputs, &deposit, feerate).map_err(rejected)?;
+        if !raises_rate(last, &bumped) || bumped.miner_fee > recovery_fee_remaining(&order) {
+            return Ok(last.raw.clone().expect("raw is some"));
+        }
     }
-    let now = host.now();
     let retry = sweeps.last().filter(|last| {
-        recorded_survivors == survivors && last.raw.is_none() && same_inputs(last, &survivors)
+        recorded_survivors == survivors
+            && last.raw.is_none()
+            && same_inputs(last_inputs, &survivors)
     });
     let (mut tx, variant, txid) = if let Some(last) = retry {
         let (tx, variant) =
@@ -216,6 +240,11 @@ pub async fn sign_lock_recovery(
     } else {
         let feerate = current_inputs(&state::fee_state(), now)?.ltc_feerate_kvb;
         let (tx, variant) = ltc::build_recovery(&inputs, &deposit, feerate).map_err(rejected)?;
+        if variant.miner_fee > recovery_fee_remaining(&order) {
+            return Err(Error::Rejected(
+                "the recovery miner fee exceeds the order's remaining fee".to_string(),
+            ));
+        }
         if let Some(prev) = sweeps.last()
             && recorded_survivors == survivors
             && !raises_rate(prev, &variant)
@@ -251,14 +280,23 @@ pub async fn sign_lock_recovery(
         };
         let mut next_sweeps = sweeps;
         next_sweeps.push(signed);
+        let mut next_inputs = sweep_inputs;
+        next_inputs.push(survivors.clone());
         let entering = matches!(order.step, Step::ToEth(ToEthStep::Lock { .. }));
+        let before = order.authorized;
+        order.authorized.ltc_miner = order.authorized.ltc_miner.max(variant.miner_fee);
+        let mut fee_state = state::fee_state();
+        charge(&mut fee_state, &before, &order.authorized);
+        state::set_fee_state(fee_state);
         order.step = Step::ToEth(ToEthStep::Recover {
             placeholder,
             proven_at,
             variants,
             survivors: survivors.clone(),
             sweeps: next_sweeps,
+            sweep_inputs: next_inputs,
         });
+        state::put_recovery_sweep(txid);
         order.signs.record(now);
         state::put_order(id, order.clone());
         if entering {
@@ -295,32 +333,10 @@ pub async fn sign_lock_recovery(
     Ok(raw)
 }
 
-fn recovery_pending(txid: [u8; 32]) -> bool {
-    let mut start = 0;
-    loop {
-        let page = state::orders(start, crate::state::PAGE_LIMIT);
-        if page.is_empty() {
-            return false;
-        }
-        for (_, order) in &page {
-            if let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step
-                && sweeps.iter().any(|sweep| sweep.txid == txid)
-            {
-                return true;
-            }
-        }
-        let last = page.last().expect("a nonempty page").0;
-        if (page.len() as u64) < crate::state::PAGE_LIMIT {
-            return false;
-        }
-        start = last.saturating_add(1);
-    }
-}
-
 /// Whether `credit_ltc` must leave `txid` uncredited because a recovery sweep of that id is
 /// still waiting for 24-block finality.
 pub fn recovery_unfinalized(txid: [u8; 32]) -> bool {
-    recovery_pending(txid)
+    state::recovery_sweep_pending(&txid)
 }
 
 /// Advances a Recover order once `finality_litecoin` certifies one of its sweeps. The old
@@ -336,26 +352,34 @@ pub async fn prove_lock_recovery(
     let txid = tx.compute_txid().to_byte_array();
     let order = load_order(id)?;
     let Step::ToEth(ToEthStep::Recover {
-        survivors, sweeps, ..
+        sweeps,
+        sweep_inputs,
+        ..
     }) = &order.step
     else {
         return Err(wrong_step(&order));
     };
-    if !sweeps
+    if sweep_inputs.len() != sweeps.len() {
+        return Err(Error::Rejected(
+            "the recovery sweeps and their inputs are out of step".to_string(),
+        ));
+    }
+    let Some(index) = sweeps
         .iter()
-        .any(|sweep| sweep.txid == txid && sweep.raw.is_some())
-    {
+        .position(|sweep| sweep.txid == txid && sweep.raw.is_some())
+    else {
         return Err(Error::Rejected(
             "the transaction is not a signed recovery sweep of the order".to_string(),
         ));
-    }
+    };
+    let survivors = sweep_inputs[index].clone();
     let route = load_route(&order.route)?;
     let DepositAddress::Litecoin(script) = &route.deposit else {
         return Err(Error::Rejected(
             "the route takes Ethereum deposits".to_string(),
         ));
     };
-    let inputs = survivor_inputs(&order, survivors)?;
+    let inputs = survivor_inputs(&order, &survivors)?;
     ltc::check_recovery(&inputs, &ScriptBuf::from_bytes(script.clone()), &tx).map_err(rejected)?;
     host.certify_litecoin(&proof).await?;
     let gas_wallet = gas_wallet_address(&wallet_key(host, Wallet::Gas).await?)?;
@@ -374,6 +398,11 @@ pub async fn prove_lock_recovery(
     let mut fee_state = state::fee_state();
     fee_state.totals.fees = fee_state.totals.fees.saturating_sub(order.fee);
     state::set_fee_state(fee_state);
+    if let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step {
+        for sweep in sweeps {
+            state::remove_recovery_sweep(&sweep.txid);
+        }
+    }
     order.step = Step::ToEth(ToEthStep::Abandoned { nonce: None });
     order.signs = Default::default();
     state::put_order(id, order.clone());

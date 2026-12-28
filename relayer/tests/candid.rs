@@ -190,6 +190,7 @@ fn to_eth_steps() -> Vec<ToEthStep> {
             variants: vec![ltc_signed()],
             survivors: vec![outpoint(0xd1)],
             sweeps: vec![ltc_signed()],
+            sweep_inputs: vec![vec![outpoint(0xd1)]],
         },
         ToEthStep::Claim {
             placeholder: utxo_ref(0x43),

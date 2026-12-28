@@ -333,6 +333,7 @@ type ToEthStep = variant {
     variants : vec LtcSigned;
     placeholder : EthUtxoRef;
     sweeps : vec LtcSigned;
+    sweep_inputs : vec vec LtcOutPoint;
   };
 };
 type ToLtcStep = variant {

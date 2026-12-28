@@ -464,6 +464,11 @@ pub async fn prove_ltc_final(
                 ..
             },
         ) => {
+            if let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step {
+                for sweep in sweeps {
+                    state::remove_recovery_sweep(&sweep.txid);
+                }
+            }
             order.step = Step::ToEth(ToEthStep::Claim {
                 placeholder,
                 proven_at,

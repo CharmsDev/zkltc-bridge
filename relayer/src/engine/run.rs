@@ -50,6 +50,8 @@ use super::{
 const PAGE: u64 = 100;
 /// Litecoin credits one tick checks for a reorg. Later ticks continue the window.
 const REORG_CHECKS: usize = 16;
+/// Signed locks one tick inspects for recovery. Later ticks continue the window.
+const RECOVERY_CHECKS: usize = 8;
 
 /// The Worker ran out of subrequests; the tick stops.
 pub(super) struct Halt;
@@ -572,8 +574,10 @@ impl<'a, P: Ports> Run<'a, P> {
             })
             .map(|(id, _)| *id)
             .collect();
+        let ids = window(&ids, RECOVERY_CHECKS, self.now / 60);
         let mut changed = false;
-        for id in ids {
+        let mut statuses = BTreeMap::new();
+        for &id in ids {
             let order = view.orders[&id].clone();
             let mut survivors = Vec::new();
             let mut missing = false;
@@ -581,7 +585,16 @@ impl<'a, P: Ports> Run<'a, P> {
                 let DepositId::Ltc(outpoint) = deposit else {
                     continue;
                 };
-                match self.ports.litecoin().tx_status(&outpoint.txid).await {
+                let status = if let Some(status) = statuses.get(&outpoint.txid) {
+                    Ok(*status)
+                } else {
+                    let status = self.ports.litecoin().tx_status(&outpoint.txid).await;
+                    if let Ok(status) = status {
+                        statuses.insert(outpoint.txid, status);
+                    }
+                    status
+                };
+                match status {
                     Ok(TxStatus::Confirmed { .. }) => survivors.push(*outpoint),
                     Ok(TxStatus::Mempool | TxStatus::Unknown) => missing = true,
                     Err(err) => {
@@ -593,7 +606,12 @@ impl<'a, P: Ports> Run<'a, P> {
                 }
             }
             if missing && !survivors.is_empty() {
-                match self.ports.bridge().sign_lock_recovery(id, survivors).await {
+                match self
+                    .ports
+                    .bridge()
+                    .sign_lock_recovery(id, survivors.clone())
+                    .await
+                {
                     Ok(raw) => {
                         let sent = self.broadcast_ltc(&raw).await;
                         if sent.is_ok() {
@@ -633,7 +651,17 @@ impl<'a, P: Ports> Run<'a, P> {
                     }
                 }
             }
-            if let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = step {
+            if let Step::ToEth(ToEthStep::Recover {
+                sweeps,
+                survivors: recorded,
+                ..
+            }) = step
+            {
+                let bump = if missing && !survivors.is_empty() {
+                    survivors.clone()
+                } else {
+                    recorded
+                };
                 for sweep in sweeps {
                     let Some(raw) = sweep.raw else {
                         continue;
@@ -661,9 +689,25 @@ impl<'a, P: Ports> Run<'a, P> {
                                 }
                             }
                         }
-                        Ok(TxStatus::Unknown) => {
-                            let sent = self.broadcast_ltc(&raw).await;
-                            self.record(Action::RecoverLock { id }, sent)?;
+                        Ok(TxStatus::Unknown | TxStatus::Mempool) => {
+                            match self
+                                .ports
+                                .bridge()
+                                .sign_lock_recovery(id, bump.clone())
+                                .await
+                            {
+                                Ok(next) => {
+                                    let sent = self.broadcast_ltc(&next).await;
+                                    if sent.is_ok() {
+                                        changed = true;
+                                    }
+                                    self.record(Action::RecoverLock { id }, sent)?;
+                                }
+                                Err(_) => {
+                                    let sent = self.broadcast_ltc(&raw).await;
+                                    self.record(Action::RecoverLock { id }, sent)?;
+                                }
+                            }
                         }
                         Ok(_) => {}
                         Err(err) => self.record(Action::RecoverLock { id }, Err(err.into()))?,
@@ -1923,9 +1967,11 @@ fn lock_variant_signed(variant: &LtcSigned) -> bool {
 /// The variants of a live lock or unlock step.
 fn live_variants(step: &Step) -> &[LtcSigned] {
     match step {
-        Step::ToEth(ToEthStep::Recover {
-            sweeps, variants, ..
-        }) if sweeps.iter().any(|sweep| sweep.raw.is_some()) => &[],
+        Step::ToEth(ToEthStep::Recover { sweeps, .. })
+            if sweeps.iter().any(|sweep| sweep.raw.is_some()) =>
+        {
+            &[]
+        }
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
         Step::ToEth(

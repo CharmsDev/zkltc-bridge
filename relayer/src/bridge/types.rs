@@ -205,6 +205,7 @@ pub enum ToEthStep {
         variants: Vec<LtcSigned>,
         survivors: Vec<LtcOutPoint>,
         sweeps: Vec<LtcSigned>,
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
     },
     Claim {
         placeholder: EthUtxoRef,
