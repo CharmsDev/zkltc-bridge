@@ -240,8 +240,6 @@ pub enum ToEthStep {
         /// The finalized block that proved the placeholder, once it exists.
         proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
-        /// The certified lock, held until the placeholder is proved.
-        lock: Option<LtcFinal>,
         /// Placeholder replacements use this budget while the placeholder is unproven.
         placeholder_signs: SignBudget,
         survivors: Vec<LtcOutPoint>,
@@ -399,7 +397,6 @@ impl From<OrderV1> for Order {
                     nonce: None,
                     proven_at: Some(proven_at),
                     variants,
-                    lock: None,
                     placeholder_signs: SignBudget::default(),
                     survivors,
                     sweeps,
@@ -928,7 +925,6 @@ pub(crate) mod samples {
                     nonce: None,
                     proven_at: Some(21_000_000),
                     variants: vec![ltc_signed()],
-                    lock: None,
                     placeholder_signs: SignBudget::default(),
                     survivors: vec![LtcOutPoint {
                         txid: [0x12; 32],

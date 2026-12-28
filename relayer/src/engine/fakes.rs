@@ -158,6 +158,8 @@ pub struct World {
     pub ltc_feerate: u64,
     /// The error every Litecoin read fails with.
     pub ltc_down: Option<String>,
+    /// How many more `order` reads succeed before each one fails.
+    pub order_reads_left: Option<u32>,
     /// How many more script reads succeed before each one fails as over the subrequest limit.
     pub script_reads_left: Option<u32>,
 
@@ -308,6 +310,7 @@ impl World {
             ltc_refused: BTreeSet::new(),
             ltc_feerate: inputs.ltc_feerate_kvb,
             ltc_down: None,
+            order_reads_left: None,
             script_reads_left: None,
             eth_utxos: BTreeMap::new(),
             eth_refused: BTreeSet::new(),
@@ -1397,7 +1400,6 @@ impl World {
                 nonce: Some(nonce),
                 proven_at: None,
                 variants,
-                lock,
                 placeholder_signs,
                 survivors,
                 sweeps,
@@ -1406,28 +1408,17 @@ impl World {
                 if self.proves(proofs, &slots::head_slots(&placeholder))
                     && self.eth_landed.contains(&placeholder.tx_id)
                 {
-                    if let Some(done) = lock {
-                        Step::ToEth(ToEthStep::Claim {
-                            placeholder,
-                            proven_at: proofs.block_number,
-                            lock: done,
-                            proof: None,
-                            nonce: None,
-                        })
-                    } else {
-                        Step::ToEth(ToEthStep::Recover {
-                            placeholder,
-                            salt,
-                            nonce: None,
-                            proven_at: Some(proofs.block_number),
-                            variants,
-                            lock: None,
-                            placeholder_signs,
-                            survivors,
-                            sweeps,
-                            sweep_inputs,
-                        })
-                    }
+                    Step::ToEth(ToEthStep::Recover {
+                        placeholder,
+                        salt,
+                        nonce: None,
+                        proven_at: Some(proofs.block_number),
+                        variants,
+                        placeholder_signs,
+                        survivors,
+                        sweeps,
+                        sweep_inputs,
+                    })
                 } else if clears(self, nonce) {
                     Step::ToEth(ToEthStep::Recover {
                         placeholder,
@@ -1435,7 +1426,6 @@ impl World {
                         nonce: None,
                         proven_at: None,
                         variants,
-                        lock,
                         placeholder_signs,
                         survivors,
                         sweeps,
@@ -1723,7 +1713,6 @@ impl World {
                 placeholder,
                 proven_at: Some(proven_at),
                 variants,
-                lock: None,
                 ..
             }) if is_variant(&variants) => (
                 Step::ToEth(ToEthStep::Claim {
@@ -1741,13 +1730,10 @@ impl World {
                 nonce,
                 proven_at: None,
                 variants,
-                lock: None,
                 placeholder_signs,
-                survivors,
-                sweeps,
-                sweep_inputs,
+                ..
             }) if is_variant(&variants) => (
-                Step::ToEth(ToEthStep::Recover {
+                Step::ToEth(ToEthStep::Lock {
                     placeholder,
                     salt,
                     nonce,
@@ -1755,9 +1741,6 @@ impl World {
                     variants,
                     lock: Some(lock),
                     placeholder_signs,
-                    survivors,
-                    sweeps,
-                    sweep_inputs,
                 }),
                 2,
             ),
@@ -1903,7 +1886,6 @@ impl World {
             nonce,
             proven_at,
             variants,
-            lock,
             placeholder_signs,
             mut sweeps,
             mut sweep_inputs,
@@ -1922,7 +1904,6 @@ impl World {
                 nonce,
                 proven_at,
                 variants,
-                None,
                 placeholder_signs,
                 Vec::new(),
                 Vec::new(),
@@ -1933,7 +1914,6 @@ impl World {
                 nonce,
                 proven_at,
                 variants,
-                lock,
                 placeholder_signs,
                 sweeps,
                 sweep_inputs,
@@ -1944,7 +1924,6 @@ impl World {
                 nonce,
                 proven_at,
                 variants,
-                lock,
                 placeholder_signs,
                 sweeps,
                 sweep_inputs,
@@ -1961,7 +1940,6 @@ impl World {
                 nonce,
                 proven_at,
                 variants,
-                lock,
                 placeholder_signs,
                 survivors,
                 sweeps,
@@ -2244,6 +2222,14 @@ impl Canister for Fake {
             }));
         }
         assert_eq!(canister, BRIDGE);
+        if method == "order"
+            && let Some(left) = &mut world.order_reads_left
+        {
+            if *left == 0 {
+                return Err(IcError::Transport("order read failed".to_string()));
+            }
+            *left -= 1;
+        }
         Ok(world.bridge(method, &arg))
     }
 }

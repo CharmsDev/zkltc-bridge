@@ -469,7 +469,6 @@ pub async fn prove_ltc_final(
         | Step::ToEth(ToEthStep::Recover {
             placeholder,
             proven_at: Some(proven_at),
-            lock: None,
             ..
         }) => {
             if let Step::ToEth(ToEthStep::Recover {
@@ -507,10 +506,9 @@ pub async fn prove_ltc_final(
             proven_at: None,
             variants,
             placeholder_signs,
-            survivors,
+            survivors: _,
             sweeps,
-            sweep_inputs,
-            lock: None,
+            sweep_inputs: _,
         }) => {
             for sweep in &sweeps {
                 state::remove_recovery_sweep(&sweep.txid);
@@ -526,7 +524,7 @@ pub async fn prove_ltc_final(
                     .saturating_sub(before.ltc_miner.saturating_sub(order.authorized.ltc_miner));
                 state::set_fee_state(fee_state);
             }
-            order.step = Step::ToEth(ToEthStep::Recover {
+            order.step = Step::ToEth(ToEthStep::Lock {
                 placeholder,
                 salt,
                 nonce,
@@ -534,9 +532,6 @@ pub async fn prove_ltc_final(
                 variants,
                 lock: Some(done),
                 placeholder_signs,
-                survivors,
-                sweeps,
-                sweep_inputs,
             });
             settle_deposits(&order, id);
             credit_treasury_output(host, &tx, 2, &treasury);

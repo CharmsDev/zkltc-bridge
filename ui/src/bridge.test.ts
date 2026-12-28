@@ -60,7 +60,6 @@ const steps = {
         nonce: [],
         proven_at: [],
         variants: [],
-        lock: [],
         placeholder_signs: { last_signed_at: 0n, variants: 0 },
         survivors: [],
         sweeps: [],

@@ -204,7 +204,6 @@ pub enum ToEthStep {
         nonce: Option<u64>,
         proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
-        lock: Option<LtcFinal>,
         placeholder_signs: SignBudget,
         survivors: Vec<LtcOutPoint>,
         sweeps: Vec<LtcSigned>,

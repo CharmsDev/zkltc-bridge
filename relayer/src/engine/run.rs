@@ -1107,7 +1107,10 @@ impl<'a, P: Ports> Run<'a, P> {
                     match self.ports.bridge().order(*id).await {
                         Ok(Some(fresh)) => order = fresh,
                         Ok(None) => break,
-                        Err(err) => self.record(Action::Read, Err(err.into()))?,
+                        Err(err) => {
+                            self.record(Action::Read, Err(err.into()))?;
+                            break;
+                        }
                     }
                 }
             }

@@ -378,6 +378,21 @@ fn an_unfunded_placeholder_does_not_lock() {
 }
 
 #[test]
+fn a_failed_order_reread_does_not_price_the_lock() {
+    let (world, id) = to_eth_order(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    // The tick's first order listing succeeds. The re-read after `sign_eth` fails.
+    fakes.world.borrow_mut().order_reads_left = Some(0);
+    let report = fakes.tick();
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+    assert!(
+        calls(&fakes, "sign_lock").is_empty(),
+        "{:?}",
+        report.entries
+    );
+}
+
+#[test]
 fn lock_fee_uses_the_placeholder_charge_from_the_same_tick() {
     let (mut world, id) = to_eth_order(placeholder_step(None));
     {

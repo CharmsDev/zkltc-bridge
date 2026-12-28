@@ -2199,11 +2199,33 @@ fn a_signed_lock_recovers_before_the_placeholder_is_proved() {
     assert_eq!(b.order(id).authorized.ltc_miner, 2_500);
     assert!(matches!(
         b.order(id).step,
-        Step::ToEth(ToEthStep::Recover {
+        Step::ToEth(ToEthStep::Lock {
             lock: Some(_),
             proven_at: None,
             ..
         })
+    ));
+    let survivors = survivors_without(&b.order(id), &first);
+    assert!(matches!(
+        block_on(engine::sign_lock(
+            &b.host,
+            id,
+            serialize(&lock),
+            spell.clone()
+        )),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(&b.host, id, survivors)),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        b.as_controller(|host| engine::reset_recovery_sweeps(host, id)),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        prove_recovery(&b, id, &lock),
+        Err(Error::WrongStep(_))
     ));
 }
 

@@ -201,7 +201,6 @@ fn to_eth_steps() -> Vec<ToEthStep> {
             nonce: None,
             proven_at: Some(21_000_000),
             variants: vec![ltc_signed()],
-            lock: None,
             placeholder_signs: budget::SignBudget::default(),
             survivors: vec![outpoint(0xd1)],
             sweeps: vec![ltc_signed()],

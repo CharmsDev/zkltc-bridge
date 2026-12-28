@@ -678,7 +678,6 @@ fn eth_outcome(
             nonce,
             proven_at: None,
             variants,
-            lock,
             placeholder_signs,
             survivors,
             sweeps,
@@ -690,26 +689,16 @@ fn eth_outcome(
                     && head.tx_id == placeholder.tx_id
                     && head.index == 0 =>
             {
-                if let Some(done) = lock {
-                    Ok(Outcome::Advance(Step::ToEth(ToEthStep::Claim {
-                        placeholder: *placeholder,
-                        proven_at: block,
-                        lock: done.clone(),
-                        proof: None,
-                        nonce: None,
-                    })))
-                } else {
-                    Ok(Outcome::ProveRecoverPlaceholder {
-                        placeholder: *placeholder,
-                        salt: *salt,
-                        variants: variants.clone(),
-                        placeholder_signs: *placeholder_signs,
-                        proven_at: block,
-                        survivors: survivors.clone(),
-                        sweeps: sweeps.clone(),
-                        sweep_inputs: sweep_inputs.clone(),
-                    })
-                }
+                Ok(Outcome::ProveRecoverPlaceholder {
+                    placeholder: *placeholder,
+                    salt: *salt,
+                    variants: variants.clone(),
+                    placeholder_signs: *placeholder_signs,
+                    proven_at: block,
+                    survivors: survivors.clone(),
+                    sweeps: sweeps.clone(),
+                    sweep_inputs: sweep_inputs.clone(),
+                })
             }
             None if passed(nonce) => Ok(Outcome::ClearNonce),
             _ => Ok(Outcome::Unchanged),
@@ -814,7 +803,6 @@ pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Resu
                 nonce: None,
                 proven_at: Some(proven_at),
                 variants,
-                lock: None,
                 placeholder_signs,
                 survivors,
                 sweeps,

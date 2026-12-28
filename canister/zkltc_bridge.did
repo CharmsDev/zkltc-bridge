@@ -337,7 +337,6 @@ type ToEthStep = variant {
   Recover : record {
     survivors : vec LtcOutPoint;
     placeholder_signs : SignBudget;
-    lock : opt LtcFinal;
     salt : blob;
     proven_at : opt nat64;
     variants : vec LtcSigned;
