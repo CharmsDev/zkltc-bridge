@@ -3,11 +3,13 @@ use std::collections::BTreeSet;
 use bitcoin::{OutPoint, ScriptBuf, consensus, hashes::Hash};
 
 use super::{
-    Error, Guard, Host, Lock, Wallet, charge, claim_cost, credit_deposit, current_inputs,
+    Error, Guard, Host, Lock, Wallet, audit, charge, claim_cost, credit_deposit, current_inputs,
     deposit_path, gas_wallet_address, load_order, load_route, open_orders, rejected,
-    require_relayer, sign_batches, step_advanced, waiting, wallet_key, wrong_step,
+    require_controller, require_relayer, sign_batches, step_advanced, waiting, wallet_key,
+    wrong_step,
 };
 use crate::{
+    audit::AuditEvent,
     calls::FinalityProof,
     ltc::{self, LtcVariant},
     model::{
@@ -213,11 +215,15 @@ pub async fn sign_lock_recovery(
     let now = host.now();
     let last_inputs = sweep_inputs.last().map(Vec::as_slice).unwrap_or(&[]);
     let named: BTreeSet<_> = survivors.iter().copied().collect();
+    let conflict_from = state::recovery_conflict_from(id);
     if sweeps
         .iter()
         .zip(sweep_inputs.iter())
-        .any(|(sweep, previous)| {
-            lock_variant_signed(sweep) && previous.iter().all(|outpoint| !named.contains(outpoint))
+        .enumerate()
+        .any(|(index, (sweep, previous))| {
+            index >= conflict_from
+                && lock_variant_signed(sweep)
+                && previous.iter().all(|outpoint| !named.contains(outpoint))
         })
     {
         return Err(Error::Rejected(
@@ -346,6 +352,26 @@ pub async fn sign_lock_recovery(
     Ok(raw)
 }
 
+/// Lifts the replacement-conflict constraint on a Recover order so the relayer can sign a
+/// sweep of the deposits that survive now. Prior sweeps stay recorded and pending, so one
+/// that confirms later can still be proved, and `credit_ltc` still ignores it until then.
+pub fn reset_recovery_sweeps(host: &impl Host, id: OrderId) -> Result<(), Error> {
+    require_controller(host)?;
+    let _guard = Guard::acquire(Lock::Order(id))?;
+    let order = load_order(id)?;
+    let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step else {
+        return Err(wrong_step(&order));
+    };
+    state::set_recovery_conflict_from(id, sweeps.len() as u64);
+    audit(
+        host,
+        AuditEvent::ControllerAction {
+            detail: format!("reset_recovery_sweeps {id}"),
+        },
+    );
+    Ok(())
+}
+
 /// Whether `credit_ltc` must leave `txid` uncredited because a recovery sweep of that id is
 /// still waiting for 24-block finality.
 pub fn recovery_unfinalized(txid: [u8; 32]) -> bool {
@@ -427,6 +453,7 @@ pub async fn prove_lock_recovery(
             state::remove_recovery_sweep(&sweep.txid);
         }
     }
+    state::remove_recovery_conflict_from(id);
     order.step = Step::ToEth(ToEthStep::Abandoned { nonce: None });
     order.signs = Default::default();
     state::put_order(id, order.clone());

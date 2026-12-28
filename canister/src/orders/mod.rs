@@ -37,7 +37,7 @@ pub use litecoin::{
     certify_beam_out, lock_rules, prove_ltc_final, sign_lock, sign_unlock, unlock_rules,
 };
 use recovery::{lock_variant_signed, recovery_unfinalized};
-pub use recovery::{prove_lock_recovery, sign_lock_recovery};
+pub use recovery::{prove_lock_recovery, reset_recovery_sweeps, sign_lock_recovery};
 
 use crate::{
     audit::{self, AuditEvent},

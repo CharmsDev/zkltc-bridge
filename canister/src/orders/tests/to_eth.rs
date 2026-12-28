@@ -2245,6 +2245,81 @@ fn recovery_refuses_a_sweep_that_shares_no_input_with_an_earlier_sweep() {
 }
 
 #[test]
+fn a_controller_reset_lets_recovery_sweep_a_disjoint_survivor() {
+    let mut b = Bridge::new();
+    let (route, id, deposit) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let first = sign_recovery(&b, id, vec![outpoint(&deposit, 1)]);
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(
+            &b.host,
+            id,
+            vec![outpoint(&deposit, 2)]
+        )),
+        Err(Error::Rejected(_))
+    ));
+    assert!(matches!(
+        engine::drop_ltc_credit(&b.host, deposit.compute_txid().to_byte_array()),
+        Err(Error::Waiting(_))
+    ));
+    b.as_controller(|host| engine::reset_recovery_sweeps(host, id))
+        .unwrap();
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover { .. })
+    ));
+    assert_eq!(
+        b.credit_ltc(&first).unwrap(),
+        engine::Credited::default(),
+        "the earlier sweep stays uncredited until it is final"
+    );
+    let later = sign_recovery(&b, id, vec![outpoint(&deposit, 2)]);
+    assert_ne!(first.compute_txid(), later.compute_txid());
+    assert_eq!(later.output[0].script_pubkey, deposit_script(&route));
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(
+            &b.host,
+            id,
+            vec![outpoint(&deposit, 0)]
+        )),
+        Err(Error::Rejected(_))
+    ));
+    let recovered = prove_recovery(&b, id, &first).unwrap();
+    assert_eq!(
+        recovered.step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint(&deposit, 1)))
+            .unwrap()
+            .state,
+        DepositState::Settled(id)
+    );
+    let held = held(&route.dest.route_id());
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].0, DepositId::Ltc(outpoint(&first, 0)));
+}
+
+#[test]
+fn reset_recovery_sweeps_refuses_an_order_that_is_not_recovering() {
+    let mut b = Bridge::new();
+    let (_, id, _) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    assert!(matches!(
+        b.as_controller(|host| engine::reset_recovery_sweeps(host, id)),
+        Err(Error::WrongStep(_))
+    ));
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
+}
+
+#[test]
 fn an_unsigned_recovery_sweep_does_not_block_a_later_survivor_set() {
     let mut b = Bridge::new();
     let (_, id, deposit) = order_at_lock_from_three_deposits(&mut b);

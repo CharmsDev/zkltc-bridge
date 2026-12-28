@@ -40,6 +40,7 @@ thread_local! {
     static BALANCE: Cell<u64> = cell(Region::TreasuryBalance, 0);
     static WITHDRAWALS: Map<[u8; 32], Withdrawal> = map(Region::Withdrawals);
     static RECOVERY_SWEEPS: Map<[u8; 32], ()> = map(Region::RecoverySweeps);
+    static RECOVERY_CONFLICT_FROM: Map<OrderId, u64> = map(Region::RecoveryConflictFrom);
 }
 
 const FIRST_OUTPOINT: LtcOutPoint = LtcOutPoint {
@@ -259,6 +260,20 @@ pub fn put_recovery_sweep(txid: [u8; 32]) {
 
 pub fn remove_recovery_sweep(txid: &[u8; 32]) {
     RECOVERY_SWEEPS.with_borrow_mut(|sweeps| sweeps.remove(txid));
+}
+
+/// The first sweep index whose recorded inputs still constrain a replacement. Sweeps before
+/// this index stay on the order so `prove_lock_recovery` can still certify them.
+pub fn recovery_conflict_from(id: OrderId) -> usize {
+    RECOVERY_CONFLICT_FROM.with_borrow(|from| from.get(&id).unwrap_or(0) as usize)
+}
+
+pub fn set_recovery_conflict_from(id: OrderId, from: u64) {
+    RECOVERY_CONFLICT_FROM.with_borrow_mut(|map| map.insert(id, from));
+}
+
+pub fn remove_recovery_conflict_from(id: OrderId) {
+    RECOVERY_CONFLICT_FROM.with_borrow_mut(|map| map.remove(&id));
 }
 
 pub fn gas_entry(nonce: u64) -> Option<EthTxRef> {
