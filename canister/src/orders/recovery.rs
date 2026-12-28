@@ -3,11 +3,13 @@ use std::collections::BTreeSet;
 use bitcoin::{OutPoint, ScriptBuf, consensus, hashes::Hash};
 
 use super::{
-    Error, Guard, Host, Lock, Wallet, charge, claim_cost, credit_deposit, current_inputs,
+    Error, Guard, Host, Lock, Wallet, audit, charge, claim_cost, credit_deposit, current_inputs,
     deposit_path, gas_wallet_address, load_order, load_route, open_orders, rejected,
-    require_relayer, sign_batches, step_advanced, waiting, wallet_key, wrong_step,
+    require_controller, require_relayer, sign_batches, step_advanced, waiting, wallet_key,
+    wrong_step,
 };
 use crate::{
+    audit::AuditEvent,
     calls::FinalityProof,
     ltc::{self, LtcVariant},
     model::{
@@ -220,11 +222,16 @@ pub async fn sign_lock_recovery(
     let now = host.now();
     let last_inputs = sweep_inputs.last().map(Vec::as_slice).unwrap_or(&[]);
     let named: BTreeSet<_> = survivors.iter().copied().collect();
+    let reset = state::recovery_reset(id);
+    let conflict_from = reset.conflict_from as usize;
     if sweeps
         .iter()
         .zip(sweep_inputs.iter())
-        .any(|(sweep, previous)| {
-            lock_variant_signed(sweep) && previous.iter().all(|outpoint| !named.contains(outpoint))
+        .enumerate()
+        .any(|(index, (sweep, previous))| {
+            index >= conflict_from
+                && lock_variant_signed(sweep)
+                && previous.iter().all(|outpoint| !named.contains(outpoint))
         })
     {
         return Err(Error::Rejected(
@@ -238,7 +245,9 @@ pub async fn sign_lock_recovery(
     {
         let feerate = current_inputs(&state::fee_state(), now)?.ltc_feerate_kvb;
         let (_, bumped) = ltc::build_recovery(&inputs, &deposit, feerate).map_err(rejected)?;
-        if !raises_rate(last, &bumped) || bumped.miner_fee > recovery_fee_remaining(&order) {
+        if !raises_rate(last, &bumped)
+            || bumped.miner_fee.saturating_add(reset.prior_miner) > recovery_fee_remaining(&order)
+        {
             return Ok(last.raw.clone().expect("raw is some"));
         }
     }
@@ -260,7 +269,7 @@ pub async fn sign_lock_recovery(
     } else {
         let feerate = current_inputs(&state::fee_state(), now)?.ltc_feerate_kvb;
         let (tx, variant) = ltc::build_recovery(&inputs, &deposit, feerate).map_err(rejected)?;
-        if variant.miner_fee > recovery_fee_remaining(&order) {
+        if variant.miner_fee.saturating_add(reset.prior_miner) > recovery_fee_remaining(&order) {
             return Err(Error::Rejected(
                 "the recovery miner fee exceeds the order's remaining fee".to_string(),
             ));
@@ -304,7 +313,15 @@ pub async fn sign_lock_recovery(
         next_inputs.push(survivors.clone());
         let entering = matches!(order.step, Step::ToEth(ToEthStep::Lock { .. }));
         let before = order.authorized;
-        order.authorized.ltc_miner = order.authorized.ltc_miner.max(variant.miner_fee);
+        let generation_max = next_sweeps[conflict_from..]
+            .iter()
+            .map(|sweep| sweep.miner_fee)
+            .max()
+            .unwrap_or(variant.miner_fee);
+        order.authorized.ltc_miner = order
+            .authorized
+            .ltc_miner
+            .max(reset.prior_miner.saturating_add(generation_max));
         let mut fee_state = state::fee_state();
         charge(&mut fee_state, &before, &order.authorized);
         state::set_fee_state(fee_state);
@@ -351,6 +368,41 @@ pub async fn sign_lock_recovery(
     let raw = consensus::serialize(&tx);
     update_sweep(id, txid, |sweep| sweep.raw = Some(raw.clone()));
     Ok(raw)
+}
+
+/// Lifts the replacement-conflict constraint on a Recover order so the relayer can sign a
+/// sweep of the deposits that survive now. Prior sweeps stay recorded and pending, so one
+/// that confirms later can still be proved, and `credit_ltc` still ignores it until then.
+pub fn reset_recovery_sweeps(host: &impl Host, id: OrderId) -> Result<(), Error> {
+    require_controller(host)?;
+    let _guard = Guard::acquire(Lock::Order(id))?;
+    let order = load_order(id)?;
+    let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = &order.step else {
+        return Err(wrong_step(&order));
+    };
+    let reset = state::recovery_reset(id);
+    let from = reset.conflict_from as usize;
+    let generation_max = sweeps
+        .get(from..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|sweep| sweep.miner_fee)
+        .max()
+        .unwrap_or(0);
+    state::set_recovery_reset(
+        id,
+        state::RecoveryReset {
+            conflict_from: sweeps.len() as u64,
+            prior_miner: reset.prior_miner.saturating_add(generation_max),
+        },
+    );
+    audit(
+        host,
+        AuditEvent::ControllerAction {
+            detail: format!("reset_recovery_sweeps {id}"),
+        },
+    );
+    Ok(())
 }
 
 /// Whether `credit_ltc` must leave `txid` uncredited because a recovery sweep of that id is
@@ -434,6 +486,7 @@ pub async fn prove_lock_recovery(
             state::remove_recovery_sweep(&sweep.txid);
         }
     }
+    state::remove_recovery_conflict_from(id);
     order.step = Step::ToEth(ToEthStep::Abandoned { nonce: None });
     order.signs = Default::default();
     state::put_order(id, order.clone());

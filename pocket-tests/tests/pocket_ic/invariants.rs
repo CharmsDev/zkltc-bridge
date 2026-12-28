@@ -583,6 +583,7 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
         );
         unauthorized::<Vec<u8>>(&b, sender, "withdraw_treasury", (vec![to_ltc.anchor],));
         unauthorized::<()>(&b, sender, "reset_sign_budget", (to_eth.id,));
+        unauthorized::<()>(&b, sender, "reset_recovery_sweeps", (to_eth.id,));
     }
     let spent = balance - b.env.pic.cycle_balance(b.env.bridge);
     assert!(
@@ -684,4 +685,61 @@ fn a_partially_signed_lock_recovers_on_pocket_ic() {
         Step::ToEth(ToEthStep::Abandoned { nonce: None })
     );
     assert_eq!(first.compute_txid(), flow.deposit.compute_txid());
+}
+
+fn three_deposit_lock(b: &mut Bridge) -> (ToEth, Transaction) {
+    let route = b.open_route(DestinationArg::Ethereum(relay::user().to_string()));
+    let script = verify::p2wpkh(&route.route.deposit_key);
+    let deposit = payment(0xd3, &script, &[80_000, 80_000, 80_000]);
+    let credited = b.credit_final_ltc(&deposit);
+    let id = credited.orders[0];
+    let flow = ToEth {
+        route,
+        deposit: deposit.clone(),
+        id,
+    };
+    flow.sign_placeholder(b);
+    flow.land_placeholder(b);
+    b.prove_implementation();
+    (flow, deposit)
+}
+
+#[test]
+fn a_controller_reset_lets_recovery_sweep_a_disjoint_survivor() {
+    let mut b = Bridge::start();
+    let (flow, deposit) = three_deposit_lock(&mut b);
+    flow.lock(&mut b, 2_500);
+    let first_survivors = vec![LtcOutPoint::from(OutPoint::new(deposit.compute_txid(), 1))];
+    let first_raw: Result<Vec<u8>, Error> =
+        b.call("sign_lock_recovery", (flow.id, first_survivors));
+    let first = deserialize::<Transaction>(&first_raw.expect("the first sweep signs")).unwrap();
+    b.env.advance_secs(600);
+    let disjoint = vec![LtcOutPoint::from(OutPoint::new(deposit.compute_txid(), 2))];
+    let refused: Result<Vec<u8>, Error> = b.call("sign_lock_recovery", (flow.id, disjoint.clone()));
+    assert!(matches!(refused, Err(Error::Rejected(_))), "{refused:?}");
+    let relayer_reset: Result<(), Error> = b.call("reset_recovery_sweeps", (flow.id,));
+    assert_eq!(relayer_reset, Err(Error::Unauthorized));
+    b.call_as::<Result<(), Error>>(b.env.controller, "reset_recovery_sweeps", (flow.id,))
+        .expect("the controller resets recovery sweeps");
+    let later_raw: Result<Vec<u8>, Error> = b.call("sign_lock_recovery", (flow.id, disjoint));
+    let later = deserialize::<Transaction>(&later_raw.expect("the disjoint sweep signs")).unwrap();
+    assert_ne!(first.compute_txid(), later.compute_txid());
+    b.env
+        .mark_ltc_final(first.compute_txid(), relay::LTC_FINAL_HEIGHT);
+    let recovered: Result<Order, Error> =
+        b.call("prove_lock_recovery", (flow.id, finality_proof(&first)));
+    assert_eq!(
+        recovered.expect("the earlier sweep still proves").step,
+        Step::ToEth(ToEthStep::Abandoned { nonce: None })
+    );
+}
+
+#[test]
+fn reset_recovery_sweeps_refuses_an_order_that_is_not_recovering() {
+    let mut b = Bridge::start();
+    let (flow, _, _) = two_deposit_lock(&mut b);
+    flow.lock(&mut b, 2_500);
+    let refused: Result<(), Error> =
+        b.call_as(b.env.controller, "reset_recovery_sweeps", (flow.id,));
+    assert!(matches!(refused, Err(Error::WrongStep(_))), "{refused:?}");
 }

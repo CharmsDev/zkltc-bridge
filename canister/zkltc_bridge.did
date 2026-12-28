@@ -403,6 +403,9 @@ service : (InitArgs) -> {
   // Abandons a Recover order once `finality_litecoin` certifies its sweep.
   prove_lock_recovery : (nat64, FinalityProof) -> (Result_1);
   prove_ltc_final : (nat64, FinalityProof) -> (Result_1);
+  // Lets a Recover order sign a sweep of the deposits that survive now, even when that
+  // sweep shares no input with an earlier signed sweep.
+  reset_recovery_sweeps : (nat64) -> (Result_6);
   reset_sign_budget : (nat64) -> (Result_6);
   route : (blob) -> (opt RouteView) query;
   routes : (opt blob, nat64) -> (vec RouteView) query;

@@ -436,6 +436,13 @@ fn reset_sign_budget(order: OrderId) -> Result<(), Error> {
     engine::reset_sign_budget(&IcHost::new(), order)
 }
 
+/// Lets a Recover order sign a sweep of the deposits that survive now, even when that sweep
+/// shares no input with an earlier signed sweep.
+#[update]
+fn reset_recovery_sweeps(order: OrderId) -> Result<(), Error> {
+    engine::reset_recovery_sweeps(&IcHost::new(), order)
+}
+
 #[query]
 fn route(id: RouteId) -> Option<RouteView> {
     state::route(&id).map(|route| route_view(id, route))
