@@ -471,6 +471,7 @@ pub async fn prove_ltc_final(
                 for sweep in sweeps {
                     state::remove_recovery_sweep(&sweep.txid);
                 }
+                state::remove_recovery_conflict_from(id);
                 if let Some(lock) = variants.iter().find(|variant| variant.txid == txid) {
                     let before = order.authorized;
                     order.authorized.ltc_miner = lock.miner_fee;

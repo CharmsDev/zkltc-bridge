@@ -40,6 +40,7 @@ thread_local! {
     static BALANCE: Cell<u64> = cell(Region::TreasuryBalance, 0);
     static WITHDRAWALS: Map<[u8; 32], Withdrawal> = map(Region::Withdrawals);
     static RECOVERY_SWEEPS: Map<[u8; 32], ()> = map(Region::RecoverySweeps);
+    static RECOVERY_CONFLICT_FROM: Map<OrderId, RecoveryReset> = map(Region::RecoveryConflictFrom);
 }
 
 const FIRST_OUTPOINT: LtcOutPoint = LtcOutPoint {
@@ -259,6 +260,53 @@ pub fn put_recovery_sweep(txid: [u8; 32]) {
 
 pub fn remove_recovery_sweep(txid: &[u8; 32]) {
     RECOVERY_SWEEPS.with_borrow_mut(|sweeps| sweeps.remove(txid));
+}
+
+/// Reset state for one Recover order. `conflict_from` is the first sweep whose inputs still
+/// constrain a replacement. `prior_miner` is the sum of the highest miner fee in each earlier
+/// generation, because one sweep from each generation can confirm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReset {
+    pub conflict_from: u64,
+    pub prior_miner: u64,
+}
+
+impl Storable for RecoveryReset {
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 16,
+        is_fixed_size: true,
+    };
+
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned((*self).into_bytes())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        [
+            self.conflict_from.to_be_bytes(),
+            self.prior_miner.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        Self {
+            conflict_from: u64::from_be_bytes(bytes[..8].try_into().expect("conflict index")),
+            prior_miner: u64::from_be_bytes(bytes[8..].try_into().expect("prior miner fee")),
+        }
+    }
+}
+
+pub fn recovery_reset(id: OrderId) -> RecoveryReset {
+    RECOVERY_CONFLICT_FROM.with_borrow(|map| map.get(&id).unwrap_or_default())
+}
+
+pub fn set_recovery_reset(id: OrderId, reset: RecoveryReset) {
+    RECOVERY_CONFLICT_FROM.with_borrow_mut(|map| map.insert(id, reset));
+}
+
+pub fn remove_recovery_conflict_from(id: OrderId) {
+    RECOVERY_CONFLICT_FROM.with_borrow_mut(|map| map.remove(&id));
 }
 
 pub fn gas_entry(nonce: u64) -> Option<EthTxRef> {

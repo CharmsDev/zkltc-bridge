@@ -47,6 +47,8 @@ pub enum Region {
     Withdrawals = 16,
     /// `StableBTreeMap<[u8; 32], ()>`: recovery sweep txids that are not yet final
     RecoverySweeps = 17,
+    /// `StableBTreeMap<OrderId, RecoveryReset>`: conflict index and miner fees of earlier generations
+    RecoveryConflictFrom = 18,
 }
 
 thread_local! {
@@ -84,6 +86,7 @@ mod tests {
             (Region::TreasuryBalance, 15),
             (Region::Withdrawals, 16),
             (Region::RecoverySweeps, 17),
+            (Region::RecoveryConflictFrom, 18),
         ];
         for (region, id) in table {
             assert_eq!(region as u8, id, "{region:?}");
