@@ -18,8 +18,8 @@ use crate::{
     light::EthProofs,
     ltc,
     model::{
-        Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order,
-        OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
+        Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcSigned,
+        LtcUtxo, Order, OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
     },
     selection::{self, Candidate, MAX_ORDER_DEPOSITS},
     state,
@@ -498,7 +498,7 @@ pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Erro
         match &live.step {
             Step::ToEth(ToEthStep::Placeholder { .. }) => {}
             Step::ToEth(ToEthStep::Lock { variants, .. })
-                if variants.iter().all(|variant| variant.raw.is_none()) => {}
+                if variants.iter().all(|variant| !lock_variant_signed(variant)) => {}
             Step::ToEth(ToEthStep::Lock { .. }) => {
                 return Err(Error::Waiting(format!(
                     "order {order} still has a signed lock"
@@ -535,6 +535,13 @@ pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Erro
     Ok(dropped)
 }
 
+/// A lock variant is signed once `raw` is assembled or any input already holds a threshold
+/// signature. `sign_batches` stores those signatures before `raw` is written, and the public
+/// `order` query returns them.
+fn lock_variant_signed(variant: &LtcSigned) -> bool {
+    variant.raw.is_some() || variant.inputs.iter().any(|input| input.signature.is_some())
+}
+
 /// Releases `order`'s surviving deposits and parks the order on Abandoned with its nonce.
 fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Result<(), Error> {
     let mut order = state::order(id).ok_or_else(|| Error::NotFound(format!("order {id}")))?;
@@ -544,7 +551,7 @@ fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Resul
     let nonce = match &order.step {
         Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => *nonce,
         Step::ToEth(ToEthStep::Lock { variants, .. })
-            if variants.iter().all(|variant| variant.raw.is_none()) =>
+            if variants.iter().all(|variant| !lock_variant_signed(variant)) =>
         {
             None
         }

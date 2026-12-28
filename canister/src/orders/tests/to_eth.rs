@@ -1880,6 +1880,41 @@ fn a_signed_lock_keeps_its_order_after_drop_ltc_credit() {
 }
 
 #[test]
+fn a_lock_with_stored_signatures_and_no_raw_is_not_abandoned() {
+    let mut b = Bridge::new();
+    let (_, id) = order_at_lock(&mut b, &[10_000_000; 12]);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 9_800);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let mut order = b.order(id);
+    let Step::ToEth(ToEthStep::Lock { variants, .. }) = &mut order.step else {
+        panic!("the order is at {}", order.step.name());
+    };
+    assert!(
+        variants[0]
+            .inputs
+            .iter()
+            .all(|input| input.signature.is_some())
+    );
+    variants[0].raw = None;
+    state::put_order(id, order);
+    let DepositId::Ltc(outpoint) = b.order(id).deposits[0] else {
+        panic!("an LTC deposit");
+    };
+    assert!(matches!(
+        engine::drop_ltc_credit(&b.host, outpoint.txid),
+        Err(Error::Waiting(_))
+    ));
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Lock { .. })
+    ));
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint)).unwrap().state,
+        DepositState::Committed(id)
+    );
+}
+
+#[test]
 fn a_certified_lock_keeps_its_deposit_after_drop_ltc_credit() {
     let mut b = Bridge::new();
     let (id, _) = order_at_claim(&mut b);

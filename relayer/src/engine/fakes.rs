@@ -963,7 +963,10 @@ impl World {
             let nonce = match step {
                 Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
                 Step::ToEth(ToEthStep::Lock { ref variants, .. })
-                    if variants.iter().all(|variant| variant.raw.is_none()) =>
+                    if variants.iter().all(|variant| {
+                        variant.raw.is_none()
+                            && variant.inputs.iter().all(|input| input.signature.is_none())
+                    }) =>
                 {
                     None
                 }

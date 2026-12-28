@@ -564,7 +564,7 @@ impl<'a, P: Ports> Run<'a, P> {
             }
             if live_variants(&order.order.step)
                 .iter()
-                .any(|variant| variant.raw.is_some())
+                .any(lock_variant_signed)
             {
                 return Ok(true);
             }
@@ -1775,6 +1775,11 @@ impl<'a, P: Ports> Run<'a, P> {
         let sent = self.broadcast_eth(&signed.raw).await?;
         Ok(format!("cancel: {sent}"))
     }
+}
+
+/// A lock variant is signed once `raw` is assembled or any input already holds a signature.
+fn lock_variant_signed(variant: &LtcSigned) -> bool {
+    variant.raw.is_some() || variant.inputs.iter().any(|input| input.signature.is_some())
 }
 
 /// The variants of a live lock or unlock step.
