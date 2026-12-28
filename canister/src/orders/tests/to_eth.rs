@@ -2020,7 +2020,12 @@ fn a_signed_lock_recovers_surviving_deposits_after_one_deposit_leaves() {
         Step::ToEth(ToEthStep::Abandoned { nonce: None })
     );
     assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&first, 0))), None);
-    assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&second, 0))), None);
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint(&second, 0)))
+            .unwrap()
+            .state,
+        DepositState::Settled(id)
+    );
     let held = held(&route.dest.route_id());
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].0, DepositId::Ltc(outpoint(&sweep, 0)));
@@ -2219,4 +2224,70 @@ fn recovery_refuses_a_miner_fee_above_the_remaining_order_fee() {
         b.order(id).step,
         Step::ToEth(ToEthStep::Lock { .. })
     ));
+}
+
+#[test]
+fn recovery_refuses_a_sweep_that_shares_no_input_with_an_earlier_sweep() {
+    let mut b = Bridge::new();
+    let (_, id, deposit) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    sign_recovery(&b, id, vec![outpoint(&deposit, 1)]);
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    assert!(matches!(
+        block_on(engine::sign_lock_recovery(
+            &b.host,
+            id,
+            vec![outpoint(&deposit, 2)]
+        )),
+        Err(Error::Rejected(_))
+    ));
+}
+
+#[test]
+fn a_recovered_sweep_leaves_its_spent_deposit_settled() {
+    let mut b = Bridge::new();
+    let first = route_to_user(&b);
+    let other = eth::EthAddress::new([0xc3; 20]).expect("nonzero");
+    let second = b.route_to(Destination::Ethereum(other)).1;
+    let tx = ltc_fx::payment(
+        0xe1,
+        vec![
+            pay(80_000, &deposit_script(&first)),
+            pay(80_000, &deposit_script(&first)),
+            pay(80_000, &deposit_script(&second)),
+        ],
+    );
+    let credited = block_on(engine::credit_ltc(
+        &b.host,
+        finality_proof(&tx),
+        None,
+        vec![user()],
+    ))
+    .unwrap();
+    let id = credited.orders[0];
+    sign(&b, id).expect("the placeholder signs");
+    land_placeholder(&mut b, id);
+    b.prove_implementation();
+    let (lock_tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &lock_tx, &spell).unwrap();
+    let sweep = sign_recovery(&b, id, vec![outpoint(&tx, 1)]);
+    prove_recovery(&b, id, &sweep).unwrap();
+    let spent = DepositId::Ltc(outpoint(&tx, 1));
+    assert_eq!(
+        state::deposit(&spent).unwrap().state,
+        DepositState::Settled(id)
+    );
+    let again = block_on(engine::credit_ltc(
+        &b.host,
+        finality_proof(&tx),
+        None,
+        vec![user(), other],
+    ))
+    .unwrap();
+    assert!(!again.deposits.contains(&spent));
+    assert_eq!(
+        state::deposit(&spent).unwrap().state,
+        DepositState::Settled(id)
+    );
 }

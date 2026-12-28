@@ -11,8 +11,8 @@ use crate::{
     calls::FinalityProof,
     ltc::{self, LtcVariant},
     model::{
-        DepositAddress, DepositId, LtcInputSig, LtcOutPoint, LtcSignature, LtcSigned, Order,
-        OrderId, Step, ToEthStep,
+        DepositAddress, DepositId, DepositState, LtcInputSig, LtcOutPoint, LtcSignature, LtcSigned,
+        Order, OrderId, Step, ToEthStep,
     },
     state,
 };
@@ -212,6 +212,15 @@ pub async fn sign_lock_recovery(
     } = recover_parts(&order)?;
     let now = host.now();
     let last_inputs = sweep_inputs.last().map(Vec::as_slice).unwrap_or(&[]);
+    let named: BTreeSet<_> = survivors.iter().copied().collect();
+    if sweep_inputs
+        .iter()
+        .any(|previous| previous.iter().all(|outpoint| !named.contains(outpoint)))
+    {
+        return Err(Error::Rejected(
+            "a replacement recovery sweep must spend an input of every earlier sweep".to_string(),
+        ));
+    }
     if let Some(last) = sweeps.last()
         && recorded_survivors == survivors
         && last.raw.is_some()
@@ -390,8 +399,19 @@ pub async fn prove_lock_recovery(
     }
     let recovered = LtcOutPoint { txid, vout: 0 };
     let value = tx.output[0].value.to_sat();
+    let spent: BTreeSet<_> = survivors.iter().copied().collect();
     for deposit_id in &order.deposits {
-        state::remove_deposit(*deposit_id);
+        match deposit_id {
+            DepositId::Ltc(outpoint) if spent.contains(outpoint) => {
+                if let Some(mut deposit) = state::deposit(deposit_id) {
+                    deposit.state = DepositState::Settled(id);
+                    state::put_deposit(*deposit_id, deposit);
+                }
+            }
+            _ => {
+                state::remove_deposit(*deposit_id);
+            }
+        }
     }
     if state::deposit(&DepositId::Ltc(recovered)).is_none() {
         credit_deposit(host, DepositId::Ltc(recovered), order.route, value);

@@ -90,6 +90,8 @@ pub enum Wait {
     SignBudget(BudgetWait),
     /// Every gas wallet nonce is in flight.
     Nonce,
+    /// A recovery sweep is signed; the recovery loop watches it.
+    Recovery,
 }
 
 pub fn decide(order: &Order, facts: &Facts) -> Plan {
@@ -107,8 +109,15 @@ pub fn decide(order: &Order, facts: &Facts) -> Plan {
                     },
                 },
             ),
-            ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. } => {
-                ltc_step(order, variants, facts)
+            ToEthStep::Lock { variants, .. } => ltc_step(order, variants, facts),
+            ToEthStep::Recover {
+                variants, sweeps, ..
+            } => {
+                if sweeps.iter().any(|sweep| sweep.raw.is_some()) {
+                    Plan::Wait(Wait::Recovery)
+                } else {
+                    ltc_step(order, variants, facts)
+                }
             }
             ToEthStep::Claim {
                 placeholder,
@@ -314,6 +323,7 @@ impl fmt::Display for Wait {
                 write!(f, "the next variant can be signed from {at}")
             }
             Self::Nonce => f.write_str("every gas wallet nonce is in flight"),
+            Self::Recovery => f.write_str("a recovery sweep is signed"),
         }
     }
 }
