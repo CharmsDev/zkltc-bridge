@@ -11,6 +11,7 @@ mod credit;
 mod ethereum;
 mod guard;
 mod litecoin;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -29,11 +30,14 @@ pub use admin::{
 pub use credit::{
     Credited, Dropped, credit_eth, credit_ltc, drop_ltc_credit, open_order, open_route, quote, salt,
 };
+use credit::{credit_deposit, open_orders};
 pub use ethereum::{SignedEth, cancel_eth, prove_eth, prove_implementation, sign_eth};
 pub use guard::{Guard, Lock};
 pub use litecoin::{
     certify_beam_out, lock_rules, prove_ltc_final, sign_lock, sign_unlock, unlock_rules,
 };
+use recovery::{lock_variant_signed, recovery_unfinalized};
+pub use recovery::{prove_lock_recovery, sign_lock_recovery};
 
 use crate::{
     audit::{self, AuditEvent},

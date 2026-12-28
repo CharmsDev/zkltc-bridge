@@ -200,6 +200,26 @@ impl<C: Canister> BridgeClient<C> {
         self.result("certify_beam_out", (id, proofs)).await
     }
 
+    /// Builds and signs a recovery sweep of `survivors` back to the deposit address.
+    pub async fn sign_lock_recovery(
+        &self,
+        id: OrderId,
+        survivors: Vec<LtcOutPoint>,
+    ) -> CallResult<Vec<u8>> {
+        let reply: serde_bytes::ByteBuf =
+            self.result("sign_lock_recovery", (id, survivors)).await?;
+        Ok(reply.into_vec())
+    }
+
+    /// Abandons a Recover order once its sweep is final.
+    pub async fn prove_lock_recovery(
+        &self,
+        id: OrderId,
+        proof: FinalityProof,
+    ) -> CallResult<Order> {
+        self.result("prove_lock_recovery", (id, proof)).await
+    }
+
     /// Signs the lock `tx` with its off-chain `spell` and returns the signed transaction.
     pub async fn sign_lock(&self, id: OrderId, tx: Vec<u8>, spell: Vec<u8>) -> CallResult<Vec<u8>> {
         let reply: serde_bytes::ByteBuf = self

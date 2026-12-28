@@ -199,6 +199,13 @@ pub enum ToEthStep {
         proven_at: u64,
         variants: Vec<LtcSigned>,
     },
+    Recover {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+    },
     Claim {
         placeholder: EthUtxoRef,
         proven_at: u64,

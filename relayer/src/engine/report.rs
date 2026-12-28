@@ -59,6 +59,9 @@ pub enum Action {
     DropLtc {
         txid: [u8; 32],
     },
+    RecoverLock {
+        id: OrderId,
+    },
     CreditEth {
         utxo: EthUtxoRef,
     },
@@ -190,6 +193,7 @@ impl fmt::Display for Action {
             Self::Hints => f.write_str("hints"),
             Self::CreditLtc { txid } => write!(f, "credit_ltc {}", display_hex(txid)),
             Self::DropLtc { txid } => write!(f, "drop_ltc_credit {}", display_hex(txid)),
+            Self::RecoverLock { id } => write!(f, "recover lock {id}"),
             Self::CreditEth { utxo } => {
                 write!(f, "credit_eth 0x{}:{}", hex::encode(utxo.tx_id), utxo.index)
             }

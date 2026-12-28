@@ -37,6 +37,7 @@ pub fn candidates(
                 Step::ToEth(
                     ToEthStep::Placeholder { .. }
                     | ToEthStep::Lock { .. }
+                    | ToEthStep::Recover { .. }
                     | ToEthStep::Delivered { .. }
                     | ToEthStep::Abandoned { .. },
                 )

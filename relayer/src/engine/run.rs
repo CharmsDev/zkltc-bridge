@@ -149,6 +149,7 @@ impl<'a, P: Ports> Run<'a, P> {
         let mut held = Held::new();
         let mut opened = self.credit_litecoin(&view, &mut held).await?;
         self.drop_reorged_ltc(&mut view, &mut held).await?;
+        self.recover_signed_locks(&mut view).await?;
         opened.extend(self.credit_ethereum(&view, &mut held).await?);
         opened.extend(self.open_orders(&held).await?);
         self.add_orders(&mut view, opened).await?;
@@ -553,6 +554,135 @@ impl<'a, P: Ports> Run<'a, P> {
         Ok(())
     }
 
+    /// Recovers surviving deposits of a signed lock whose other deposits left the chain.
+    async fn recover_signed_locks(&mut self, view: &mut View) -> Result<(), Halt> {
+        let ids: Vec<OrderId> = view
+            .orders
+            .iter()
+            .filter(|(_, order)| {
+                matches!(
+                    order.order.step,
+                    Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. })
+                ) && match &order.order.step {
+                    Step::ToEth(
+                        ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. },
+                    ) => variants.iter().any(lock_variant_signed),
+                    _ => false,
+                }
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let order = view.orders[&id].clone();
+            let mut survivors = Vec::new();
+            let mut missing = false;
+            for deposit in &order.order.deposits {
+                let DepositId::Ltc(outpoint) = deposit else {
+                    continue;
+                };
+                match self.ports.litecoin().tx_status(&outpoint.txid).await {
+                    Ok(TxStatus::Confirmed { .. }) => survivors.push(*outpoint),
+                    Ok(TxStatus::Mempool | TxStatus::Unknown) => missing = true,
+                    Err(err) => {
+                        self.record(Action::RecoverLock { id }, Err(err.into()))?;
+                        missing = false;
+                        survivors.clear();
+                        break;
+                    }
+                }
+            }
+            if missing && !survivors.is_empty() {
+                match self.ports.bridge().sign_lock_recovery(id, survivors).await {
+                    Ok(raw) => {
+                        let sent = self.broadcast_ltc(&raw).await;
+                        if sent.is_ok() {
+                            changed = true;
+                        }
+                        self.record(Action::RecoverLock { id }, sent)?;
+                    }
+                    Err(err) => self.record(Action::RecoverLock { id }, Err(err.into()))?,
+                }
+            }
+            let step = view.orders[&id].order.step.clone();
+            if let Step::ToEth(ToEthStep::Recover { variants, .. }) = &step {
+                for variant in variants {
+                    let Some(_) = &variant.raw else {
+                        continue;
+                    };
+                    if let Ok(TxStatus::Confirmed { height }) =
+                        self.ports.litecoin().tx_status(&variant.txid).await
+                        && finality::is_final(height, view.tip)
+                    {
+                        match self.ports.litecoin().finality_proof(&variant.txid).await {
+                            Ok(proof) => match self.ports.bridge().prove_ltc_final(id, proof).await
+                            {
+                                Ok(_) => {
+                                    changed = true;
+                                    self.record(
+                                        Action::RecoverLock { id },
+                                        Ok("lock final".to_string()),
+                                    )?;
+                                }
+                                Err(err) => {
+                                    self.record(Action::RecoverLock { id }, Err(err.into()))?
+                                }
+                            },
+                            Err(err) => self.record(Action::RecoverLock { id }, Err(err.into()))?,
+                        }
+                    }
+                }
+            }
+            if let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = step {
+                for sweep in sweeps {
+                    let Some(raw) = sweep.raw else {
+                        continue;
+                    };
+                    match self.ports.litecoin().tx_status(&sweep.txid).await {
+                        Ok(TxStatus::Confirmed { height })
+                            if finality::is_final(height, view.tip) =>
+                        {
+                            match self.ports.litecoin().finality_proof(&sweep.txid).await {
+                                Ok(proof) => {
+                                    match self.ports.bridge().prove_lock_recovery(id, proof).await {
+                                        Ok(_) => {
+                                            changed = true;
+                                            self.record(
+                                                Action::RecoverLock { id },
+                                                Ok("sweep final".to_string()),
+                                            )?;
+                                        }
+                                        Err(err) => self
+                                            .record(Action::RecoverLock { id }, Err(err.into()))?,
+                                    }
+                                }
+                                Err(err) => {
+                                    self.record(Action::RecoverLock { id }, Err(err.into()))?
+                                }
+                            }
+                        }
+                        Ok(TxStatus::Unknown) => {
+                            let sent = self.broadcast_ltc(&raw).await;
+                            self.record(Action::RecoverLock { id }, sent)?;
+                        }
+                        Ok(_) => {}
+                        Err(err) => self.record(Action::RecoverLock { id }, Err(err.into()))?,
+                    }
+                }
+            }
+        }
+        if changed {
+            view.orders = match self.read_orders().await {
+                Ok(orders) => orders,
+                Err(err) => {
+                    self.record(Action::Read, Err(err.into()))?;
+                    view.orders.clone()
+                }
+            };
+        }
+        Ok(())
+    }
+
     /// Whether a lock that spends a deposit of `txid` is confirmed or in the mempool.
     async fn lock_still_live(&mut self, view: &View, txid: [u8; 32]) -> Result<bool, Halt> {
         for order in view.orders.values() {
@@ -565,6 +695,7 @@ impl<'a, P: Ports> Run<'a, P> {
             if live_variants(&order.order.step)
                 .iter()
                 .any(lock_variant_signed)
+                || matches!(order.order.step, Step::ToEth(ToEthStep::Recover { .. }))
             {
                 return Ok(true);
             }
@@ -1329,11 +1460,18 @@ impl<'a, P: Ports> Run<'a, P> {
         drive: &mut Drive,
     ) -> Result<String, Stop> {
         match &order.order.step {
-            Step::ToEth(ToEthStep::Lock {
-                placeholder,
-                variants,
-                ..
-            }) => self.new_lock(id, order, *placeholder, variants, view).await,
+            Step::ToEth(
+                ToEthStep::Lock {
+                    placeholder,
+                    variants,
+                    ..
+                }
+                | ToEthStep::Recover {
+                    placeholder,
+                    variants,
+                    ..
+                },
+            ) => self.new_lock(id, order, *placeholder, variants, view).await,
             Step::ToLtc(ToLtcStep::Unlock {
                 anchor,
                 beam,
@@ -1623,7 +1761,7 @@ impl<'a, P: Ports> Run<'a, P> {
             scroll_txs,
         } = unsigned;
         match step {
-            Step::ToEth(ToEthStep::Lock { .. }) => Ok(self
+            Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => Ok(self
                 .with_retries(async || bridge.sign_lock(id, tx.clone(), spell.clone()).await)
                 .await?),
             Step::ToLtc(ToLtcStep::Unlock { .. }) => Ok(self
@@ -1785,7 +1923,10 @@ fn lock_variant_signed(variant: &LtcSigned) -> bool {
 /// The variants of a live lock or unlock step.
 fn live_variants(step: &Step) -> &[LtcSigned] {
     match step {
-        Step::ToEth(ToEthStep::Lock { variants, .. })
+        Step::ToEth(ToEthStep::Recover {
+            sweeps, variants, ..
+        }) if sweeps.iter().any(|sweep| sweep.raw.is_some()) => &[],
+        Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
         Step::ToEth(
             ToEthStep::Placeholder { .. }
@@ -1806,7 +1947,9 @@ fn step_nonce(step: &Step) -> Option<u64> {
             | ToEthStep::Abandoned { nonce },
         )
         | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
-        Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Delivered { .. })
+        Step::ToEth(
+            ToEthStep::Lock { .. } | ToEthStep::Recover { .. } | ToEthStep::Delivered { .. },
+        )
         | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => None,
     }
 }
@@ -1821,6 +1964,7 @@ fn step_name(step: &Step) -> &'static str {
     match step {
         Step::ToEth(ToEthStep::Placeholder { .. }) => "Placeholder",
         Step::ToEth(ToEthStep::Lock { .. }) => "Lock",
+        Step::ToEth(ToEthStep::Recover { .. }) => "Recover",
         Step::ToEth(ToEthStep::Claim { .. }) => "Claim",
         Step::ToEth(ToEthStep::Abandoned { .. }) => "Abandoned",
         Step::ToEth(ToEthStep::Delivered { .. }) | Step::ToLtc(ToLtcStep::Delivered { .. }) => {

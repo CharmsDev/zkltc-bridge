@@ -781,6 +781,16 @@ impl World {
                 self.calls.push(format!("prove_ltc_final {id}"));
                 encode(&self.prove_ltc_final(id, &proof))
             }
+            "sign_lock_recovery" => {
+                let (id, survivors): (OrderId, Vec<LtcOutPoint>) = args(arg);
+                self.calls.push(format!("sign_lock_recovery {id}"));
+                encode(&self.sign_lock_recovery(id, survivors))
+            }
+            "prove_lock_recovery" => {
+                let (id, proof): (OrderId, FinalityProof) = args(arg);
+                self.calls.push(format!("prove_lock_recovery {id}"));
+                encode(&self.prove_lock_recovery(id, &proof))
+            }
             other => panic!("the fake bridge has no method {other}"),
         }
     }
@@ -845,6 +855,15 @@ impl World {
         destinations: &[String],
     ) -> Result<Credited, BridgeError> {
         let txid = txid_of(&proof.tx);
+        if self.orders.values().any(|view| {
+            matches!(
+                &view.order.step,
+                Step::ToEth(ToEthStep::Recover { sweeps, .. })
+                    if sweeps.iter().any(|sweep| sweep.txid == txid)
+            )
+        }) {
+            return Ok(Credited::default());
+        }
         self.confirmed_height(&txid, "credit_ltc")?;
         let treasury_final = matches!(
             self.ltc.get(&txid).map(|tx| tx.seen),
@@ -970,7 +989,7 @@ impl World {
                 {
                     None
                 }
-                Step::ToEth(ToEthStep::Lock { .. }) => {
+                Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => {
                     return Err(BridgeError::Waiting("signed lock".to_string()));
                 }
                 _ => {
@@ -1089,7 +1108,10 @@ impl World {
             Step::ToEth(ToEthStep::Placeholder { nonce, .. } | ToEthStep::Claim { nonce, .. })
             | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
             Step::ToEth(
-                ToEthStep::Lock { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
+                ToEthStep::Lock { .. }
+                | ToEthStep::Recover { .. }
+                | ToEthStep::Delivered { .. }
+                | ToEthStep::Abandoned { .. },
             )
             | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => {
                 return Err(BridgeError::WrongStep(
@@ -1132,6 +1154,7 @@ impl World {
                 }
                 Step::ToEth(
                     ToEthStep::Lock { .. }
+                    | ToEthStep::Recover { .. }
                     | ToEthStep::Delivered { .. }
                     | ToEthStep::Abandoned { .. },
                 )
@@ -1362,7 +1385,9 @@ impl World {
         }
         let order = self.order(id)?;
         let (variants, unlock) = match &order.step {
-            Step::ToEth(ToEthStep::Lock { variants, .. }) => (variants.clone(), false),
+            Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. }) => {
+                (variants.clone(), false)
+            }
             Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => (variants.clone(), true),
             _ => return Err(BridgeError::WrongStep("no Litecoin variant".to_string())),
         };
@@ -1420,7 +1445,9 @@ impl World {
                 signed_at: self.now,
             };
             match &mut step {
-                Step::ToEth(ToEthStep::Lock { variants, .. })
+                Step::ToEth(
+                    ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. },
+                )
                 | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants.push(recorded),
                 _ => unreachable!("checked above"),
             }
@@ -1434,7 +1461,7 @@ impl World {
         }
         let mut step = self.orders[&id].order.step.clone();
         let raw = match &mut step {
-            Step::ToEth(ToEthStep::Lock { variants, .. })
+            Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
             | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants
                 .iter_mut()
                 .find(|variant| variant.txid == txid)
@@ -1473,11 +1500,19 @@ impl World {
         let is_variant =
             |variants: &[LtcSigned]| variants.iter().any(|variant| variant.txid == txid);
         let (next, treasury_vout) = match order.step {
-            Step::ToEth(ToEthStep::Lock {
-                placeholder,
-                proven_at,
-                variants,
-            }) if is_variant(&variants) => (
+            Step::ToEth(
+                ToEthStep::Lock {
+                    placeholder,
+                    proven_at,
+                    variants,
+                }
+                | ToEthStep::Recover {
+                    placeholder,
+                    proven_at,
+                    variants,
+                    ..
+                },
+            ) if is_variant(&variants) => (
                 Step::ToEth(ToEthStep::Claim {
                     placeholder,
                     proven_at,
@@ -1507,6 +1542,167 @@ impl World {
         );
         self.set_budget(id, budget::SignBudget::default());
         self.set_step(id, next);
+        self.order(id)
+    }
+
+    fn sign_lock_recovery(
+        &mut self,
+        id: OrderId,
+        survivors: Vec<LtcOutPoint>,
+    ) -> Result<ByteBuf, BridgeError> {
+        let order = self.order(id)?;
+        let signed = match &order.step {
+            Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. }) => {
+                variants.iter().any(|variant| {
+                    variant.raw.is_some()
+                        || variant.inputs.iter().any(|input| input.signature.is_some())
+                })
+            }
+            _ => {
+                return Err(BridgeError::WrongStep(
+                    "recovery needs a signed lock".to_string(),
+                ));
+            }
+        };
+        if !signed {
+            return Err(BridgeError::Rejected(
+                "recovery needs a lock that already holds a signature".to_string(),
+            ));
+        }
+        let known: BTreeSet<LtcOutPoint> = order
+            .deposits
+            .iter()
+            .filter_map(|deposit| match deposit {
+                DepositId::Ltc(outpoint) => Some(*outpoint),
+                DepositId::Eth(_) => None,
+            })
+            .collect();
+        let named: BTreeSet<_> = survivors.iter().copied().collect();
+        if survivors.is_empty() || named.len() != survivors.len() || !named.is_subset(&known) {
+            return Err(BridgeError::Rejected("bad survivors".to_string()));
+        }
+        if named == known {
+            return Err(BridgeError::Rejected(
+                "recovery needs at least one missing deposit".to_string(),
+            ));
+        }
+        if let Step::ToEth(ToEthStep::Recover {
+            survivors: recorded,
+            sweeps,
+            ..
+        }) = &order.step
+            && recorded == &survivors
+            && let Some(raw) = sweeps.last().and_then(|sweep| sweep.raw.clone())
+        {
+            return Ok(ByteBuf::from(raw));
+        }
+        let script = self
+            .routes
+            .iter()
+            .find(|route| route.id == order.route)
+            .map(|route| match &route.route.deposit {
+                DepositAddress::Litecoin(script) => script.clone(),
+                DepositAddress::Ethereum(_) => Vec::new(),
+            })
+            .unwrap_or_else(deposit_script);
+        let total: u64 = self.orders[&id]
+            .deposits
+            .iter()
+            .filter(
+                |entry| matches!(entry.id, DepositId::Ltc(outpoint) if named.contains(&outpoint)),
+            )
+            .map(|entry| entry.deposit.amount)
+            .sum();
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: survivors.iter().map(input).collect(),
+            output: vec![output(&script, total.saturating_sub(1_000))],
+        };
+        let raw = consensus::serialize(&tx);
+        let txid = txid_of(&raw);
+        let sweep = LtcSigned {
+            txid,
+            raw: Some(raw.clone()),
+            inputs: survivors
+                .iter()
+                .enumerate()
+                .map(|(index, _)| LtcInputSig {
+                    index: index as u32,
+                    digest: [index as u8; 32],
+                    signature: Some(LtcSignature([0x11; 64])),
+                })
+                .collect(),
+            miner_fee: 1_000,
+            vsize_bound: 200,
+            scroll_inputs: Vec::new(),
+            signed_at: self.now,
+        };
+        let (placeholder, proven_at, variants, mut sweeps) = match order.step {
+            Step::ToEth(ToEthStep::Lock {
+                placeholder,
+                proven_at,
+                variants,
+            }) => (placeholder, proven_at, variants, Vec::new()),
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                proven_at,
+                variants,
+                sweeps,
+                ..
+            }) => (placeholder, proven_at, variants, sweeps),
+            _ => unreachable!("checked above"),
+        };
+        sweeps.push(sweep);
+        self.set_step(
+            id,
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                proven_at,
+                variants,
+                survivors,
+                sweeps,
+            }),
+        );
+        Ok(ByteBuf::from(raw))
+    }
+
+    fn prove_lock_recovery(
+        &mut self,
+        id: OrderId,
+        proof: &FinalityProof,
+    ) -> Result<Order, BridgeError> {
+        let order = self.order(id)?;
+        let txid = txid_of(&proof.tx);
+        let Step::ToEth(ToEthStep::Recover {
+            sweeps, survivors, ..
+        }) = order.step
+        else {
+            return Err(BridgeError::WrongStep("not recovering".to_string()));
+        };
+        if !sweeps
+            .iter()
+            .any(|sweep| sweep.txid == txid && sweep.raw.is_some())
+        {
+            return Err(BridgeError::Rejected("not a recovery sweep".to_string()));
+        }
+        self.final_height(&txid, "prove_lock_recovery")?;
+        let tx = decode(&proof.tx);
+        let value = tx.output[0].value.to_sat();
+        let route = order.route;
+        for entry in &self.orders[&id].deposits {
+            if let DepositId::Ltc(outpoint) = entry.id {
+                self.ltc
+                    .entry(outpoint.txid)
+                    .and_modify(|seen| seen.seen = Seen::Dropped);
+            }
+        }
+        self.held.entry(route).or_default().push(HeldDeposit {
+            id: DepositId::Ltc(LtcOutPoint { txid, vout: 0 }),
+            amount: value,
+        });
+        let _ = survivors;
+        self.set_step(id, Step::ToEth(ToEthStep::Abandoned { nonce: None }));
         self.order(id)
     }
 }

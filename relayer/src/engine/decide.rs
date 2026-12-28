@@ -107,7 +107,9 @@ pub fn decide(order: &Order, facts: &Facts) -> Plan {
                     },
                 },
             ),
-            ToEthStep::Lock { variants, .. } => ltc_step(order, variants, facts),
+            ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. } => {
+                ltc_step(order, variants, facts)
+            }
             ToEthStep::Claim {
                 placeholder,
                 proof,
