@@ -698,6 +698,53 @@ fn lock_miner_fee_leaves_the_claim_its_gas() {
 }
 
 #[test]
+fn lock_leaves_gas_for_a_placeholder_retry() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000, 45_000_000]);
+    sign(&b, id).unwrap();
+    b.post(gas::CANCEL_AFTER_SECS, raised(fee_inputs(), 20));
+    block_on(engine::cancel_eth(&b.host, 0)).unwrap();
+    let (tx_id, _) = placeholder_tx(&b.order(id));
+    b.chain.set_gas_nonce(1);
+    b.chain.finalize();
+    prove(&b, id, &EthUtxoRef { tx_id, index: 0 }).unwrap();
+    assert_eq!(placeholder_tx(&b.order(id)).1, None);
+    assert!(b.order(id).authorized.eth_litoshis > 0);
+
+    b.prove_implementation();
+    let high = FeeInputs {
+        ltc_feerate_kvb: 2_000_000,
+        ..fee_inputs()
+    };
+    b.post(0, high);
+    let order = b.order(id);
+    let claim_cost = fees::eth_cost_litoshis(
+        bounds().gas.claim,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let retry = fees::eth_cost_litoshis(
+        bounds().gas.placeholder,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let most = order.fee - order.authorized.eth_litoshis - claim_cost - retry - BEAM_DUST;
+    let rules = lock_rules(&b, id, high.ltc_feerate_kvb);
+
+    let (over, spell) = ltc_fx::lock_tx(&rules, most + retry);
+    assert!(matches!(
+        sign_lock(&b, id, &over, &spell),
+        Err(Error::Rejected(_))
+    ));
+    let (exact, spell) = ltc_fx::lock_tx(&rules, most);
+    sign_lock(&b, id, &exact, &spell).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, most);
+
+    b.post(600, fee_inputs());
+    sign(&b, id).expect("the placeholder retry still fits");
+}
+
+#[test]
 fn lock_pays_the_treasury_all_but_a_capped_miner_fee() {
     let mut b = Bridge::new();
     let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);

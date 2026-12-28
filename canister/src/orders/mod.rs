@@ -46,7 +46,7 @@ use crate::{
     ltc::{self, SpellPins, ZkltcApps},
     model::{
         Authorized, Destination, FeeState, ImplementationProof, LtcOutPoint, Order, OrderId,
-        PublicKey, RootKey, Route, RouteId,
+        PublicKey, RootKey, Route, RouteId, Step, ToEthStep,
     },
     state,
 };
@@ -277,9 +277,22 @@ fn placeholder_cost(order: &Order, placeholder_gas: u64) -> u64 {
     )
 }
 
-/// Gas a lock still has to leave for the placeholder and the claim.
+/// Whether the placeholder still needs a transaction that no live nonce has paid for.
+fn placeholder_unpaid(order: &Order) -> bool {
+    matches!(
+        &order.step,
+        Step::ToEth(ToEthStep::Lock {
+            nonce: None,
+            proven_at: None,
+            ..
+        })
+    )
+}
+
+/// Gas a lock still has to leave for the placeholder and the claim. An unproven placeholder
+/// with no nonce still needs its own gas, even when an earlier attempt already charged.
 pub fn lock_eth_reserve(order: &Order, placeholder_gas: u64, claim_gas: u64) -> u64 {
-    let placeholder = if order.authorized.eth_litoshis == 0 {
+    let placeholder = if placeholder_unpaid(order) {
         placeholder_cost(order, placeholder_gas)
     } else {
         0

@@ -37,7 +37,7 @@ use crate::{
     unsigned::{Unsigned, UnsignedTx},
 };
 
-use super::{Ports, Report, TickConfig, tick};
+use super::{Ports, Report, TickConfig, rules, tick};
 
 /// The Charms proxy's storage keys from the canister's own code, which the fake bridge checks
 /// the relayer's `ethereum::slots` proofs against.
@@ -1191,7 +1191,25 @@ impl World {
             self.next_nonce += 1;
             self.add_gas(nonce, id, fees, now);
             self.gas.get_mut(&nonce).expect("the new entry").call = call;
+            let gas = self.fees.bounds.expect("fee bounds").gas;
+            let gas_limit = match &order.step {
+                Step::ToEth(ToEthStep::Lock { .. }) => gas.placeholder,
+                Step::ToEth(ToEthStep::Claim { .. }) => gas.claim,
+                Step::ToLtc(ToLtcStep::BeamOut { .. }) => gas.beam_out_base.saturating_add(
+                    gas.beam_out_per_input
+                        .saturating_mul(order.deposits.len() as u64),
+                ),
+                Step::ToEth(ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. })
+                | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => 0,
+            };
+            let cost = gas::authorized(
+                gas_limit,
+                &[canister_fees(&fees)],
+                order.inputs.litoshis_per_eth,
+            );
             self.set_step(id, step);
+            let stored = &mut self.orders.get_mut(&id).expect("an order").order;
+            stored.authorized.eth_litoshis = stored.authorized.eth_litoshis.saturating_add(cost);
             signs.record(now);
             self.set_eth_budget(id, signs);
             return Ok(SignedEth {
@@ -1468,6 +1486,42 @@ impl World {
                 return Err(
                     self.violation(format!("variant of order {id} does not raise the rate"))
                 );
+            }
+            if !unlock {
+                let bounds = self.fees.bounds.expect("fee bounds");
+                let unpaid = matches!(
+                    &order.step,
+                    Step::ToEth(ToEthStep::Lock {
+                        nonce: None,
+                        proven_at: None,
+                        ..
+                    })
+                );
+                let claim = rules::eth_cost_litoshis(
+                    bounds.gas.claim,
+                    order.inputs.eth_max_fee_per_gas,
+                    order.inputs.litoshis_per_eth,
+                );
+                let placeholder = if unpaid {
+                    rules::eth_cost_litoshis(
+                        bounds.gas.placeholder,
+                        order.inputs.eth_max_fee_per_gas,
+                        order.inputs.litoshis_per_eth,
+                    )
+                } else {
+                    0
+                };
+                let remaining = order
+                    .fee
+                    .saturating_sub(order.authorized.eth_litoshis)
+                    .saturating_sub(claim)
+                    .saturating_sub(placeholder);
+                if built.miner_fee.saturating_add(rules::BEAM_DUST) > remaining {
+                    return Err(self.violation(format!(
+                        "lock miner fee {} exceeds the remaining fee",
+                        built.miner_fee
+                    )));
+                }
             }
             let created: BTreeSet<[u8; 32]> = scroll_txs.iter().map(|raw| txid_of(raw)).collect();
             if built

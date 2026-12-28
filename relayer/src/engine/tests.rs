@@ -356,6 +356,42 @@ fn credits_an_ethereum_deposit_once_and_opens_its_order() {
 }
 
 #[test]
+fn lock_fee_uses_the_placeholder_charge_from_the_same_tick() {
+    let (mut world, id) = to_eth_order(placeholder_step(None));
+    {
+        let order = &mut world.orders.get_mut(&id).unwrap().order;
+        order.authorized.eth_litoshis = 0;
+        order.fee = 1_450_000;
+        order.net = order.gross - order.fee;
+    }
+    world.eth_fees.max_fee_per_gas *= 2;
+    world.eth_fees.max_priority_fee_per_gas *= 2;
+    world.ltc_feerate = 1_000_000;
+    let fakes = Fakes::new(world);
+
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+
+    let order = fakes.world.borrow().orders[&id].order.clone();
+    let bounds = fakes.world.borrow().fees.bounds.unwrap();
+    let expected = super::rules::lock_miner_fee(
+        &order,
+        &[],
+        &treasury_script(),
+        1_000_000,
+        bounds.gas.claim,
+        bounds.gas.placeholder,
+    )
+    .expect("the lock still fits");
+    assert_eq!(variants(&fakes, id)[0].miner_fee, expected);
+    assert!(
+        expected < 200_000,
+        "the charged placeholder must bind the miner fee, got {expected}"
+    );
+}
+
+#[test]
 fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
     let (world, id) = to_eth_order(placeholder_step(None));
     let fakes = Fakes::new(world);

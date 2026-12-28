@@ -8,6 +8,7 @@ use charms_client::scrolls::SCROLLS_WITNESS_WEIGHT_UNITS;
 use crate::{
     bridge::types::{
         EthFees, EthTxRef, FeeBounds, FeeInputs, LtcOutPoint, LtcSigned, Order, Posted, SignBudget,
+        Step, ToEthStep,
     },
     prover::build::dust_limit,
 };
@@ -226,6 +227,18 @@ fn raises_rate(prev: &LtcSigned, miner_fee: u64, vsize: u64) -> bool {
         > u128::from(prev.miner_fee) * u128::from(vsize)
 }
 
+/// Whether the placeholder still needs a transaction that no live nonce has paid for.
+fn placeholder_unpaid(order: &Order) -> bool {
+    matches!(
+        &order.step,
+        Step::ToEth(ToEthStep::Lock {
+            nonce: None,
+            proven_at: None,
+            ..
+        })
+    )
+}
+
 /// The miner fee of the order's next lock: the most `check_lock` accepts at `feerate_kvb`, within
 /// the fee left after the Ethereum gas, the claim, and the beam dust, and leaving a treasury
 /// output above dust. `None` when that fee does not raise the rate over the last variant.
@@ -242,7 +255,7 @@ pub fn lock_miner_fee(
         order.inputs.eth_max_fee_per_gas,
         order.inputs.litoshis_per_eth,
     );
-    let placeholder = if order.authorized.eth_litoshis == 0 {
+    let placeholder = if placeholder_unpaid(order) {
         eth_cost_litoshis(
             placeholder_gas,
             order.inputs.eth_max_fee_per_gas,
@@ -807,6 +820,48 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn lock_miner_fee_reserves_placeholder_retry_gas() {
+        let mut order = lock_order(800_000, 100_000, 2);
+        match &mut order.step {
+            Step::ToEth(ToEthStep::Lock {
+                nonce, proven_at, ..
+            }) => {
+                *nonce = None;
+                *proven_at = None;
+            }
+            other => panic!("lock order is at {other:?}"),
+        }
+        let claim_gas = 340_000;
+        let placeholder_gas = 200_000;
+        assert_eq!(
+            lock_miner_fee(
+                &order,
+                &[],
+                &treasury_script(),
+                10_000_000,
+                claim_gas,
+                placeholder_gas,
+            ),
+            Some(800_000 - 100_000 - 340_000 - 200_000 - BEAM_DUST)
+        );
+        match &mut order.step {
+            Step::ToEth(ToEthStep::Lock { nonce, .. }) => *nonce = Some(0),
+            other => panic!("lock order is at {other:?}"),
+        }
+        assert_eq!(
+            lock_miner_fee(
+                &order,
+                &[],
+                &treasury_script(),
+                10_000_000,
+                claim_gas,
+                placeholder_gas,
+            ),
+            Some(800_000 - 100_000 - 340_000 - BEAM_DUST)
+        );
     }
 
     #[test]

@@ -877,13 +877,13 @@ impl<'a, P: Ports> Run<'a, P> {
                 }
             }
         }
-        for (id, order) in &view.orders {
+        for (id, snapshot) in &view.orders {
             let statuses = match drive.statuses.get(id) {
                 Some(statuses) => statuses.clone(),
-                None if live_variants(&order.order.step).is_empty() => Vec::new(),
+                None if live_variants(&snapshot.order.step).is_empty() => Vec::new(),
                 None => continue,
             };
-            let claim_failed = self.claim_failed(order, view, drive).await?;
+            let claim_failed = self.claim_failed(snapshot, view, drive).await?;
             let facts = Facts {
                 now: self.now,
                 confirmed_nonce: confirmed,
@@ -892,12 +892,21 @@ impl<'a, P: Ports> Run<'a, P> {
                 free_nonce: drive.in_flight < rules::MAX_IN_FLIGHT,
                 claim_failed,
             };
+            let mut order = snapshot.clone();
             for plan in decide::plans(&order.order, &facts) {
                 if plan == Plan::Wait(Wait::Delivered) {
                     continue;
                 }
-                let result = self.execute(*id, order, &plan, view, drive).await;
+                let signed_eth = plan == Plan::SignEth;
+                let result = self.execute(*id, &order, &plan, view, drive).await;
                 self.record(Action::Order { id: *id, plan }, result)?;
+                if signed_eth {
+                    match self.ports.bridge().order(*id).await {
+                        Ok(Some(fresh)) => order = fresh,
+                        Ok(None) => break,
+                        Err(err) => self.record(Action::Read, Err(err.into()))?,
+                    }
+                }
             }
         }
         Ok(())

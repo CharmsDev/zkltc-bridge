@@ -157,7 +157,7 @@ Spell verification (Invariant 7) passes `spell_vk` and `v16_falcon_pubkey` to `c
 
 Each order records the fee it charged and every network fee the canister authorized for it. `FeeState` keeps the totals. The treasury balance is the sum of available treasury UTXOs, kept as a running total.
 
-Each signing step reserves what later steps need. A step gets a nonce, a replacement, or a new Litecoin variant only if its cost plus the reserve fits the order's remaining fee. The placeholder reserves the lock's miner fee, the dust, and the claim's gas. The lock reserves the claim's gas. The beam-out reserves the unlock's miner fee. Without the reserves, replacements could spend the fee a later step needs and strand the order mid-flow. Gas costs convert at the order's frozen `litoshis_per_eth`, and so does every cancel at the order's nonce, which is charged to the treasury.
+Each signing step reserves what later steps need. A step gets a nonce, a replacement, or a new Litecoin variant only if its cost plus the reserve fits the order's remaining fee. The placeholder reserves the lock's miner fee, the dust, and the claim's gas. The lock reserves the claim's gas, and while the placeholder is unproven and holds no nonce it also reserves the placeholder's gas. A cancelled or reverted placeholder keeps the gas it already charged, so that second reserve is what keeps a later lock from spending the next placeholder attempt. The beam-out reserves the unlock's miner fee. Without the reserves, replacements could spend the fee a later step needs and strand the order mid-flow. Gas costs convert at the order's frozen `litoshis_per_eth`, and so does every cancel at the order's nonce, which is charged to the treasury.
 
 ### Audit log
 
