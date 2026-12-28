@@ -12,7 +12,7 @@ applies_when:
 symptoms:
   - "`open_route` returns `Waiting` with `the root key is not cached yet`"
   - "`open_route` returns a deposit address but no quote"
-  - "`credit_ltc` fails because the configured `finality_litecoin` canister does not exist locally"
+  - "`prove_ltc_final` fails because the configured `finality_litecoin` canister does not exist locally"
   - Credited deposits stay held and no order opens
   - "Setting `v16_falcon_pubkey` to arbitrary bytes fails with `InvalidFalconPubkey`"
 tags: [icp, local-network, bridge-canister, mock-finality, write-once-pins, ui-testing]
@@ -25,7 +25,7 @@ tags: [icp, local-network, bridge-canister, mock-finality, write-once-pins, ui-t
 `icp deploy` on a local network installs the bridge with the init args in `icp.yaml`. That gets a deposit address and nothing else. A UI check that wants a minimum, a held deposit, or an order's progress runs into these gaps, found while verifying the bridge UI in [PR #4](https://github.com/CharmsDev/zkltc-bridge/pull/4) and the canister changes in [PR #5](https://github.com/CharmsDev/zkltc-bridge/pull/5):
 
 1. `open_route` returns `Waiting` until a controller or relayer call caches the canister's root key. Once the key is cached, `open_route` returns no quote until the canister has fee bounds and fresh fee inputs.
-2. The local init args name the mainnet `finality_litecoin` principal, `jgsgy-rqaaa-aaaay-aagka-cai`. It does not exist on a local network, so `credit_ltc` cannot certify a deposit.
+2. The local init args name the mainnet `finality_litecoin` principal, `jgsgy-rqaaa-aaaay-aagka-cai`. It does not exist on a local network, so `prove_ltc_final` cannot certify a lock. `credit_ltc` does not call that canister.
 3. Credits are held, and no order opens, until all three write-once pins are set: `zkltc_identity`, `spell_vk` and `v16_falcon_pubkey`. `config()` shows them.
 4. `v16_falcon_pubkey` must parse as a 1,793-byte Falcon-1024 verifying key (`canister/src/config.rs`, `falcon_pubkey`), so placeholder bytes are rejected.
 
@@ -55,11 +55,9 @@ args=$(sed -n '/init_args: |/,/})/p' icp.yaml | sed '1d' |
 icp canister install bridge --mode reinstall --yes --args "$args"
 ```
 
-**Deposit.** Build a Litecoin transaction with one output that pays the route's deposit `scriptPubKey`. `open_route` returns it as `route.deposit`. Mark its txid final on the mock, then credit it. The mock certifies any marked txid and checks no block, so a zero block hash and an empty Merkle branch work:
+**Deposit.** Build a Litecoin transaction with one output that pays the route's deposit `scriptPubKey`. `open_route` returns it as `route.deposit`. Credit it. A zero block hash and an empty Merkle branch work, because `credit_ltc` reads only the raw transaction:
 
 ```bash
-icp canister call "$mock" mark_final '(blob "<txid escapes>", 100 : nat64)' \
-  --candid mocks/finality_litecoin/finality_litecoin.did
 icp canister call bridge credit_ltc '(record { tx = blob "<tx escapes>"; tx_index = 0 : nat32;
   block_hash = blob "<32 zero bytes>"; merkle_branch = vec {} }, null, vec { "<0x destination>" })'
 ```

@@ -28,3 +28,8 @@ pub fn is_final(height: u64, tip: u64) -> bool {
     tip.checked_sub(height)
         .is_some_and(|depth| depth >= FINAL_DEPTH)
 }
+
+/// Whether a transaction confirmed at `height` has at least one confirmation under `tip`.
+pub fn is_confirmed(height: u64, tip: u64) -> bool {
+    tip >= height
+}

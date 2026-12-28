@@ -20,7 +20,7 @@ use crate::{
         Deposit, DepositAddress, DepositId, Destination, EthState, EthTxRef, FeeState, LtcOutPoint,
         LtcUtxo, Order, OrderId, PublicKey, RootKey, Route, RouteId,
     },
-    orders::{self as engine, Credited, Error, Host, SignedEth},
+    orders::{self as engine, Credited, Dropped, Error, Host, SignedEth},
     state,
 };
 
@@ -300,6 +300,16 @@ async fn credit_ltc(
         .map(|text| eth::parse_address(text).map_err(|err| Error::Rejected(err.to_string())))
         .collect::<Result<Vec<EthAddress>, Error>>()?;
     engine::credit_ltc(&IcHost::new(), proof, spell, destinations).await
+}
+
+/// Drops the credits of Litecoin transaction `txid` after a reorg. `txid` is 32 bytes in
+/// internal byte order.
+#[update]
+fn drop_ltc_credit(txid: Vec<u8>) -> Result<Dropped, Error> {
+    let txid: [u8; 32] = txid
+        .try_into()
+        .map_err(|_| Error::Rejected("txid must be 32 bytes".to_string()))?;
+    engine::drop_ltc_credit(&IcHost::new(), txid)
 }
 
 /// `destination` is the Litecoin destination whose deposit address may own the UTXO.

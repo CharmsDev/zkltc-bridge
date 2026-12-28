@@ -128,6 +128,16 @@ pub fn decide(order: &Order, facts: &Facts) -> Plan {
                 )
             }
             ToEthStep::Delivered { .. } => Plan::Wait(Wait::Delivered),
+            ToEthStep::Abandoned { nonce } => match nonce {
+                Some(nonce) if *nonce < facts.confirmed_nonce => Plan::ProveEth {
+                    utxo: EthUtxoRef {
+                        tx_id: order.route.0,
+                        index: 0,
+                    },
+                },
+                Some(nonce) => Plan::Wait(Wait::Mined { nonce: *nonce }),
+                None => Plan::Wait(Wait::Delivered),
+            },
         },
         Step::ToLtc(step) => match step {
             ToLtcStep::BeamOut { tx_id, nonce, .. } => eth_step(

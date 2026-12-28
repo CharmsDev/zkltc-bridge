@@ -210,6 +210,9 @@ pub enum ToEthStep {
         claim: EthUtxoRef,
         spent_at: u64,
     },
+    Abandoned {
+        nonce: Option<u64>,
+    },
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -454,6 +457,14 @@ pub struct Credited {
     pub orders: Vec<OrderId>,
     pub deposits: Vec<DepositId>,
     pub treasury: Vec<LtcOutPoint>,
+}
+
+/// What dropping a reorged Litecoin credit removed.
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dropped {
+    pub deposits: Vec<DepositId>,
+    pub treasury: Vec<LtcOutPoint>,
+    pub orders: Vec<OrderId>,
 }
 
 /// A signed gas wallet transaction, ready for `eth_sendRawTransaction`.

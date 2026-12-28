@@ -16,7 +16,7 @@ use crate::{
             BridgeError, ControlsView, Credited, DepositAddress, DepositId, Destination,
             EthAddress, EthFees, EthProofs, EthStateView, EthUtxoRef, FeeInputs, FeeState,
             GasEntry, HeldDeposit, InitArgs, LtcOutPoint, LtcSigned, OrderId, OrderView, Posted,
-            RouteId, RouteView, Step, ToEthStep, ToLtcStep, TreasuryEntry,
+            RouteId, RouteView, Step, ToEthStep, ToLtcStep, TreasuryEntry, UtxoState,
         },
     },
     ethereum::{self, Ethereum, ProofRequest},
@@ -141,6 +141,7 @@ impl<'a, P: Ports> Run<'a, P> {
         self.record_some(Action::PostFeeInputs, result)?;
         let mut held = Held::new();
         let mut opened = self.credit_litecoin(&view, &mut held).await?;
+        self.drop_reorged_ltc(&mut view, &mut held).await?;
         opened.extend(self.credit_ethereum(&view, &mut held).await?);
         opened.extend(self.open_orders(&held).await?);
         self.add_orders(&mut view, opened).await?;
@@ -405,7 +406,7 @@ impl<'a, P: Ports> Run<'a, P> {
         Ok(entry.insert(deposits))
     }
 
-    /// Credits final outputs that pay a stored route's Litecoin deposit address or the treasury.
+    /// Credits confirmed outputs that pay a stored route's Litecoin deposit address or the treasury.
     /// Returns the orders the credits opened.
     async fn credit_litecoin(
         &mut self,
@@ -454,6 +455,120 @@ impl<'a, P: Ports> Run<'a, P> {
         );
         let candidates = credits::candidates(&utxos, &known, view.tip);
         self.credit_txs(candidates, &BTreeMap::new()).await
+    }
+
+    /// Drops credits whose Litecoin transaction is no longer confirmed, unless a lock of that
+    /// order is confirmed or in the mempool.
+    async fn drop_reorged_ltc(&mut self, view: &mut View, held: &mut Held) -> Result<(), Halt> {
+        let mut txids = BTreeSet::new();
+        for route in &view.routes {
+            if !matches!(route.route.deposit, DepositAddress::Litecoin(_)) {
+                continue;
+            }
+            let deposits = self.held_of(route.id, held).await?;
+            for deposit in deposits {
+                if let DepositId::Ltc(outpoint) = deposit.id {
+                    txids.insert(outpoint.txid);
+                }
+            }
+        }
+        for order in view.orders.values() {
+            if matches!(
+                order.order.step,
+                Step::ToEth(ToEthStep::Claim { .. } | ToEthStep::Delivered { .. })
+            ) {
+                continue;
+            }
+            for deposit in &order.order.deposits {
+                if let DepositId::Ltc(outpoint) = deposit {
+                    txids.insert(outpoint.txid);
+                }
+            }
+        }
+        for entry in &view.treasury {
+            if entry.utxo.state == UtxoState::Available {
+                txids.insert(entry.outpoint.txid);
+            }
+        }
+        let mut dropped_any = false;
+        for txid in txids {
+            let status = match self.ports.litecoin().tx_status(&txid).await {
+                Ok(status) => status,
+                Err(err) => {
+                    self.record(Action::DropLtc { txid }, Err(err.into()))?;
+                    continue;
+                }
+            };
+            if matches!(status, TxStatus::Confirmed { .. }) {
+                continue;
+            }
+            if self.lock_still_live(view, txid).await? {
+                continue;
+            }
+            let result = self
+                .ports
+                .bridge()
+                .drop_ltc_credit(txid)
+                .await
+                .map(|dropped| {
+                    format!(
+                        "{} deposits, {} orders",
+                        dropped.deposits.len(),
+                        dropped.orders.len()
+                    )
+                });
+            match result {
+                Ok(detail) => {
+                    dropped_any = true;
+                    self.record(Action::DropLtc { txid }, Ok(detail))?;
+                }
+                Err(err) => self.record(Action::DropLtc { txid }, Err(err.into()))?,
+            }
+        }
+        if dropped_any {
+            held.clear();
+            view.orders = match self.read_orders().await {
+                Ok(orders) => orders,
+                Err(err) => {
+                    self.record(Action::Read, Err(err.into()))?;
+                    view.orders.clone()
+                }
+            };
+            view.treasury = match self.read_treasury().await {
+                Ok(treasury) => treasury,
+                Err(err) => {
+                    self.record(Action::Read, Err(err.into()))?;
+                    view.treasury.clone()
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Whether a lock that spends a deposit of `txid` is confirmed or in the mempool.
+    async fn lock_still_live(&mut self, view: &View, txid: [u8; 32]) -> Result<bool, Halt> {
+        for order in view.orders.values() {
+            let spends = order.order.deposits.iter().any(
+                |deposit| matches!(deposit, DepositId::Ltc(outpoint) if outpoint.txid == txid),
+            );
+            if !spends {
+                continue;
+            }
+            for variant in live_variants(&order.order.step) {
+                if variant.raw.is_none() {
+                    continue;
+                }
+                match self.ports.litecoin().tx_status(&variant.txid).await {
+                    Ok(TxStatus::Confirmed { .. } | TxStatus::Mempool) => return Ok(true),
+                    Ok(TxStatus::Unknown) => {}
+                    Err(err) => {
+                        self.record(Action::Variants { id: order.id }, Err(err.into()))?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The unspent outputs that pay `script`, or `None` after recording why they are unknown.
@@ -1229,7 +1344,8 @@ impl<'a, P: Ports> Run<'a, P> {
             Step::ToEth(
                 ToEthStep::Placeholder { .. }
                 | ToEthStep::Claim { .. }
-                | ToEthStep::Delivered { .. },
+                | ToEthStep::Delivered { .. }
+                | ToEthStep::Abandoned { .. },
             )
             | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => {
                 Err(Stop::Refused(format!(
@@ -1505,7 +1621,8 @@ impl<'a, P: Ports> Run<'a, P> {
             Step::ToEth(
                 ToEthStep::Placeholder { .. }
                 | ToEthStep::Claim { .. }
-                | ToEthStep::Delivered { .. },
+                | ToEthStep::Delivered { .. }
+                | ToEthStep::Abandoned { .. },
             )
             | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => Err(
                 Stop::Refused(format!("{} has no Litecoin variants", step_name(step))),
@@ -1635,7 +1752,10 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
         Step::ToEth(ToEthStep::Lock { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
         Step::ToEth(
-            ToEthStep::Placeholder { .. } | ToEthStep::Claim { .. } | ToEthStep::Delivered { .. },
+            ToEthStep::Placeholder { .. }
+            | ToEthStep::Claim { .. }
+            | ToEthStep::Delivered { .. }
+            | ToEthStep::Abandoned { .. },
         )
         | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => &[],
     }
@@ -1644,7 +1764,11 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
 /// The gas wallet nonce an Ethereum step holds.
 fn step_nonce(step: &Step) -> Option<u64> {
     match step {
-        Step::ToEth(ToEthStep::Placeholder { nonce, .. } | ToEthStep::Claim { nonce, .. })
+        Step::ToEth(
+            ToEthStep::Placeholder { nonce, .. }
+            | ToEthStep::Claim { nonce, .. }
+            | ToEthStep::Abandoned { nonce },
+        )
         | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
         Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Delivered { .. })
         | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => None,
@@ -1662,6 +1786,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::ToEth(ToEthStep::Placeholder { .. }) => "Placeholder",
         Step::ToEth(ToEthStep::Lock { .. }) => "Lock",
         Step::ToEth(ToEthStep::Claim { .. }) => "Claim",
+        Step::ToEth(ToEthStep::Abandoned { .. }) => "Abandoned",
         Step::ToEth(ToEthStep::Delivered { .. }) | Step::ToLtc(ToLtcStep::Delivered { .. }) => {
             "Delivered"
         }

@@ -316,19 +316,21 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
 }
 
 #[test]
-fn ltc_deposits_credit_only_after_certify_final() {
+fn ltc_deposits_credit_without_certify_final() {
     let b = Bridge::new();
     let route = route_to_user(&b);
     let tx = payment(0xd1, &deposit_script(&route), &[60_000_000]);
     b.host.ltc_final.set(false);
-    assert!(matches!(b.credit_ltc(&tx), Err(Error::Call(_))));
-    assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&tx, 0))), None);
-    assert_eq!(state::next_order_id(), 0);
-
-    b.host.ltc_final.set(true);
     let credited = b.credit_ltc(&tx).unwrap();
     assert_eq!(credited.deposits, [DepositId::Ltc(outpoint(&tx, 0))]);
     assert_eq!(credited.orders, [0]);
+    assert_eq!(b.host.certified.borrow().len(), 0);
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint(&tx, 0)))
+            .unwrap()
+            .state,
+        DepositState::Committed(0)
+    );
 }
 
 #[test]
@@ -336,7 +338,7 @@ fn crediting_a_transaction_again_changes_nothing() {
     let b = Bridge::new();
     let (route, tx, id) = order_to_eth(&b, 0xd1, &[60_000_000]);
     assert_eq!(b.credit_ltc(&tx).unwrap(), Default::default());
-    assert_eq!(b.host.certified.borrow().len(), 1);
+    assert_eq!(b.host.certified.borrow().len(), 0);
     assert_eq!(
         state::deposit(&DepositId::Ltc(outpoint(&tx, 0)))
             .unwrap()
@@ -387,7 +389,7 @@ fn only_charmless_outputs_to_a_deposit_address_credit() {
 
     let foreign = payment(0xd2, &payout_script(), &[60_000_000]);
     assert_eq!(b.credit_ltc(&foreign).unwrap(), Default::default());
-    assert_eq!(b.host.certified.borrow().len(), 1);
+    assert_eq!(b.host.certified.borrow().len(), 0);
 }
 
 #[test]
@@ -628,7 +630,7 @@ fn claim_waits_for_the_certified_lock() {
         finalize_lock(&b, id, &tx),
         Err(Error::Rejected(_))
     ));
-    assert_eq!(b.host.certified.borrow().len(), 1);
+    assert_eq!(b.host.certified.borrow().len(), 0);
 
     let lock = sign_lock(&b, id, &tx, &spell).unwrap();
     b.host.ltc_final.set(false);
@@ -1791,6 +1793,75 @@ fn no_placeholder_opens_before_the_spell_pins() {
             spell_vk: Some(ltc_fx::SPELL_VK.to_vec()),
             ..UpgradeArgs::default()
         },
+    );
+}
+
+#[test]
+fn a_reorged_held_deposit_drops_and_can_credit_again() {
+    let b = Bridge::new();
+    let route = route_to_user(&b);
+    let tx = payment(0xd1, &deposit_script(&route), &[1_000]);
+    let credited = b.credit_ltc(&tx).unwrap();
+    assert_eq!(credited.deposits, [DepositId::Ltc(outpoint(&tx, 0))]);
+    assert!(credited.orders.is_empty());
+    let dropped = engine::drop_ltc_credit(&b.host, tx.compute_txid().to_byte_array()).unwrap();
+    assert_eq!(dropped.deposits, credited.deposits);
+    assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&tx, 0))), None);
+    assert_eq!(
+        engine::drop_ltc_credit(&b.host, tx.compute_txid().to_byte_array()).unwrap(),
+        Default::default()
+    );
+    let again = b.credit_ltc(&tx).unwrap();
+    assert_eq!(again.deposits, credited.deposits);
+}
+
+#[test]
+fn a_reorged_committed_deposit_abandons_the_order_and_releases_the_rest() {
+    let b = Bridge::new();
+    let route = route_to_user(&b);
+    let first = payment(0xd1, &deposit_script(&route), &[1_000]);
+    let second = payment(0xd2, &deposit_script(&route), &[60_000_000]);
+    b.credit_ltc(&first).unwrap();
+    let credited = b.credit_ltc(&second).unwrap();
+    let id = credited.orders[0];
+    sign(&b, id).expect("the placeholder signs");
+    let nonce = match b.order(id).step {
+        Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
+        other => panic!("the order is at {}", other.name()),
+    };
+    let dropped = engine::drop_ltc_credit(&b.host, second.compute_txid().to_byte_array()).unwrap();
+    assert_eq!(dropped.orders, [id]);
+    assert_eq!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Abandoned { nonce })
+    );
+    assert_eq!(state::deposit(&DepositId::Ltc(outpoint(&second, 0))), None);
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint(&first, 0)))
+            .unwrap()
+            .state,
+        DepositState::Held
+    );
+    assert_eq!(
+        held(&route.dest.route_id()),
+        [(DepositId::Ltc(outpoint(&first, 0)), 1_000)]
+    );
+}
+
+#[test]
+fn a_certified_lock_keeps_its_deposit_after_drop_ltc_credit() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let DepositId::Ltc(outpoint) = b.order(id).deposits[0] else {
+        panic!("an LTC deposit");
+    };
+    assert!(matches!(
+        engine::drop_ltc_credit(&b.host, outpoint.txid),
+        Err(Error::Rejected(_))
+    ));
+    assert_eq!(
+        state::deposit(&DepositId::Ltc(outpoint)).unwrap().state,
+        DepositState::Settled(id)
     );
 }
 
