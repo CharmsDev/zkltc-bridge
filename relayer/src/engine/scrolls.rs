@@ -37,7 +37,8 @@ pub fn candidates(
                 Step::ToEth(
                     ToEthStep::Placeholder { .. }
                     | ToEthStep::Lock { .. }
-                    | ToEthStep::Delivered { .. },
+                    | ToEthStep::Delivered { .. }
+                    | ToEthStep::Abandoned { .. },
                 )
                 | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Unlock { .. }) => {
                     return None;

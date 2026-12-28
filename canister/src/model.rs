@@ -206,6 +206,7 @@ impl Step {
             Self::ToEth(ToEthStep::Lock { .. }) => "Lock",
             Self::ToEth(ToEthStep::Claim { .. }) => "Claim",
             Self::ToEth(ToEthStep::Delivered { .. }) => "Delivered",
+            Self::ToEth(ToEthStep::Abandoned { .. }) => "Abandoned",
             Self::ToLtc(ToLtcStep::BeamOut { .. }) => "BeamOut",
             Self::ToLtc(ToLtcStep::Unlock { .. }) => "Unlock",
             Self::ToLtc(ToLtcStep::Delivered { .. }) => "Delivered",
@@ -238,6 +239,9 @@ pub enum ToEthStep {
         /// The finalized block where the placeholder's head is deleted.
         spent_at: u64,
     },
+    /// A 1-confirmation deposit of this order left the canonical chain. The order holds its
+    /// placeholder nonce until that nonce confirms, so the gas wallet can still cancel it.
+    Abandoned { nonce: Option<u64> },
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -195,6 +195,7 @@ fn to_eth_steps() -> Vec<ToEthStep> {
             claim: utxo_ref(0x45),
             spent_at: 21_000_100,
         },
+        ToEthStep::Abandoned { nonce: Some(6) },
     ]
 }
 
@@ -484,6 +485,14 @@ fn credited() -> orders::Credited {
     }
 }
 
+fn dropped() -> orders::Dropped {
+    orders::Dropped {
+        deposits: deposit_ids(),
+        treasury: vec![outpoint(0xe1)],
+        orders: vec![7],
+    }
+}
+
 fn signed_eth() -> orders::SignedEth {
     orders::SignedEth {
         nonce: 4,
@@ -603,6 +612,7 @@ fn mirrors_round_trip_the_canister_types() {
     mirrors::<mirror::StorageProofArg, _>(&certify_proofs().storage_proofs);
     mirrors::<mirror::CertifyProofs, _>(&[certify_proofs()]);
     mirrors::<mirror::Credited, _>(&[credited()]);
+    mirrors::<mirror::Dropped, _>(&[dropped()]);
     mirrors::<mirror::SignedEth, _>(&[signed_eth()]);
     mirrors::<mirror::BridgeError, _>(&errors());
 }
@@ -798,6 +808,14 @@ fn updates_match_the_did() {
         },
     );
     same(&from_ltc.unwrap(), &credited());
+
+    let from_drop = exchange(
+        "drop_ltc_credit",
+        Shape::Result,
+        ok(dropped()),
+        |bridge| async move { bridge.drop_ltc_credit([0xd1; 32]).await },
+    );
+    same(&from_drop.unwrap(), &dropped());
 
     let (utxo, eth_proofs) = (convert(&utxo_ref(0x13)), proofs.clone());
     let from_eth = exchange(

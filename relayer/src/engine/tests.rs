@@ -1,5 +1,5 @@
 //! Whole ticks against the fakes. Every test also checks that the fake canister refused nothing,
-//! which includes any `credit_ltc` or `prove_ltc_final` before finality.
+//! which includes any `credit_ltc` before one confirmation or `prove_ltc_final` before finality.
 
 use alloy_primitives::keccak256;
 
@@ -235,18 +235,17 @@ fn posts_fee_inputs_when_half_stale_or_moved() {
 }
 
 #[test]
-fn credits_a_litecoin_deposit_once_it_is_final_and_opens_its_order() {
+fn credits_a_litecoin_deposit_once_it_has_one_confirmation_and_opens_its_order() {
     let mut world = World::new();
-    world.pay(
-        1,
-        &[(deposit_script(), DEPOSIT)],
-        Seen::Confirmed(LTC_TIP - 10),
-    );
+    let txid = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Mempool);
     world.open_steps.push_back(placeholder_step(None));
     let fakes = Fakes::new(world);
     run(&fakes);
     assert!(calls(&fakes, "credit_ltc").is_empty());
-    fakes.world.borrow_mut().ltc_tip = LTC_TIP - 10 + FINAL_DEPTH;
+    fakes
+        .world
+        .borrow_mut()
+        .set_seen(&txid, Seen::Confirmed(LTC_TIP));
     run(&fakes);
     assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
     assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
@@ -868,16 +867,15 @@ fn hinted_to_eth() -> World {
 #[test]
 fn credits_a_first_litecoin_deposit_through_its_hint_then_drops_the_hint() {
     let mut world = hinted_to_eth();
-    let txid = world.pay(
-        1,
-        &[(deposit_script(), DEPOSIT)],
-        Seen::Confirmed(LTC_TIP - 10),
-    );
+    let txid = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Mempool);
     world.open_steps.push_back(placeholder_step(None));
     let fakes = Fakes::new(world);
     run(&fakes);
-    assert!(calls(&fakes, "credit_ltc").is_empty(), "not final yet");
-    fakes.world.borrow_mut().ltc_tip = LTC_TIP - 10 + FINAL_DEPTH;
+    assert!(calls(&fakes, "credit_ltc").is_empty(), "not confirmed yet");
+    fakes
+        .world
+        .borrow_mut()
+        .set_seen(&txid, Seen::Confirmed(LTC_TIP));
     run(&fakes);
     assert_eq!(
         calls(&fakes, "credit_ltc"),
@@ -1180,5 +1178,37 @@ fn a_missing_record_scan_resumes_from_the_saved_cursor() {
     assert!(
         resumed.contains(&format!(" {cursor}")),
         "resumed at {resumed}, cursor {cursor}"
+    );
+}
+
+#[test]
+fn drops_a_reorged_litecoin_deposit_and_abandons_its_order() {
+    let mut world = World::new();
+    let txid = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    world.open_steps.push_back(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "credit_ltc").len(), 1);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_eth"), ["sign_eth 1"]);
+    fakes.world.borrow_mut().set_seen(&txid, Seen::Dropped);
+    run(&fakes);
+    assert_eq!(
+        calls(&fakes, "drop_ltc_credit"),
+        [format!("drop_ltc_credit {}", display_hex(&txid))]
+    );
+    assert!(matches!(
+        step(&fakes, 1),
+        Step::ToEth(ToEthStep::Abandoned { nonce: Some(0) })
+    ));
+    assert!(
+        fakes
+            .world
+            .borrow()
+            .held
+            .values()
+            .flatten()
+            .next()
+            .is_none()
     );
 }

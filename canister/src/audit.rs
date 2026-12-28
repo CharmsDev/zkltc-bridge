@@ -74,6 +74,11 @@ pub enum AuditEvent {
         from: Option<Vec<u8>>,
         to: Vec<u8>,
     },
+    /// A 1-confirmation Litecoin credit of `tx_id` was dropped after the transaction left the
+    /// canonical chain. `tx_id` is in internal byte order.
+    LtcCreditDropped {
+        tx_id: [u8; 32],
+    },
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]

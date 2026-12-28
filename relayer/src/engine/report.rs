@@ -56,6 +56,9 @@ pub enum Action {
     CreditLtc {
         txid: [u8; 32],
     },
+    DropLtc {
+        txid: [u8; 32],
+    },
     CreditEth {
         utxo: EthUtxoRef,
     },
@@ -186,6 +189,7 @@ impl fmt::Display for Action {
             Self::Held { route } => write!(f, "held {}", hex::encode(route.0)),
             Self::Hints => f.write_str("hints"),
             Self::CreditLtc { txid } => write!(f, "credit_ltc {}", display_hex(txid)),
+            Self::DropLtc { txid } => write!(f, "drop_ltc_credit {}", display_hex(txid)),
             Self::CreditEth { utxo } => {
                 write!(f, "credit_eth 0x{}:{}", hex::encode(utxo.tx_id), utxo.index)
             }

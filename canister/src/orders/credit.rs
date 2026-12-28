@@ -18,8 +18,8 @@ use crate::{
     light::EthProofs,
     ltc,
     model::{
-        Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcUtxo, Order,
-        OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
+        Deposit, DepositAddress, DepositId, DepositState, Destination, LtcOutPoint, LtcSigned,
+        LtcUtxo, Order, OrderId, RootKey, Route, RouteId, Step, ToEthStep, ToLtcStep, UtxoState,
     },
     selection::{self, Candidate, MAX_ORDER_DEPOSITS},
     state,
@@ -31,6 +31,14 @@ pub const MAX_ORDERS_PER_CALL: usize = 4;
 /// What a credit call recorded: new deposits, new treasury UTXOs, and the orders it opened.
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credited {
+    pub deposits: Vec<DepositId>,
+    pub treasury: Vec<LtcOutPoint>,
+    pub orders: Vec<OrderId>,
+}
+
+/// What dropping a reorged Litecoin credit removed.
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dropped {
     pub deposits: Vec<DepositId>,
     pub treasury: Vec<LtcOutPoint>,
     pub orders: Vec<OrderId>,
@@ -84,12 +92,16 @@ enum Credit {
     Treasury,
 }
 
-/// Credits the charmless outputs of a final Litecoin transaction that pay a deposit address or
-/// the treasury, then opens the orders their routes can fill. A deposit address is a stored
-/// route's, or the derived one of an Ethereum destination in `destinations`, whose route the
-/// credit stores. `destinations` are relayer hints: one that matches no output changes nothing.
-/// `spell` is the off-chain spell of a transaction that carries one. Crediting an outpoint twice
-/// changes nothing.
+/// Credits the charmless outputs of a confirmed Litecoin transaction that pay a deposit address
+/// or the treasury, then opens the orders their routes can fill. The allow-listed relayer
+/// submits the raw transaction after at least one confirmation. The canister checks the raw
+/// bytes, the output amounts, the deposit scripts, and that credited outputs carry no charms.
+/// It does not call `finality_litecoin.certify_final` on a deposit. Treasury outputs still wait
+/// for that certificate, so a beam-out cannot reserve an unfinalized anchor. A deposit address is a
+/// stored route's, or the derived one of an Ethereum destination in `destinations`, whose route
+/// the credit stores. `destinations` are relayer hints: one that matches no output changes
+/// nothing. `spell` is the off-chain spell of a transaction that carries one. Crediting an
+/// outpoint twice changes nothing.
 pub async fn credit_ltc(
     host: &impl Host,
     proof: FinalityProof,
@@ -155,12 +167,33 @@ pub async fn credit_ltc(
     if creditable().is_empty() {
         return Ok(Credited::default());
     }
-    host.certify_litecoin(&proof).await?;
+    let pending = creditable();
+    let treasury_ready = pending
+        .iter()
+        .any(|(_, _, credit)| matches!(credit, Credit::Treasury));
+    let treasury_certified = if treasury_ready {
+        match host.certify_litecoin(&proof).await {
+            Ok(_) => true,
+            Err(_)
+                if pending
+                    .iter()
+                    .any(|(_, _, credit)| matches!(credit, Credit::Deposit(..))) =>
+            {
+                false
+            }
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        false
+    };
+    // Certification awaits, so another credit of this transaction may have written first.
+    let pending = creditable();
 
     let mut credited = Credited::default();
     let mut routes = Vec::new();
-    for (outpoint, amount, credit) in creditable() {
+    for (outpoint, amount, credit) in pending {
         match credit {
+            Credit::Treasury if !treasury_certified => {}
             Credit::Treasury => {
                 state::put_treasury_utxo(
                     outpoint,
@@ -423,4 +456,132 @@ pub fn salt(id: OrderId) -> [u8; 32] {
         .chain_update(id.to_be_bytes())
         .finalize()
         .into()
+}
+
+/// Drops the credits of Litecoin transaction `txid` after the allow-listed relayer reports that
+/// the transaction is no longer confirmed. Held deposits and available treasury outputs are
+/// removed. An order that has not reached Claim is abandoned, its other deposits return to
+/// Held, and a placeholder nonce stays on the abandoned order until it confirms. A certified
+/// lock is left alone. Dropping a txid that was never credited changes nothing.
+pub fn drop_ltc_credit(host: &impl Host, txid: [u8; 32]) -> Result<Dropped, Error> {
+    require_relayer(host)?;
+    let deposits = state::ltc_deposits(txid);
+    let treasury = state::treasury_of_tx(txid);
+    if deposits.is_empty() && treasury.is_empty() {
+        return Ok(Dropped::default());
+    }
+    let mut orders = BTreeSet::new();
+    for (id, deposit) in &deposits {
+        match deposit.state {
+            DepositState::Held => {}
+            DepositState::Committed(order) => {
+                orders.insert(order);
+            }
+            DepositState::Settled(_) => {
+                return Err(Error::Rejected(format!(
+                    "deposit {id:?} is settled by a certified lock"
+                )));
+            }
+        }
+    }
+    for (outpoint, utxo) in &treasury {
+        if utxo.state != UtxoState::Available {
+            return Err(Error::Waiting(format!(
+                "treasury output {outpoint:?} is not available"
+            )));
+        }
+    }
+    let mut guards = Vec::new();
+    for order in &orders {
+        guards.push(Guard::acquire(Lock::Order(*order))?);
+        let live = state::order(*order).ok_or_else(|| Error::NotFound(format!("order {order}")))?;
+        match &live.step {
+            Step::ToEth(ToEthStep::Placeholder { .. }) => {}
+            Step::ToEth(ToEthStep::Lock { variants, .. })
+                if variants.iter().all(|variant| !lock_variant_signed(variant)) => {}
+            Step::ToEth(ToEthStep::Lock { .. }) => {
+                return Err(Error::Waiting(format!(
+                    "order {order} still has a signed lock"
+                )));
+            }
+            Step::ToEth(ToEthStep::Abandoned { .. }) => {}
+            _ => {
+                return Err(Error::Rejected(format!(
+                    "order {order} has a certified lock"
+                )));
+            }
+        }
+    }
+    let mut dropped = Dropped::default();
+    for (outpoint, _) in treasury {
+        if state::remove_treasury_utxo(outpoint).is_some() {
+            dropped.treasury.push(outpoint);
+        }
+    }
+    for (id, deposit) in deposits {
+        if let DepositState::Committed(order) = deposit.state {
+            abandon_order(host, order, txid)?;
+            if !dropped.orders.contains(&order) {
+                dropped.orders.push(order);
+            }
+        }
+        if state::remove_deposit(id).is_some() {
+            dropped.deposits.push(id);
+        }
+    }
+    if !dropped.deposits.is_empty() || !dropped.treasury.is_empty() {
+        audit(host, AuditEvent::LtcCreditDropped { tx_id: txid });
+    }
+    Ok(dropped)
+}
+
+/// A lock variant is signed once `raw` is assembled or any input already holds a threshold
+/// signature. `sign_batches` stores those signatures before `raw` is written, and the public
+/// `order` query returns them.
+fn lock_variant_signed(variant: &LtcSigned) -> bool {
+    variant.raw.is_some() || variant.inputs.iter().any(|input| input.signature.is_some())
+}
+
+/// Releases `order`'s surviving deposits and parks the order on Abandoned with its nonce.
+fn abandon_order(host: &impl Host, id: OrderId, dropped_txid: [u8; 32]) -> Result<(), Error> {
+    let mut order = state::order(id).ok_or_else(|| Error::NotFound(format!("order {id}")))?;
+    if matches!(order.step, Step::ToEth(ToEthStep::Abandoned { .. })) {
+        return Ok(());
+    }
+    let nonce = match &order.step {
+        Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => *nonce,
+        Step::ToEth(ToEthStep::Lock { variants, .. })
+            if variants.iter().all(|variant| !lock_variant_signed(variant)) =>
+        {
+            None
+        }
+        _ => {
+            return Err(Error::Rejected(format!("order {id} has a certified lock")));
+        }
+    };
+    for deposit_id in &order.deposits {
+        let DepositId::Ltc(outpoint) = deposit_id else {
+            continue;
+        };
+        if outpoint.txid == dropped_txid {
+            continue;
+        }
+        if let Some(mut deposit) = state::deposit(deposit_id) {
+            deposit.state = DepositState::Held;
+            state::put_deposit(*deposit_id, deposit);
+        }
+    }
+    let mut fee_state = state::fee_state();
+    fee_state.totals.fees = fee_state.totals.fees.saturating_sub(order.fee);
+    state::set_fee_state(fee_state);
+    order.step = Step::ToEth(ToEthStep::Abandoned { nonce });
+    state::put_order(id, order.clone());
+    audit(
+        host,
+        AuditEvent::StepAdvanced {
+            order: id,
+            step: order.step.name().to_string(),
+        },
+    );
+    Ok(())
 }

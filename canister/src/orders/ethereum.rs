@@ -68,6 +68,7 @@ fn step_nonce(step: &mut Step) -> Option<&mut Option<u64>> {
     match step {
         Step::ToEth(ToEthStep::Placeholder { nonce, .. })
         | Step::ToEth(ToEthStep::Claim { nonce, .. })
+        | Step::ToEth(ToEthStep::Abandoned { nonce })
         | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => Some(nonce),
         _ => None,
     }
@@ -598,6 +599,13 @@ fn eth_outcome(
                     Error::Rejected("the proof lacks the beam-out's source".to_string())
                 })?;
             if *source == [0; 32] && passed(nonce) {
+                Ok(Outcome::ClearNonce)
+            } else {
+                Ok(Outcome::Unchanged)
+            }
+        }
+        Step::ToEth(ToEthStep::Abandoned { nonce }) => {
+            if passed(nonce) {
                 Ok(Outcome::ClearNonce)
             } else {
                 Ok(Outcome::Unchanged)

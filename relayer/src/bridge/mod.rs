@@ -149,6 +149,12 @@ impl<C: Canister> BridgeClient<C> {
             .await
     }
 
+    /// Drops the credits of Litecoin transaction `txid` after a reorg. `txid` is in internal
+    /// byte order.
+    pub async fn drop_ltc_credit(&self, txid: [u8; 32]) -> CallResult<Dropped> {
+        self.result("drop_ltc_credit", (txid.to_vec(),)).await
+    }
+
     /// Credits `utxo`. `destination` is the Litecoin destination of its owner's route while
     /// that route is unstored; the credit stores it.
     pub async fn credit_eth(

@@ -7,12 +7,13 @@ use alloy_primitives::B256;
 use bitcoin::{
     Amount, OutPoint, Transaction, TxOut,
     consensus::{deserialize, serialize},
+    hashes::Hash,
 };
 use candid::{CandidType, Deserialize, Principal, utils::ArgumentEncoder};
 use charms_data::{TxId, UtxoId};
 use harness::{BRIDGE_FIXTURES_WASM, CERTIFY_CYCLES};
 use zkltc_bridge::{
-    api::{DestinationArg, GasEntry, HeldDeposit, OrderView, RouteView, SignatureFault},
+    api::{DestinationArg, GasEntry, HeldDeposit, RouteView, SignatureFault},
     calls::CertifyProofs,
     config::{InitArgs, UpgradeArgs},
     eth::{self, EthAddress, EthUtxoRef},
@@ -91,9 +92,10 @@ fn a_relayer_cannot_redirect_an_order() {
     assert_eq!(b.sign_requests(), requests);
 }
 
-/// Invariant 2: a Litecoin deposit credits only once `finality_litecoin` certifies it final.
+/// Invariant 2: a Litecoin deposit credits from the allow-listed relayer's raw transaction.
+/// Minting still waits for `finality_litecoin` to certify the lock.
 #[test]
-fn deposits_credit_only_once_certified_final() {
+fn deposits_credit_without_certify_final() {
     let b = Bridge::start();
     let route = b.open_route(DestinationArg::Ethereum(relay::user().to_string()));
     let tx = payment(
@@ -101,14 +103,7 @@ fn deposits_credit_only_once_certified_final() {
         &verify::p2wpkh(&route.route.deposit_key),
         &[60_000_000],
     );
-    assert!(matches!(b.credit_ltc(&tx), Err(Error::Call(_))));
-    assert_eq!(
-        b.query::<Vec<HeldDeposit>>("held", (route.id, None::<HeldDeposit>, 100u64)),
-        vec![]
-    );
-    assert_eq!(b.query::<Vec<OrderView>>("orders", (0u64, 100u64)), vec![]);
-
-    let credited = b.credit_final_ltc(&tx);
+    let credited = b.credit_ltc(&tx).expect("the confirmed deposit credits");
     assert_eq!(
         credited,
         Credited {
@@ -490,6 +485,12 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
             None::<Vec<u8>>,
             vec![relay::user().to_string()],
         ),
+    );
+    unauthorized::<zkltc_bridge::orders::Dropped>(
+        &b,
+        s,
+        "drop_ltc_credit",
+        (unpaid.compute_txid().to_byte_array().to_vec(),),
     );
     unauthorized::<Credited>(
         &b,

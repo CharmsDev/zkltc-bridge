@@ -26,7 +26,9 @@ pub use admin::{
     post_fee_inputs, reset_sign_budget, set_cold_address, set_eth_checkpoint, set_fee_bounds,
     set_implementation, set_relayers, submit_eth_updates, withdraw_treasury,
 };
-pub use credit::{Credited, credit_eth, credit_ltc, open_order, open_route, quote, salt};
+pub use credit::{
+    Credited, Dropped, credit_eth, credit_ltc, drop_ltc_credit, open_order, open_route, quote, salt,
+};
 pub use ethereum::{SignedEth, cancel_eth, prove_eth, prove_implementation, sign_eth};
 pub use guard::{Guard, Lock};
 pub use litecoin::{

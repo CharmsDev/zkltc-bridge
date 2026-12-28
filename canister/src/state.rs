@@ -93,6 +93,31 @@ pub fn deposit(id: &DepositId) -> Option<Deposit> {
     DEPOSITS.with_borrow(|deposits| deposits.get(id))
 }
 
+/// Litecoin deposits created by `txid`, in vout order.
+pub fn ltc_deposits(txid: [u8; 32]) -> Vec<(DepositId, Deposit)> {
+    let start = DepositId::Ltc(LtcOutPoint { txid, vout: 0 });
+    let end = DepositId::Ltc(LtcOutPoint {
+        txid,
+        vout: u32::MAX,
+    });
+    DEPOSITS.with_borrow(|deposits| {
+        deposits
+            .range(start..=end)
+            .map(|entry| entry.into_pair())
+            .collect()
+    })
+}
+
+/// Removes `id` and its held-index entry. Returns the deposit that was stored.
+pub fn remove_deposit(id: DepositId) -> Option<Deposit> {
+    let deposit = DEPOSITS.with_borrow_mut(|deposits| deposits.remove(&id))?;
+    if deposit.state == DepositState::Held {
+        let key = held_key(deposit.route, deposit.amount, id);
+        HELD.with_borrow_mut(|held| held.remove(&key));
+    }
+    Some(deposit)
+}
+
 /// Orders a route's held deposits largest first, then by id.
 fn held_key(route: RouteId, amount: u64, id: DepositId) -> HeldKey {
     (route, u64::MAX - amount, id)
@@ -144,6 +169,34 @@ pub fn orders(start: OrderId, limit: u64) -> Vec<(OrderId, Order)> {
 
 pub fn treasury_utxo(outpoint: &LtcOutPoint) -> Option<LtcUtxo> {
     TREASURY.with_borrow(|utxos| utxos.get(outpoint))
+}
+
+/// Treasury outputs created by `txid`, in vout order.
+pub fn treasury_of_tx(txid: [u8; 32]) -> Vec<(LtcOutPoint, LtcUtxo)> {
+    let start = LtcOutPoint { txid, vout: 0 };
+    let end = LtcOutPoint {
+        txid,
+        vout: u32::MAX,
+    };
+    TREASURY.with_borrow(|utxos| {
+        utxos
+            .range(start..=end)
+            .map(|entry| entry.into_pair())
+            .collect()
+    })
+}
+
+/// Removes an available treasury output and updates the available index and balance.
+pub fn remove_treasury_utxo(outpoint: LtcOutPoint) -> Option<LtcUtxo> {
+    let utxo = TREASURY.with_borrow_mut(|utxos| utxos.remove(&outpoint))?;
+    if utxo.state == UtxoState::Available {
+        AVAILABLE.with_borrow_mut(|index| index.remove(&(utxo.value, outpoint)));
+        BALANCE.with_borrow_mut(|cell| {
+            let balance = cell.get().saturating_sub(utxo.value);
+            cell.set(balance);
+        });
+    }
+    Some(utxo)
 }
 
 /// Stores `utxo` and keeps the available index and balance in step with its state.

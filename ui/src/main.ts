@@ -33,7 +33,8 @@ const chainText: Record<Chain, ChainText> = {
     sourceChain: "Litecoin",
     placeholder: "0x…",
     howToSend: "Send LTC from any Litecoin wallet.",
-    creditDelay: "The bridge credits it after 24 confirmations, about an hour.",
+    creditDelay:
+      "The bridge credits it after 1 confirmation. Minting still waits for 24 confirmations of the lock, about an hour.",
     units: "",
   },
   litecoin: {

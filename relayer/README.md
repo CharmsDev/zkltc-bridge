@@ -8,10 +8,10 @@ A Rust Cloudflare Worker that moves evidence and signed transactions between Lit
 
 1. Read the canister's config, controls, light client, fees, routes, orders, and treasury, and the Litecoin tip from `finality_litecoin`.
 2. Submit beacon light client updates, prove the proxy's implementation slot when the canister needs it, and post fee inputs when none are posted, the posted ones are past half their maximum age, or one has moved by 10%.
-3. Credit final deposits: Litecoin outputs at route and treasury addresses (Esplora), and zkLTC UTXOs at Ethereum deposit addresses (`utxosOf` at the light client's block, with `eth_getProof`). Open orders for held deposits that now reach the minimum.
+3. Credit Litecoin deposit outputs after one confirmation, and treasury outputs after 24 blocks on top. Credit zkLTC UTXOs at Ethereum deposit addresses (`utxosOf` at the light client's block, with `eth_getProof`). Drop a Litecoin credit whose transaction is no longer confirmed, unless a lock that spends it already holds an input signature or its assembled transaction. Open orders for held deposits that now reach the minimum.
 4. Drive every order one step: sign and broadcast placeholders, claims, and beam-outs; prove what landed with `prove_eth`; build, prove, and publish lock and unlock spells, keep their unsigned bytes, get them signed, and broadcast them; finish signing a partly signed variant from its kept bytes; submit finality proofs; certify beam-outs.
 5. Walk the gas wallet's unconfirmed nonces: rebroadcast each one's newest cancel, then its newest variant, sign a replacement once current fees outbid the stuck ones by the canister's margin, and cancel a nonce stuck for 30 minutes that cannot be replaced.
-6. Take the next 1,000 destination hints, continuing the KV listing where the last tick stopped. Remove up to 100 of those whose route the canister now stores, watch the deposit addresses of the others, and credit their final deposits with the hinted destination, which stores the route. Orders those credits open are driven next tick.
+6. Take the next 1,000 destination hints, continuing the KV listing where the last tick stopped. Remove up to 100 of those whose route the canister now stores, watch the deposit addresses of the others, and credit their confirmed deposits with the hinted destination, which stores the route. Orders those credits open are driven next tick.
 
 ## Destination hints
 

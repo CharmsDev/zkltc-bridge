@@ -119,6 +119,11 @@ impl Litecoin {
             })
             .collect()
     }
+
+    /// Drops `id` from the chain, as a one-block reorg would.
+    fn reorg(&mut self, id: Txid) {
+        self.txs.remove(&id);
+    }
 }
 
 /// The Ethereum chain beyond the state `Bridge::chain` holds: what the light client finalized,
@@ -887,7 +892,7 @@ fn ltc_to_zkltc(sim: &Sim) -> (OrderId, Vec<String>) {
         &ScriptBuf::from_bytes(script.clone()),
         &[45_000_000, 60_000_000],
     );
-    sim.world.mine_ltc(FINAL_DEPTH + 1);
+    sim.world.mine_ltc(1);
     let log = sim.deliver(0, 12);
     sim.assert_stored(&deposit);
     (0, log)
@@ -956,4 +961,33 @@ fn the_relayer_releases_zkltc_as_litecoin_from_a_locks_scroll() {
             .any(|input| input.previous_output.txid == lock),
         "the unlock spends the lock's scroll"
     );
+}
+
+#[test]
+fn the_relayer_drops_a_reorged_deposit_and_abandons_its_order() {
+    let sim = Sim::start();
+    let deposit = sim.register(DestinationArg::Ethereum(relay::user().to_string()));
+    let DepositAddress::Litecoin(script) = &deposit else {
+        panic!("an Ethereum route takes Litecoin deposits");
+    };
+    let tx = sim
+        .world
+        .pay_ltc(0xd1, &ScriptBuf::from_bytes(script.clone()), &[60_000_000]);
+    sim.world.mine_ltc(1);
+    let credited = sim.tick();
+    assert!(!credited.failed(), "{credited:?}");
+    sim.world.mine_eth();
+    let signed = sim.tick();
+    assert!(!signed.failed(), "{signed:?}");
+    assert!(matches!(
+        sim.step(0),
+        Some(Step::ToEth(ToEthStep::Placeholder { nonce: Some(0), .. }))
+    ));
+    sim.world.litecoin.borrow_mut().reorg(tx.compute_txid());
+    let dropped = sim.tick();
+    assert!(!dropped.failed(), "{dropped:?}");
+    assert!(matches!(
+        sim.step(0),
+        Some(Step::ToEth(ToEthStep::Abandoned { nonce: Some(0), .. }))
+    ));
 }

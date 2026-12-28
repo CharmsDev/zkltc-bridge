@@ -74,6 +74,7 @@ const toEthStages: Record<KeysOfUnion<ToEthStep>, Stage> = {
   Lock: { step: 2, of: 4, label: "Locking your LTC on Litecoin" },
   Claim: { step: 3, of: 4, label: "Minting zkLTC on Ethereum" },
   Delivered: { step: 4, of: 4, label: "Delivered" },
+  Abandoned: { step: 4, of: 4, label: "Deposit left the Litecoin chain" },
 };
 
 const toLtcStages: Record<KeysOfUnion<ToLtcStep>, Stage> = {

@@ -535,6 +535,19 @@ impl World {
             .map(|(txid, _, _)| txid)
     }
 
+    fn confirmed_height(&mut self, txid: &[u8; 32], method: &str) -> Result<u64, BridgeError> {
+        match self.ltc.get(txid).map(|tx| tx.seen) {
+            Some(Seen::Confirmed(height)) if self.ltc_tip >= height => Ok(height),
+            _ => {
+                self.violations.push(format!(
+                    "{method} before {} was confirmed",
+                    display_hex(txid)
+                ));
+                Err(BridgeError::Waiting("not confirmed".to_string()))
+            }
+        }
+    }
+
     fn final_height(&mut self, txid: &[u8; 32], method: &str) -> Result<u64, BridgeError> {
         match self.ltc.get(txid).map(|tx| tx.seen) {
             Some(Seen::Confirmed(height)) if self.ltc_tip >= height + FINAL_DEPTH => Ok(height),
@@ -706,6 +719,13 @@ impl World {
                 ));
                 encode(&self.credit_ltc(&proof, &destinations))
             }
+            "drop_ltc_credit" => {
+                let (txid,): (Vec<u8>,) = args(arg);
+                let txid: [u8; 32] = txid.try_into().expect("32-byte txid");
+                self.calls
+                    .push(format!("drop_ltc_credit {}", display_hex(&txid)));
+                encode(&self.drop_ltc_credit(txid))
+            }
             "credit_eth" => {
                 let (utxo, proofs, destination): (EthUtxoRef, EthProofs, Option<String>) =
                     args(arg);
@@ -825,7 +845,11 @@ impl World {
         destinations: &[String],
     ) -> Result<Credited, BridgeError> {
         let txid = txid_of(&proof.tx);
-        self.final_height(&txid, "credit_ltc")?;
+        self.confirmed_height(&txid, "credit_ltc")?;
+        let treasury_final = matches!(
+            self.ltc.get(&txid).map(|tx| tx.seen),
+            Some(Seen::Confirmed(height)) if self.ltc_tip >= height + FINAL_DEPTH
+        );
         let tx = decode(&proof.tx);
         if destinations.len() > tx.output.len() {
             return Err(self.violation(format!(
@@ -857,7 +881,7 @@ impl World {
             let script = out.script_pubkey.as_bytes();
             let value = out.value.to_sat();
             if script == treasury_script.as_slice() {
-                if self.treasury.iter().all(|entry| entry.outpoint != outpoint) {
+                if treasury_final && self.treasury.iter().all(|entry| entry.outpoint != outpoint) {
                     self.add_treasury(outpoint, value, UtxoState::Available);
                     credited.treasury.push(outpoint);
                 }
@@ -896,6 +920,95 @@ impl World {
             credited.orders.extend(self.open_orders(route));
         }
         Ok(credited)
+    }
+
+    fn drop_ltc_credit(&mut self, txid: [u8; 32]) -> Result<Dropped, BridgeError> {
+        if let Some(Seen::Confirmed(_)) = self.ltc.get(&txid).map(|tx| tx.seen) {
+            return Err(self.violation(format!(
+                "drop_ltc_credit {} while it is confirmed",
+                display_hex(&txid)
+            )));
+        }
+        let mut dropped = Dropped::default();
+        let mut orders = Vec::new();
+        self.held.retain(|_, deposits| {
+            deposits.retain(|deposit| {
+                let DepositId::Ltc(outpoint) = deposit.id else {
+                    return true;
+                };
+                if outpoint.txid == txid {
+                    dropped.deposits.push(deposit.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            !deposits.is_empty()
+        });
+        for (id, view) in &self.orders {
+            if matches!(view.order.step, Step::ToEth(ToEthStep::Abandoned { .. })) {
+                continue;
+            }
+            if view
+                .order
+                .deposits
+                .iter()
+                .any(|deposit| matches!(deposit, DepositId::Ltc(outpoint) if outpoint.txid == txid))
+            {
+                orders.push(*id);
+            }
+        }
+        for id in orders {
+            let step = self.orders[&id].order.step.clone();
+            let nonce = match step {
+                Step::ToEth(ToEthStep::Placeholder { nonce, .. }) => nonce,
+                Step::ToEth(ToEthStep::Lock { ref variants, .. })
+                    if variants.iter().all(|variant| {
+                        variant.raw.is_none()
+                            && variant.inputs.iter().all(|input| input.signature.is_none())
+                    }) =>
+                {
+                    None
+                }
+                Step::ToEth(ToEthStep::Lock { .. }) => {
+                    return Err(BridgeError::Waiting("signed lock".to_string()));
+                }
+                _ => {
+                    return Err(self.violation(format!(
+                        "drop_ltc_credit {} after order {id} certified its lock",
+                        display_hex(&txid)
+                    )));
+                }
+            };
+            let entries = self.orders[&id].deposits.clone();
+            let route = self.orders[&id].order.route;
+            for entry in entries {
+                let DepositId::Ltc(outpoint) = entry.id else {
+                    continue;
+                };
+                if outpoint.txid == txid {
+                    dropped.deposits.push(entry.id);
+                } else {
+                    self.held.entry(route).or_default().push(HeldDeposit {
+                        id: entry.id,
+                        amount: entry.deposit.amount,
+                    });
+                }
+            }
+            self.set_step(id, Step::ToEth(ToEthStep::Abandoned { nonce }));
+            dropped.orders.push(id);
+        }
+        self.treasury.retain(|entry| {
+            if entry.outpoint.txid == txid && entry.utxo.state == UtxoState::Available {
+                dropped.treasury.push(entry.outpoint);
+                false
+            } else {
+                true
+            }
+        });
+        dropped.deposits.sort();
+        dropped.deposits.dedup();
+        Ok(dropped)
     }
 
     fn credit_eth(
@@ -975,7 +1088,9 @@ impl World {
         let held = match &order.step {
             Step::ToEth(ToEthStep::Placeholder { nonce, .. } | ToEthStep::Claim { nonce, .. })
             | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
-            Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Delivered { .. })
+            Step::ToEth(
+                ToEthStep::Lock { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
+            )
             | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => {
                 return Err(BridgeError::WrongStep(
                     "no Ethereum transaction".to_string(),
@@ -1015,7 +1130,11 @@ impl World {
                     *nonce = Some(self.next_nonce);
                     b"call".to_vec()
                 }
-                Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Delivered { .. })
+                Step::ToEth(
+                    ToEthStep::Lock { .. }
+                    | ToEthStep::Delivered { .. }
+                    | ToEthStep::Abandoned { .. },
+                )
                 | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => {
                     unreachable!("checked above")
                 }
@@ -1187,6 +1306,13 @@ impl World {
                     return Err(BridgeError::Waiting("no effect yet".to_string()));
                 }
             }
+            Step::ToEth(ToEthStep::Abandoned { nonce: Some(nonce) }) => {
+                if clears(self, nonce) {
+                    Step::ToEth(ToEthStep::Abandoned { nonce: None })
+                } else {
+                    return Err(BridgeError::Waiting("no effect yet".to_string()));
+                }
+            }
             _ => return Err(BridgeError::WrongStep("nothing to prove".to_string())),
         };
         self.set_step(id, next);
@@ -1319,7 +1445,8 @@ impl World {
             Step::ToEth(
                 ToEthStep::Placeholder { .. }
                 | ToEthStep::Claim { .. }
-                | ToEthStep::Delivered { .. },
+                | ToEthStep::Delivered { .. }
+                | ToEthStep::Abandoned { .. },
             )
             | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => {
                 unreachable!("checked above")

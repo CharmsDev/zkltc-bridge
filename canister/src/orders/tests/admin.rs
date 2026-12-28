@@ -68,6 +68,7 @@ fn relayer_methods_refuse_other_callers() {
         None,
         vec![]
     ))));
+    assert!(unauthorized(engine::drop_ltc_credit(host, [0xd1; 32])));
     assert!(unauthorized(block_on(engine::credit_eth(
         host,
         utxo,
