@@ -1170,6 +1170,7 @@ fn a_missing_record_scan_resumes_from_the_saved_cursor() {
         .copied()
         .expect("a saved scan cursor");
     assert!(cursor < 2_500, "{cursor}");
+    assert_eq!(fakes.world.borrow().cursor_writes, 1);
 
     let before = calls(&fakes, "eth.record").len();
     fakes.world.borrow_mut().hidden_records.clear();

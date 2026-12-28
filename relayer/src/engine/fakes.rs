@@ -131,6 +131,10 @@ pub struct World {
     pub records: BTreeMap<[u8; 32], EthRecord>,
     /// Next `to` block of a bounded log scan, by Charms tx id.
     pub scan_cursors: BTreeMap<[u8; 32], u64>,
+    /// How many times a scan cursor was written.
+    pub cursor_writes: u32,
+    /// Cached gas-wallet hashes of each order, with the nonce they were read through.
+    pub order_hashes: BTreeMap<OrderId, (u64, Vec<[u8; 32]>)>,
     pub orders: BTreeMap<OrderId, OrderView>,
     pub treasury: Vec<TreasuryEntry>,
     pub held: BTreeMap<RouteId, Vec<HeldDeposit>>,
@@ -287,6 +291,8 @@ impl World {
             unsigned: BTreeMap::new(),
             records: BTreeMap::new(),
             scan_cursors: BTreeMap::new(),
+            cursor_writes: 0,
+            order_hashes: BTreeMap::new(),
             orders: BTreeMap::new(),
             treasury: Vec::new(),
             held: BTreeMap::new(),
@@ -1479,7 +1485,26 @@ impl Records for Fake {
     }
 
     async fn set_cursor(&self, tx_id: &[u8; 32], to: u64) -> anyhow::Result<()> {
-        self.0.borrow_mut().scan_cursors.insert(*tx_id, to);
+        let mut world = self.0.borrow_mut();
+        world.scan_cursors.insert(*tx_id, to);
+        world.cursor_writes += 1;
+        Ok(())
+    }
+
+    async fn order_hashes(&self, order: u64) -> anyhow::Result<Option<(u64, Vec<[u8; 32]>)>> {
+        Ok(self.0.borrow().order_hashes.get(&order).cloned())
+    }
+
+    async fn set_order_hashes(
+        &self,
+        order: u64,
+        nonce: u64,
+        hashes: &[[u8; 32]],
+    ) -> anyhow::Result<()> {
+        self.0
+            .borrow_mut()
+            .order_hashes
+            .insert(order, (nonce, hashes.to_vec()));
         Ok(())
     }
 }

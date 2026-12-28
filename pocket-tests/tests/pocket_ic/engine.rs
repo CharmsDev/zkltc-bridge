@@ -708,6 +708,19 @@ impl Records for Kv {
     async fn set_cursor(&self, _tx_id: &[u8; 32], _to: u64) -> anyhow::Result<()> {
         Ok(())
     }
+
+    async fn order_hashes(&self, _order: u64) -> anyhow::Result<Option<(u64, Vec<[u8; 32]>)>> {
+        Ok(None)
+    }
+
+    async fn set_order_hashes(
+        &self,
+        _order: u64,
+        _nonce: u64,
+        _hashes: &[[u8; 32]],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// Every port over one simulated world.

@@ -1103,17 +1103,27 @@ impl<'a, P: Ports> Run<'a, P> {
     }
 
     /// Walks back from the saved cursor, or from `latest`, in 10-block windows.
+    /// Saves the cursor once at the end of the batch, or on an early error after progress.
     async fn scan_record(&self, tx_id: &[u8; 32], latest: u64) -> Result<Option<EthRecord>, Stop> {
-        let mut to = self
+        let start = self
             .ports
             .records()
             .cursor(tx_id)
             .await?
             .unwrap_or(latest)
             .min(latest);
+        let mut to = start;
+        let mut walked = false;
         for _ in 0..SCAN_WINDOWS {
-            if let Some(record) = self.ports.ethereum().record_window(*tx_id, to).await? {
-                return Ok(Some(record));
+            match self.ports.ethereum().record_window(*tx_id, to).await {
+                Ok(Some(record)) => return Ok(Some(record)),
+                Ok(None) => {}
+                Err(err) => {
+                    if walked {
+                        self.ports.records().set_cursor(tx_id, to).await?;
+                    }
+                    return Err(err.into());
+                }
             }
             let from = to.saturating_sub(LOG_RANGE - 1);
             if from == 0 {
@@ -1121,21 +1131,31 @@ impl<'a, P: Ports> Run<'a, P> {
                 return Ok(None);
             }
             to = from - 1;
-            self.ports.records().set_cursor(tx_id, to).await?;
+            walked = true;
         }
+        self.ports.records().set_cursor(tx_id, to).await?;
         Ok(None)
     }
 
     /// Ethereum hashes of the signed gas-wallet transactions of `order`.
+    /// Unlock runs after the beam-out nonce is confirmed, so the hash list is cached after the
+    /// first ledger read and later ticks skip the unrelated history.
     async fn order_eth_hashes(&self, order: OrderId) -> Result<Vec<[u8; 32]>, Stop> {
+        if let Some((_, hashes)) = self.ports.records().order_hashes(order).await?
+            && !hashes.is_empty()
+        {
+            return Ok(hashes);
+        }
         let mut start = 0;
         let mut hashes = Vec::new();
+        let mut last_nonce = 0;
         loop {
             let page = self.ports.bridge().gas_ledger(start, PAGE).await?;
             if page.is_empty() {
-                return Ok(hashes);
+                break;
             }
             for entry in &page {
+                last_nonce = entry.nonce;
                 if entry.tx.order == order {
                     hashes.extend(
                         entry
@@ -1149,10 +1169,17 @@ impl<'a, P: Ports> Run<'a, P> {
             }
             let last = page.last().expect("a non-empty page").nonce;
             if (page.len() as u64) < PAGE {
-                return Ok(hashes);
+                break;
             }
             start = last.saturating_add(1);
         }
+        if !hashes.is_empty() {
+            self.ports
+                .records()
+                .set_order_hashes(order, last_nonce, &hashes)
+                .await?;
+        }
+        Ok(hashes)
     }
 
     async fn beam_out_record(

@@ -18,6 +18,19 @@ pub trait Records {
     fn cursor(&self, tx_id: &[u8; 32]) -> impl Future<Output = anyhow::Result<Option<u64>>>;
 
     fn set_cursor(&self, tx_id: &[u8; 32], to: u64) -> impl Future<Output = anyhow::Result<()>>;
+
+    /// Cached gas-wallet hashes of `order`, and the nonce the cache was read through.
+    fn order_hashes(
+        &self,
+        order: u64,
+    ) -> impl Future<Output = anyhow::Result<Option<(u64, Vec<[u8; 32]>)>>>;
+
+    fn set_order_hashes(
+        &self,
+        order: u64,
+        nonce: u64,
+        hashes: &[[u8; 32]],
+    ) -> impl Future<Output = anyhow::Result<()>>;
 }
 
 /// [`Records`] in a Workers KV namespace, with every operation counted against `budget`.
@@ -38,6 +51,10 @@ fn record_key(tx_id: &[u8; 32]) -> String {
 
 fn cursor_key(tx_id: &[u8; 32]) -> String {
     format!("ethscan:{}", hex::encode(tx_id))
+}
+
+fn hashes_key(order: u64) -> String {
+    format!("ethhash:{order}")
 }
 
 impl<H> Records for KvRecords<'_, H> {
@@ -94,5 +111,39 @@ impl<H> Records for KvRecords<'_, H> {
             .await
             .map_err(|err| anyhow!("{err}"))
             .context("storing a log scan cursor")
+    }
+
+    async fn order_hashes(&self, order: u64) -> anyhow::Result<Option<(u64, Vec<[u8; 32]>)>> {
+        self.budget.charge()?;
+        let Some(bytes) = self
+            .kv
+            .get(&hashes_key(order))
+            .bytes()
+            .await
+            .map_err(|err| anyhow!("{err}"))
+            .context("reading cached gas-wallet hashes")?
+        else {
+            return Ok(None);
+        };
+        candid::decode_one(&bytes)
+            .map(Some)
+            .context("decoding cached gas-wallet hashes")
+    }
+
+    async fn set_order_hashes(
+        &self,
+        order: u64,
+        nonce: u64,
+        hashes: &[[u8; 32]],
+    ) -> anyhow::Result<()> {
+        self.budget.charge()?;
+        let bytes = candid::encode_one((nonce, hashes))?;
+        self.kv
+            .put_bytes(&hashes_key(order), &bytes)
+            .map_err(|err| anyhow!("{err}"))?
+            .execute()
+            .await
+            .map_err(|err| anyhow!("{err}"))
+            .context("storing cached gas-wallet hashes")
     }
 }
