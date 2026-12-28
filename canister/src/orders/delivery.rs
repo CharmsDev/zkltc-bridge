@@ -97,15 +97,14 @@ fn claim_signed(
     let Step::ToEth(ToEthStep::Claim { placeholder, .. }) = order.step else {
         return Ok(false);
     };
-    let _ = placeholder;
-    let claim_gas = state::fee_state()
-        .bounds
-        .ok_or_else(|| Error::Waiting("fee bounds are unset".to_string()))?
-        .gas
-        .claim;
+    let route = load_route(&order.route)?;
+    let Destination::Ethereum(dest) = route.dest else {
+        return Err(Error::Rejected("the route pays Litecoin".to_string()));
+    };
+    let spell = eth::claim_spell(&token()?, placeholder, dest, order.net);
     let matches = |entry: &EthTxRef| {
         entry.order == id
-            && entry.gas_limit == claim_gas
+            && eth::call_spell(&entry.call).as_ref() == Some(&spell)
             && entry.variants.iter().any(|variant| {
                 variant
                     .raw

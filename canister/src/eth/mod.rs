@@ -15,8 +15,8 @@ pub use address::{EthAddress, address_of, parse_address};
 pub use sign::{Eip1559, RecoverableSig, recoverable, spend_digest, spend_signature, tx_hash};
 pub use spell::{
     CLAIM_PROOF_LEN, EthSpell, EthUtxoRef, ICharms, SPELL_VERSION, VerifierKey, beam_out_spell,
-    check_claim_proof, check_claim_signature, claim_spell, placeholder_anchor, placeholder_spell,
-    transact_calldata,
+    call_spell, check_claim_proof, check_claim_signature, claim_spell, placeholder_anchor,
+    placeholder_spell, transact_calldata,
 };
 pub use storage::{
     Head, IMPLEMENTATION_SLOT, Kind, TAG_T, ZkltcToken, app_key, beam_source_slot, decode_head,

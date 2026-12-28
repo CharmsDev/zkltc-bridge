@@ -2708,6 +2708,19 @@ fn a_claim_delivers_on_a_one_conf_report_and_refuses_another_hash() {
 }
 
 #[test]
+fn a_claim_still_delivers_after_the_claim_gas_setting_changes() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (_, spell) = claim_parts(&b.order(id));
+    let claim = block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    let mut bounds = bounds();
+    bounds.gas.claim += 1;
+    b.as_controller(|host| engine::set_fee_bounds(host, bounds))
+        .unwrap();
+    engine::report_delivered(&b.host, id, eth::tx_hash(&claim.raw)).unwrap();
+}
+
+#[test]
 fn a_claim_still_replaces_while_unconfirmed() {
     let mut b = Bridge::new();
     let (id, _) = order_at_claim(&mut b);
