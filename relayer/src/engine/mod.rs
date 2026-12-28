@@ -26,6 +26,7 @@ use crate::{
     ic::Canister,
     litecoin::Litecoin,
     prover::Prover,
+    records::Records,
     unsigned::Unsigned,
 };
 
@@ -44,6 +45,7 @@ pub trait Ports {
     type Spells: SpellStore;
     type Hints: Hints;
     type Unsigned: Unsigned;
+    type Records: Records;
 
     fn bridge(&self) -> &BridgeClient<Self::Ic>;
     fn litecoin(&self) -> &Self::Litecoin;
@@ -54,6 +56,8 @@ pub trait Ports {
     fn spells(&self) -> &Self::Spells;
     fn hints(&self) -> &Self::Hints;
     fn unsigned(&self) -> &Self::Unsigned;
+
+    fn records(&self) -> &Self::Records;
 }
 
 /// The relayer's own settings for a tick.

@@ -60,6 +60,8 @@ struct RpcError {
 
 #[derive(Deserialize)]
 struct RpcReply {
+    /// JSON-RPC `null` and a missing field both decode as `None`. Receipts use that for a
+    /// transaction the node has not mined.
     result: Option<Value>,
     error: Option<RpcError>,
 }
@@ -76,9 +78,14 @@ impl<H: Http> JsonRpc<H> {
         }
     }
 
-    /// The node's reply: its `result`, or its `error` object. Transport failures, HTTP errors
-    /// without a JSON-RPC error, and malformed replies are `Err`.
-    async fn call(&self, method: &str, params: Value) -> anyhow::Result<Result<Value, RpcError>> {
+    /// The node's reply: its `result`, or its `error` object. A JSON `null` result is
+    /// `Ok(Ok(None))`. Transport failures, HTTP errors without a JSON-RPC error, and malformed
+    /// replies are `Err`.
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Result<Option<Value>, RpcError>> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let request = Request::post(&self.url, body.to_string().into_bytes())
             .header("Content-Type", "application/json");
@@ -92,10 +99,9 @@ impl<H: Http> JsonRpc<H> {
             Some(RpcReply {
                 error: Some(error), ..
             }) => Ok(Err(error)),
-            Some(RpcReply {
-                result: Some(result),
-                ..
-            }) if (200..300).contains(&response.status) => Ok(Ok(result)),
+            Some(RpcReply { result, .. }) if (200..300).contains(&response.status) => {
+                Ok(Ok(result.filter(|value| !value.is_null())))
+            }
             _ => bail!(
                 "{method}: HTTP {}: {}",
                 response.status,
@@ -105,11 +111,27 @@ impl<H: Http> JsonRpc<H> {
     }
 
     async fn result<T: DeserializeOwned>(&self, method: &str, params: Value) -> anyhow::Result<T> {
-        let result = self
+        self.optional_result(method, params)
+            .await?
+            .ok_or_else(|| anyhow!("{method}: result"))
+    }
+
+    /// Like [`Self::result`], but a JSON `null` result is `None`.
+    async fn optional_result<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Option<T>> {
+        let Some(result) = self
             .call(method, params)
             .await?
-            .map_err(|error| anyhow!("{method}: error {}: {}", error.code, error.message))?;
-        serde_json::from_value(result).with_context(|| format!("{method}: result"))
+            .map_err(|error| anyhow!("{method}: error {}: {}", error.code, error.message))?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value(result)
+            .map(Some)
+            .with_context(|| format!("{method}: result"))
     }
 
     async fn proof(
@@ -212,7 +234,8 @@ impl<H: Http> Ethereum for JsonRpc<H> {
             .call("eth_sendRawTransaction", json!([prefixed(raw)]))
             .await?
         {
-            Ok(_) => Ok(Broadcast::Accepted),
+            Ok(Some(_)) => Ok(Broadcast::Accepted),
+            Ok(None) => bail!("eth_sendRawTransaction: result"),
             Err(error) => broadcast_outcome(error),
         }
     }
@@ -253,12 +276,18 @@ impl<H: Http> Ethereum for JsonRpc<H> {
         };
         self.record_from_logs(tx_id, logs)
     }
+
+    async fn record_window(&self, tx_id: [u8; 32], to: u64) -> anyhow::Result<Option<EthRecord>> {
+        let from = to.saturating_sub(LOG_RANGE - 1);
+        let logs = self.logs_in(tx_id, from, to).await?;
+        self.record_from_logs(tx_id, logs)
+    }
 }
 
 impl<H: Http> JsonRpc<H> {
     async fn receipt_logs(&self, hash: [u8; 32], block: u64) -> anyhow::Result<Vec<LogJson>> {
         let receipt: Option<ReceiptJson> = self
-            .result("eth_getTransactionReceipt", json!([prefixed(hash)]))
+            .optional_result("eth_getTransactionReceipt", json!([prefixed(hash)]))
             .await?;
         let Some(receipt) = receipt else {
             return Ok(Vec::new());
@@ -1091,6 +1120,23 @@ mod tests {
                 "toBlock": "0x1234",
             }])
         );
+    }
+
+    #[test]
+    fn record_treats_a_null_receipt_as_missing() {
+        let hash = [0x11; 32];
+        let http = FakeHttp::new(move |request: &Request| {
+            let (method, params) = rpc(&request.body);
+            assert_eq!(method, "eth_getTransactionReceipt");
+            assert_eq!(params, json!([prefixed(hash)]));
+            result(Value::Null)
+        });
+        let node = JsonRpc::new(&http, URL, PROXY, CHAIN_ID);
+        assert_eq!(
+            block_on(node.record(beam_out().tx_id, 10, Some(hash))).unwrap(),
+            None
+        );
+        assert_eq!(http.sent().len(), 1);
     }
 
     #[test]

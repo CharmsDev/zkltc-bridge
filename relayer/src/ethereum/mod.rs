@@ -64,4 +64,11 @@ pub trait Ethereum {
         block: u64,
         tx_hash: Option<[u8; 32]>,
     ) -> impl Future<Output = anyhow::Result<Option<EthRecord>>>;
+
+    /// One `eth_getLogs` window of at most 10 blocks ending at `to`.
+    fn record_window(
+        &self,
+        tx_id: [u8; 32],
+        to: u64,
+    ) -> impl Future<Output = anyhow::Result<Option<EthRecord>>>;
 }

@@ -26,8 +26,14 @@ use crate::{
     ic::IcError,
     litecoin::{self, Litecoin, ScriptUtxo, TxStatus, display_hex},
     prover::{ClaimPlan, EthRecord, LockPlan, LtcTx, Prover, Scroll, UnlockPlan},
+    records::Records,
     unsigned::{Unsigned, UnsignedTx},
 };
+
+/// `eth_getLogs` windows one tick walks for one missing record before it saves the cursor.
+const SCAN_WINDOWS: u64 = 100;
+/// Blocks in one `eth_getLogs` window.
+const LOG_RANGE: u64 = 10;
 
 use super::{
     Ports, TickConfig,
@@ -1074,16 +1080,50 @@ impl<'a, P: Ports> Run<'a, P> {
         view: &View,
         tx_hash: Option<[u8; 32]>,
     ) -> Result<EthRecord, Stop> {
-        self.ports
-            .ethereum()
-            .record(*tx_id, view.latest_block()?, tx_hash)
+        if let Some(record) = self.ports.records().get(tx_id).await? {
+            return Ok(record);
+        }
+        let latest = view.latest_block()?;
+        let found = if tx_hash.is_some() {
+            self.ports
+                .ethereum()
+                .record(*tx_id, latest, tx_hash)
+                .await?
+        } else {
+            self.scan_record(tx_id, latest).await?
+        };
+        let record = found.ok_or_else(|| {
+            Stop::Idle(format!(
+                "Ethereum shows no record {} yet",
+                hex::encode(tx_id)
+            ))
+        })?;
+        self.ports.records().put(tx_id, &record).await?;
+        Ok(record)
+    }
+
+    /// Walks back from the saved cursor, or from `latest`, in 10-block windows.
+    async fn scan_record(&self, tx_id: &[u8; 32], latest: u64) -> Result<Option<EthRecord>, Stop> {
+        let mut to = self
+            .ports
+            .records()
+            .cursor(tx_id)
             .await?
-            .ok_or_else(|| {
-                Stop::Idle(format!(
-                    "Ethereum shows no record {} yet",
-                    hex::encode(tx_id)
-                ))
-            })
+            .unwrap_or(latest)
+            .min(latest);
+        for _ in 0..SCAN_WINDOWS {
+            if let Some(record) = self.ports.ethereum().record_window(*tx_id, to).await? {
+                return Ok(Some(record));
+            }
+            let from = to.saturating_sub(LOG_RANGE - 1);
+            if from == 0 {
+                self.ports.records().set_cursor(tx_id, latest).await?;
+                return Ok(None);
+            }
+            to = from - 1;
+            self.ports.records().set_cursor(tx_id, to).await?;
+        }
+        Ok(None)
     }
 
     /// Ethereum hashes of the signed gas-wallet transactions of `order`.
@@ -1113,6 +1153,24 @@ impl<'a, P: Ports> Run<'a, P> {
             }
             start = last.saturating_add(1);
         }
+    }
+
+    async fn beam_out_record(
+        &self,
+        id: OrderId,
+        beam_tx_id: &[u8; 32],
+        view: &View,
+    ) -> Result<EthRecord, Stop> {
+        let mut hashes = self.order_eth_hashes(id).await?;
+        hashes.reverse();
+        for hash in hashes {
+            match self.eth_record(beam_tx_id, view, Some(hash)).await {
+                Ok(record) => return Ok(record),
+                Err(Stop::Idle(_)) => {}
+                Err(stop) => return Err(stop),
+            }
+        }
+        self.eth_record(beam_tx_id, view, None).await
     }
 
     async fn new_variant(
@@ -1287,23 +1345,7 @@ impl<'a, P: Ports> Run<'a, P> {
             }
         }
         let anchor_tx = self.ltc_tx(&anchor.txid).await?;
-        let beam_out = {
-            let mut found = None;
-            for hash in self.order_eth_hashes(id).await? {
-                match self.eth_record(&beam_tx_id, view, Some(hash)).await {
-                    Ok(record) => {
-                        found = Some(record);
-                        break;
-                    }
-                    Err(Stop::Idle(_)) => {}
-                    Err(stop) => return Err(stop),
-                }
-            }
-            match found {
-                Some(record) => record,
-                None => self.eth_record(&beam_tx_id, view, None).await?,
-            }
-        };
+        let beam_out = self.beam_out_record(id, &beam_tx_id, view).await?;
         let mut beam_inputs = Vec::new();
         let mut sources = BTreeSet::new();
         for (utxo, _) in &deposits {

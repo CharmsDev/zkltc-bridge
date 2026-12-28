@@ -28,6 +28,7 @@ use crate::{
     },
     litecoin::{Litecoin, esplora::Esplora},
     prover::{CharmsProver, ClaimPlan, Deployment, LockPlan, Prover, SpellTx, TeeVm, UnlockPlan},
+    records::{KvRecords, Records},
     unsigned::{KvUnsigned, Unsigned},
 };
 
@@ -84,6 +85,7 @@ pub async fn invoke<H: Http>(
             }),
         ),
         unsigned: KvUnsigned::new(kv.clone(), &http),
+        records: KvRecords::new(kv.clone(), &http),
         hints: KvHints::new(kv, &http),
     };
     let tick = TickConfig {
@@ -132,7 +134,7 @@ fn pins(overrides: Option<&str>) -> anyhow::Result<V16DeploymentPins> {
     }
 }
 
-struct Wired<C, L, E, B, P, R, S, K, U> {
+struct Wired<C, L, E, B, P, R, S, K, U, Rec> {
     bridge: BridgeClient<C>,
     litecoin: L,
     ethereum: E,
@@ -142,9 +144,10 @@ struct Wired<C, L, E, B, P, R, S, K, U> {
     spells: S,
     hints: K,
     unsigned: U,
+    records: Rec,
 }
 
-impl<C, L, E, B, P, R, S, K, U> Ports for Wired<C, L, E, B, P, R, S, K, U>
+impl<C, L, E, B, P, R, S, K, U, Rec> Ports for Wired<C, L, E, B, P, R, S, K, U, Rec>
 where
     C: Canister,
     L: Litecoin,
@@ -155,6 +158,7 @@ where
     S: SpellStore,
     K: Hints,
     U: Unsigned,
+    Rec: Records,
 {
     type Ic = C;
     type Litecoin = L;
@@ -165,6 +169,7 @@ where
     type Spells = S;
     type Hints = K;
     type Unsigned = U;
+    type Records = Rec;
 
     fn bridge(&self) -> &BridgeClient<C> {
         &self.bridge
@@ -200,6 +205,10 @@ where
 
     fn unsigned(&self) -> &U {
         &self.unsigned
+    }
+
+    fn records(&self) -> &Rec {
+        &self.records
     }
 }
 

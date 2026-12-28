@@ -1,6 +1,8 @@
 //! Whole ticks against the fakes. Every test also checks that the fake canister refused nothing,
 //! which includes any `credit_ltc` or `prove_ltc_final` before finality.
 
+use alloy_primitives::keccak256;
+
 use crate::{
     beacon::FinalityUpdate,
     bridge::types::{
@@ -1123,5 +1125,59 @@ fn reaches_a_paid_hint_behind_unpaid_ones_that_use_up_each_tick() {
             "credit_ltc {} naming {HINTED_DEST}",
             display_hex(&txid)
         )]
+    );
+}
+
+#[test]
+fn unlock_skips_a_beam_out_hash_with_no_receipt() {
+    let (mut world, id) = unlock_order();
+    let fees = world.current_eth_fees();
+    world.add_gas(0, id, fees, NOW);
+    world.missing_receipts.insert(keccak256(b"tx 0.0").0);
+    world
+        .gas
+        .get_mut(&0)
+        .expect("the beam-out nonce")
+        .variants
+        .push(EthVariant {
+            fees,
+            digest: [0; 32],
+            raw: Some(b"tx 0.1".to_vec()),
+            signed_at: NOW,
+        });
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_unlock"), [format!("sign_unlock {id}")]);
+}
+
+#[test]
+fn a_missing_record_scan_resumes_from_the_saved_cursor() {
+    let (mut world, id) = unlock_order();
+    let beam = *world.beam_outs.get(&id).expect("the certified beam-out");
+    world.hidden_records.insert(beam);
+    world.hidden_records.insert([0xd1; 32]);
+    world.eth.latest_block = Some(2_500);
+    let fakes = Fakes::new(world);
+
+    let report = fakes.tick();
+    assert!(!report.failed(), "{:?}", report.entries);
+    assert!(calls(&fakes, "sign_unlock").is_empty());
+    let cursor = fakes
+        .world
+        .borrow()
+        .scan_cursors
+        .get(&beam)
+        .copied()
+        .expect("a saved scan cursor");
+    assert!(cursor < 2_500, "{cursor}");
+
+    let before = calls(&fakes, "eth.record").len();
+    fakes.world.borrow_mut().hidden_records.clear();
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_unlock"), [format!("sign_unlock {id}")]);
+    let resumed = &calls(&fakes, "eth.record")[before];
+    assert!(
+        resumed.contains(&format!(" {cursor}")),
+        "resumed at {resumed}, cursor {cursor}"
     );
 }
