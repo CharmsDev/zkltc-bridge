@@ -212,12 +212,8 @@ impl<C: Canister> BridgeClient<C> {
     }
 
     /// Abandons a Recover order once its sweep is final.
-    pub async fn prove_lock_recovery(
-        &self,
-        id: OrderId,
-        proof: FinalityProof,
-    ) -> CallResult<Order> {
-        self.result("prove_lock_recovery", (id, proof)).await
+    pub async fn prove_lock_recovery(&self, id: OrderId, cert: FinalityProof) -> CallResult<Order> {
+        self.result("prove_lock_recovery", (id, cert)).await
     }
 
     /// Signs the lock `tx` with its off-chain `spell` and returns the signed transaction.
