@@ -203,6 +203,7 @@ impl Step {
     pub fn name(&self) -> &'static str {
         match self {
             Self::ToEth(ToEthStep::Lock { .. }) => "Lock",
+            Self::ToEth(ToEthStep::Recover { .. }) => "Recover",
             Self::ToEth(ToEthStep::Claim { .. }) => "Claim",
             Self::ToEth(ToEthStep::Delivered { .. }) => "Delivered",
             Self::ToEth(ToEthStep::Abandoned { .. }) => "Abandoned",
@@ -229,6 +230,18 @@ pub enum ToEthStep {
         /// Placeholder replacements use this budget. Lock variants use `Order::signs`.
         placeholder_signs: SignBudget,
     },
+    /// A signed lock cannot confirm because at least one of its deposits left the chain.
+    /// `sweeps` spend `survivors` back to the deposit address. The order stays here until a
+    /// lock variant or a sweep is certified final.
+    Recover {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        /// The surviving deposits each sweep spends, in the same order as `sweeps`.
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
+    },
     Claim {
         placeholder: EthUtxoRef,
         proven_at: u64,
@@ -250,7 +263,9 @@ impl ToEthStep {
     /// The placeholder this order beams to, once the order has opened.
     pub fn placeholder(&self) -> Option<EthUtxoRef> {
         match self {
-            Self::Lock { placeholder, .. } | Self::Claim { placeholder, .. } => Some(*placeholder),
+            Self::Lock { placeholder, .. }
+            | Self::Recover { placeholder, .. }
+            | Self::Claim { placeholder, .. } => Some(*placeholder),
             Self::Delivered { .. } | Self::Abandoned { .. } => None,
         }
     }
@@ -308,6 +323,14 @@ enum ToEthStepV1 {
         proven_at: u64,
         variants: Vec<LtcSigned>,
     },
+    Recover {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
+    },
     Claim {
         placeholder: EthUtxoRef,
         proven_at: u64,
@@ -352,6 +375,24 @@ impl From<OrderV1> for Order {
                     variants,
                     lock: None,
                     placeholder_signs: SignBudget::default(),
+                }),
+                order.signs,
+            ),
+            StepV1::ToEth(ToEthStepV1::Recover {
+                placeholder,
+                proven_at,
+                variants,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            }) => (
+                Step::ToEth(ToEthStep::Recover {
+                    placeholder,
+                    proven_at,
+                    variants,
+                    survivors,
+                    sweeps,
+                    sweep_inputs,
                 }),
                 order.signs,
             ),
@@ -869,6 +910,23 @@ pub(crate) mod samples {
                 }),
             ),
             (
+                "recover",
+                to_eth(ToEthStep::Recover {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    variants: vec![ltc_signed()],
+                    survivors: vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }],
+                    sweeps: vec![ltc_signed()],
+                    sweep_inputs: vec![vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }]],
+                }),
+            ),
+            (
                 "claim",
                 to_eth(ToEthStep::Claim {
                     placeholder: placeholder(),
@@ -1080,6 +1138,26 @@ mod tests {
                     placeholder: placeholder(),
                     proven_at: 21_000_000,
                     variants: vec![ltc_signed()],
+                }),
+                signs,
+            )),
+        );
+        check_fixture(
+            "order_v1_recover",
+            Order::from(v1_order(
+                StepV1::ToEth(ToEthStepV1::Recover {
+                    placeholder: placeholder(),
+                    proven_at: 21_000_000,
+                    variants: vec![ltc_signed()],
+                    survivors: vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }],
+                    sweeps: vec![ltc_signed()],
+                    sweep_inputs: vec![vec![LtcOutPoint {
+                        txid: [0x12; 32],
+                        vout: 0,
+                    }]],
                 }),
                 signs,
             )),

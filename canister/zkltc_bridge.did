@@ -331,6 +331,17 @@ type ToEthStep = variant {
     placeholder : EthUtxoRef;
     proof : opt blob;
   };
+  // A signed lock cannot confirm because at least one of its deposits left the chain.
+  // `sweeps` spend `survivors` back to the deposit address. The order stays here until a
+  // lock variant or a sweep is certified final.
+  Recover : record {
+    survivors : vec LtcOutPoint;
+    proven_at : nat64;
+    variants : vec LtcSigned;
+    placeholder : EthUtxoRef;
+    sweeps : vec LtcSigned;
+    sweep_inputs : vec vec LtcOutPoint;
+  };
 };
 type ToLtcStep = variant {
   BeamOut : record {
@@ -389,6 +400,8 @@ service : (InitArgs) -> {
   post_fee_inputs : (FeeInputs) -> (Result_6);
   prove_eth : (nat64, EthProofs) -> (Result_1);
   prove_implementation : (EthProofs) -> (Result_7);
+  // Abandons a Recover order once `finality_litecoin` certifies its sweep.
+  prove_lock_recovery : (nat64, FinalityProof) -> (Result_1);
   prove_ltc_final : (nat64, FinalityProof) -> (Result_1);
   reset_sign_budget : (nat64) -> (Result_6);
   route : (blob) -> (opt RouteView) query;
@@ -400,6 +413,8 @@ service : (InitArgs) -> {
   set_relayers : (vec principal) -> (Result_6);
   sign_eth : (nat64, opt blob) -> (Result);
   sign_lock : (nat64, blob, blob) -> (Result_9);
+  // Builds and signs a recovery sweep of `survivors` back to the order's deposit address.
+  sign_lock_recovery : (nat64, vec LtcOutPoint) -> (Result_9);
   sign_unlock : (nat64, blob, blob, vec blob) -> (Result_9);
   submit_eth_updates : (vec blob, blob) -> (Result_8);
   treasury : (opt LtcOutPoint, nat64) -> (TreasuryView) query;

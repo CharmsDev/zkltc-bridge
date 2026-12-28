@@ -45,6 +45,8 @@ pub enum Region {
     TreasuryBalance = 15,
     /// `StableBTreeMap<[u8; 32], Withdrawal>`: each signed treasury withdrawal by txid
     Withdrawals = 16,
+    /// `StableBTreeMap<[u8; 32], ()>`: recovery sweep txids that are not yet final
+    RecoverySweeps = 17,
 }
 
 thread_local! {
@@ -81,6 +83,7 @@ mod tests {
             (Region::AvailableUtxos, 14),
             (Region::TreasuryBalance, 15),
             (Region::Withdrawals, 16),
+            (Region::RecoverySweeps, 17),
         ];
         for (region, id) in table {
             assert_eq!(region as u8, id, "{region:?}");

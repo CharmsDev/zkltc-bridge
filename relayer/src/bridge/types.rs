@@ -198,6 +198,14 @@ pub enum ToEthStep {
         lock: Option<LtcFinal>,
         placeholder_signs: SignBudget,
     },
+    Recover {
+        placeholder: EthUtxoRef,
+        proven_at: u64,
+        variants: Vec<LtcSigned>,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
+    },
     Claim {
         placeholder: EthUtxoRef,
         proven_at: u64,

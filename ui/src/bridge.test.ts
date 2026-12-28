@@ -52,6 +52,18 @@ const steps = {
       },
     },
   },
+  recover: {
+    ToEth: {
+      Recover: {
+        proven_at: 0n,
+        variants: [],
+        placeholder: ethUtxo,
+        survivors: [],
+        sweeps: [],
+        sweep_inputs: [],
+      },
+    },
+  },
   claim: {
     ToEth: {
       Claim: { lock: ltcFinal, proven_at: 0n, nonce: [], placeholder: ethUtxo, proof: [] },

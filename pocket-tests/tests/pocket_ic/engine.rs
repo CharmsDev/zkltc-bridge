@@ -120,9 +120,30 @@ impl Litecoin {
             .collect()
     }
 
-    /// Drops `id` from the chain, as a one-block reorg would.
+    /// Drops `id` from the chain, as a one-block reorg would, and drops unconfirmed
+    /// transactions that spent an output the reorg removed.
     fn reorg(&mut self, id: Txid) {
         self.txs.remove(&id);
+        loop {
+            let gone: Vec<Txid> = self
+                .txs
+                .iter()
+                .filter(|(_, (tx, confirmed))| {
+                    confirmed.is_none()
+                        && tx
+                            .input
+                            .iter()
+                            .any(|input| !self.txs.contains_key(&input.previous_output.txid))
+                })
+                .map(|(txid, _)| *txid)
+                .collect();
+            if gone.is_empty() {
+                break;
+            }
+            for txid in gone {
+                self.txs.remove(&txid);
+            }
+        }
     }
 }
 
@@ -1012,4 +1033,85 @@ fn the_relayer_drops_a_reorged_deposit_and_abandons_its_order() {
             Some(Step::ToEth(ToEthStep::Abandoned { nonce: Some(0), .. }))
         ));
     }
+}
+
+fn drive_until_signed_lock(sim: &Sim, id: OrderId) {
+    for _ in 0..10 {
+        let report = sim.tick();
+        assert!(!report.failed(), "{report:?}");
+        sim.world.mine_eth();
+        if let Some(Step::ToEth(ToEthStep::Lock { variants, .. })) = sim.step(id)
+            && variants.iter().any(|variant| variant.raw.is_some())
+        {
+            break;
+        }
+        sim.world.mine_ltc(1);
+    }
+    for _ in 0..10 {
+        if let Some(Step::ToEth(ToEthStep::Lock {
+            proven_at: Some(_), ..
+        })) = sim.step(id)
+        {
+            return;
+        }
+        let report = sim.tick();
+        assert!(!report.failed(), "{report:?}");
+        sim.world.mine_eth();
+    }
+    panic!("order {id} is at {:?}", sim.step(id));
+}
+
+#[test]
+fn the_relayer_recovers_surviving_deposits_of_a_signed_lock_after_a_reorg() {
+    let sim = Sim::start();
+    let deposit = sim.register(DestinationArg::Ethereum(relay::user().to_string()));
+    let DepositAddress::Litecoin(script) = &deposit else {
+        panic!("an Ethereum route takes Litecoin deposits");
+    };
+    let script = ScriptBuf::from_bytes(script.clone());
+    let missing = sim.world.pay_ltc(0xd1, &script, &[80_000]);
+    let survivor = sim.world.pay_ltc(0xd2, &script, &[80_000]);
+    sim.world.mine_ltc(1);
+    drive_until_signed_lock(&sim, 0);
+    sim.world
+        .litecoin
+        .borrow_mut()
+        .reorg(missing.compute_txid());
+    let recovering = sim.tick();
+    assert!(!recovering.failed(), "{recovering:?}");
+    assert!(
+        matches!(sim.step(0), Some(Step::ToEth(ToEthStep::Recover { .. }))),
+        "{:?}",
+        sim.step(0)
+    );
+    sim.world.mine_ltc(FINAL_DEPTH + 1);
+    let recovered = sim.tick();
+    assert!(!recovered.failed(), "{recovered:?}");
+    assert!(
+        matches!(
+            sim.step(0),
+            Some(Step::ToEth(ToEthStep::Abandoned { nonce: None }))
+        ),
+        "{:?} {recovered:?}",
+        sim.step(0)
+    );
+    let held: Vec<zkltc_bridge::api::HeldDeposit> = sim.world.bridge.borrow().query(
+        "held",
+        (
+            sim.world.bridge.borrow().order(0).order.route,
+            None::<zkltc_bridge::api::HeldDeposit>,
+            100u64,
+        ),
+    );
+    assert_eq!(held.len(), 1, "{held:?}");
+    let sweep = match held[0].id {
+        DepositId::Ltc(outpoint) => txid(&outpoint.txid),
+        DepositId::Eth(_) => panic!("a Litecoin recovery output"),
+    };
+    let litecoin = sim.world.litecoin.borrow();
+    let sweep_tx = &litecoin.txs[&sweep].0;
+    assert!(sweep_tx.input.iter().any(|input| {
+        input.previous_output.txid == survivor.compute_txid() && input.previous_output.vout == 0
+    }));
+    assert!(!litecoin.txs.contains_key(&missing.compute_txid()));
 }

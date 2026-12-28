@@ -66,6 +66,7 @@ const pageGlobals = [
   "history",
   "FormData",
   "HTMLElement",
+  "HTMLAnchorElement",
   "HTMLButtonElement",
   "HTMLDivElement",
   "HTMLFormElement",
@@ -136,6 +137,17 @@ async function submit(window: Window): Promise<void> {
   byId(window, "open").click();
   await settle();
 }
+
+test("the brand home link points at / from a linked route", async () => {
+  const page = await load(LINK);
+  const home = page.document.querySelector("a.brand-home");
+  assert.ok(home instanceof page.HTMLAnchorElement);
+  assert.equal(home.getAttribute("href"), "/");
+  assert.equal(new URL(home.href, page.location.href).pathname, "/");
+  assert.equal(new URL(home.href, page.location.href).search, "");
+  assert.ok(home.querySelector(".litvm-logo"));
+  assert.equal(home.querySelector("h1")?.textContent, "zkLTC Bridge");
+});
 
 test("a linked route hides the deposit address until the person confirms it", async () => {
   const page = await load(LINK);

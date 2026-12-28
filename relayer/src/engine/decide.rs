@@ -92,6 +92,8 @@ pub enum Wait {
     SignBudget(BudgetWait),
     /// Every gas wallet nonce is in flight.
     Nonce,
+    /// A recovery sweep is signed; the recovery loop watches it.
+    Recovery,
 }
 
 #[cfg(test)]
@@ -139,6 +141,15 @@ pub fn plans(order: &Order, facts: &Facts) -> Vec<Plan> {
                     vec![Plan::Wait(Wait::Delivered)]
                 } else {
                     live
+                }
+            }
+            ToEthStep::Recover {
+                variants, sweeps, ..
+            } => {
+                if sweeps.iter().any(|sweep| sweep.raw.is_some()) {
+                    vec![Plan::Wait(Wait::Recovery)]
+                } else {
+                    vec![ltc_step(order, variants, facts)]
                 }
             }
             ToEthStep::Claim {
@@ -351,6 +362,7 @@ impl fmt::Display for Wait {
                 write!(f, "the next variant can be signed from {at}")
             }
             Self::Nonce => f.write_str("every gas wallet nonce is in flight"),
+            Self::Recovery => f.write_str("a recovery sweep is signed"),
         }
     }
 }
