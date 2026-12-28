@@ -1114,7 +1114,12 @@ impl<'a, P: Ports> Run<'a, P> {
             .min(latest);
         let mut to = start;
         let mut walked = false;
-        for _ in 0..SCAN_WINDOWS {
+        // Keep one request for the cursor write, so a spent budget still saves progress.
+        let windows = SCAN_WINDOWS.min(u64::from(self.ports.records().spare().saturating_sub(1)));
+        if windows == 0 {
+            return Ok(None);
+        }
+        for _ in 0..windows {
             match self.ports.ethereum().record_window(*tx_id, to).await {
                 Ok(Some(record)) => return Ok(Some(record)),
                 Ok(None) => {}

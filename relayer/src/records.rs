@@ -31,6 +31,9 @@ pub trait Records {
         nonce: u64,
         hashes: &[[u8; 32]],
     ) -> impl Future<Output = anyhow::Result<()>>;
+
+    /// Subrequests still available for Ethereum reads and the cursor write that follows them.
+    fn spare(&self) -> u32;
 }
 
 /// [`Records`] in a Workers KV namespace, with every operation counted against `budget`.
@@ -145,5 +148,9 @@ impl<H> Records for KvRecords<'_, H> {
             .await
             .map_err(|err| anyhow!("{err}"))
             .context("storing cached gas-wallet hashes")
+    }
+
+    fn spare(&self) -> u32 {
+        self.budget.remaining()
     }
 }

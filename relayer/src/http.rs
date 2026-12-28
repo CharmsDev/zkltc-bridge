@@ -195,6 +195,11 @@ impl<H> Budget<H> {
         self.used.get()
     }
 
+    /// Subrequests still available, Workers KV operations included.
+    pub fn remaining(&self) -> u32 {
+        self.limit.saturating_sub(self.used.get())
+    }
+
     /// Counts one subrequest, such as a Workers KV operation, or refuses it once the budget is
     /// spent.
     pub fn charge(&self) -> Result<(), HttpError> {
@@ -322,6 +327,7 @@ mod tests {
         assert!(send().is_err());
         assert_eq!(node.sent.get(), 2);
         assert_eq!(budget.used(), 2);
+        assert_eq!(budget.remaining(), 0);
     }
 
     struct Client<H>(H);

@@ -1507,6 +1507,10 @@ impl Records for Fake {
             .insert(order, (nonce, hashes.to_vec()));
         Ok(())
     }
+
+    fn spare(&self) -> u32 {
+        u32::MAX
+    }
 }
 
 impl Unsigned for Fake {

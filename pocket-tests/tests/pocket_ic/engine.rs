@@ -721,6 +721,10 @@ impl Records for Kv {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+
+    fn spare(&self) -> u32 {
+        u32::MAX
+    }
 }
 
 /// Every port over one simulated world.
