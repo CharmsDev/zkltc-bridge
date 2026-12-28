@@ -48,6 +48,8 @@ use super::{
 
 /// Canister listings return at most this many entries per call.
 const PAGE: u64 = 100;
+/// Litecoin credits one tick checks for a reorg. Later ticks continue the window.
+const REORG_CHECKS: usize = 16;
 
 /// The Worker ran out of subrequests; the tick stops.
 pub(super) struct Halt;
@@ -462,8 +464,9 @@ impl<'a, P: Ports> Run<'a, P> {
         self.credit_txs(candidates, &BTreeMap::new()).await
     }
 
-    /// Drops credits whose Litecoin transaction is no longer confirmed, unless a lock of that
-    /// order is confirmed or in the mempool.
+    /// Drops credits whose Litecoin transaction is no longer confirmed, unless the order already
+    /// signed a lock. Treasury credits are already final, so this scan covers deposits only, and
+    /// each tick checks a bounded window.
     async fn drop_reorged_ltc(&mut self, view: &mut View, held: &mut Held) -> Result<(), Halt> {
         let mut txids = BTreeSet::new();
         for route in &view.routes {
@@ -494,8 +497,9 @@ impl<'a, P: Ports> Run<'a, P> {
                 }
             }
         }
+        let txids: Vec<_> = txids.into_iter().collect();
         let mut dropped_any = false;
-        for txid in txids {
+        for &txid in window(&txids, REORG_CHECKS, self.now / 60) {
             let status = match self.ports.litecoin().tx_status(&txid).await {
                 Ok(status) => status,
                 Err(err) => {
