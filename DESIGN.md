@@ -339,6 +339,14 @@ The relayer also keeps the unsigned bytes of each Litecoin variant it builds in 
 
 The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/static-site` recipe deploys it to a `dfinity/certified-assets` canister, so the HTTP gateway serves certified responses. The UI calls the `bridge` canister, and sends the relayer each destination it opens a route to. It needs no wallet connection.
 
+The live UI is also at `https://ltc-eth.charms.dev`, a custom domain on canister `qb27r-riaaa-aaaao-qqq6a-cai`. Cloudflare holds three DNS-only records for that hostname:
+
+- CNAME `ltc-eth` to `ltc-eth.charms.dev.icp1.io`
+- TXT `_canister-id.ltc-eth` to `qb27r-riaaa-aaaao-qqq6a-cai`
+- CNAME `_acme-challenge.ltc-eth` to `_acme-challenge.ltc-eth.charms.dev.icp2.io`
+
+The canister serves `/.well-known/ic-domains` as uploaded. The source file is `ui/public/.well-known/ic-domains` and contains the single line `ltc-eth.charms.dev`. Vite copies `ui/public/` into `ui/dist`. A UI sync from a clean checkout keeps the custom domain only if that file stays in the build. No `.ic-assets.json5` is required. The relayer needs no CORS change for this origin. It returns `Access-Control-Allow-Origin: *`.
+
 ## Open questions
 
 These are real protocol or security gaps. Each has the default this design uses until someone decides otherwise.

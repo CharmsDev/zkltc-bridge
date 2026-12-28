@@ -11,7 +11,7 @@ The user pays one fee out of the bridged amount. Let `c` be the order's `total_c
 | Piece | Value |
 | --- | --- |
 | Bridge canister | `qg3zf-4qaaa-aaaao-qqq6q-cai` |
-| UI canister | `qb27r-riaaa-aaaao-qqq6a-cai` ([https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io)) |
+| UI canister | `qb27r-riaaa-aaaao-qqq6a-cai` ([https://ltc-eth.charms.dev](https://ltc-eth.charms.dev), [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io)) |
 | zkLTC wasm | [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm). SHA-256 `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, equal to the zkLTC vk. |
 | Relayer Worker | `zkltc-bridge-relayer` at [https://bridge-relayer.charms.dev](https://bridge-relayer.charms.dev). Cron every minute. |
 | Relayer cycles wallet | `k26bi-uqaaa-aaaak-qzqoq-cai`. Pays `charms_blobs` when the relayer publishes a spell. |
@@ -81,6 +81,8 @@ Set `VITE_RELAYER_ORIGIN` to the relayer origin before `npm run build --prefix u
 Do not deploy or upgrade from a docs change. These are the live steps.
 
 Canisters use icp-cli, never `dfx`. The `ic` environment in `icp.yaml` holds the mainnet init args.
+
+The UI is also served at [https://ltc-eth.charms.dev](https://ltc-eth.charms.dev). Keep `ui/public/.well-known/ic-domains` in the build. Vite copies `ui/public/` into `ui/dist`, and the canister serves that file as uploaded. A clean-checkout `icp sync ui` without the file drops the custom domain. No `.ic-assets.json5` is needed.
 
 Build the UI with the relayer origin set, then sync the already built assets:
 
