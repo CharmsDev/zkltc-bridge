@@ -235,8 +235,15 @@ pub enum ToEthStep {
     /// lock variant or a sweep is certified final.
     Recover {
         placeholder: EthUtxoRef,
-        proven_at: u64,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        /// The finalized block that proved the placeholder, once it exists.
+        proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
+        /// The certified lock, held until the placeholder is proved.
+        lock: Option<LtcFinal>,
+        /// Placeholder replacements use this budget while the placeholder is unproven.
+        placeholder_signs: SignBudget,
         survivors: Vec<LtcOutPoint>,
         sweeps: Vec<LtcSigned>,
         /// The surviving deposits each sweep spends, in the same order as `sweeps`.
@@ -388,8 +395,12 @@ impl From<OrderV1> for Order {
             }) => (
                 Step::ToEth(ToEthStep::Recover {
                     placeholder,
-                    proven_at,
+                    salt: [0; 32],
+                    nonce: None,
+                    proven_at: Some(proven_at),
                     variants,
+                    lock: None,
+                    placeholder_signs: SignBudget::default(),
                     survivors,
                     sweeps,
                     sweep_inputs,
@@ -913,8 +924,12 @@ pub(crate) mod samples {
                 "recover",
                 to_eth(ToEthStep::Recover {
                     placeholder: placeholder(),
-                    proven_at: 21_000_000,
+                    salt: [0x42; 32],
+                    nonce: None,
+                    proven_at: Some(21_000_000),
                     variants: vec![ltc_signed()],
+                    lock: None,
+                    placeholder_signs: SignBudget::default(),
                     survivors: vec![LtcOutPoint {
                         txid: [0x12; 32],
                         vout: 0,

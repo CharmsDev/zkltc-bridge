@@ -336,8 +336,12 @@ type ToEthStep = variant {
   // lock variant or a sweep is certified final.
   Recover : record {
     survivors : vec LtcOutPoint;
-    proven_at : nat64;
+    placeholder_signs : SignBudget;
+    lock : opt LtcFinal;
+    salt : blob;
+    proven_at : opt nat64;
     variants : vec LtcSigned;
+    nonce : opt nat64;
     placeholder : EthUtxoRef;
     sweeps : vec LtcSigned;
     sweep_inputs : vec vec LtcOutPoint;

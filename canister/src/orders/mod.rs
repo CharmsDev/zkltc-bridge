@@ -281,22 +281,27 @@ fn placeholder_cost(order: &Order, placeholder_gas: u64) -> u64 {
     )
 }
 
-/// Whether the placeholder still needs a transaction that no live nonce has paid for.
-fn placeholder_unpaid(order: &Order) -> bool {
+/// Whether the placeholder is still unproven, so a later attempt may still need gas.
+pub fn placeholder_unproven(order: &Order) -> bool {
     matches!(
         &order.step,
-        Step::ToEth(ToEthStep::Lock {
-            nonce: None,
-            proven_at: None,
-            ..
-        })
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                ..
+            } | ToEthStep::Recover {
+                proven_at: None,
+                ..
+            }
+        )
     )
 }
 
 /// Gas a lock still has to leave for the placeholder and the claim. An unproven placeholder
-/// with no nonce still needs its own gas, even when an earlier attempt already charged.
+/// still needs a retry after a live nonce cancels or reverts, even when that attempt already
+/// charged.
 pub fn lock_eth_reserve(order: &Order, placeholder_gas: u64, claim_gas: u64) -> u64 {
-    let placeholder = if placeholder_unpaid(order) {
+    let placeholder = if placeholder_unproven(order) {
         placeholder_cost(order, placeholder_gas)
     } else {
         0

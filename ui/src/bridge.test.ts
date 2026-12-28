@@ -55,9 +55,13 @@ const steps = {
   recover: {
     ToEth: {
       Recover: {
-        proven_at: 0n,
-        variants: [],
         placeholder: ethUtxo,
+        salt: bytes(32),
+        nonce: [],
+        proven_at: [],
+        variants: [],
+        lock: [],
+        placeholder_signs: { last_signed_at: 0n, variants: 0 },
         survivors: [],
         sweeps: [],
         sweep_inputs: [],

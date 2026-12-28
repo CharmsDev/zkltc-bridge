@@ -745,6 +745,41 @@ fn lock_leaves_gas_for_a_placeholder_retry() {
 }
 
 #[test]
+fn lock_leaves_retry_gas_while_the_placeholder_nonce_is_live() {
+    let mut b = Bridge::new();
+    let (_, _, id) = order_to_eth(&b, 0xd1, &[60_000_000, 45_000_000]);
+    sign(&b, id).unwrap();
+    b.prove_implementation();
+    let high = FeeInputs {
+        ltc_feerate_kvb: 2_000_000,
+        ..fee_inputs()
+    };
+    b.post(0, high);
+    let order = b.order(id);
+    let claim_cost = fees::eth_cost_litoshis(
+        bounds().gas.claim,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let retry = fees::eth_cost_litoshis(
+        bounds().gas.placeholder,
+        order.inputs.eth_max_fee_per_gas,
+        order.inputs.litoshis_per_eth,
+    );
+    let most = order.fee - order.authorized.eth_litoshis - claim_cost - retry - BEAM_DUST;
+    let rules = lock_rules(&b, id, high.ltc_feerate_kvb);
+
+    let (over, spell) = ltc_fx::lock_tx(&rules, most + retry);
+    assert!(matches!(
+        sign_lock(&b, id, &over, &spell),
+        Err(Error::Rejected(_))
+    ));
+    let (exact, spell) = ltc_fx::lock_tx(&rules, most);
+    sign_lock(&b, id, &exact, &spell).unwrap();
+    assert_eq!(b.order(id).authorized.ltc_miner, most);
+}
+
+#[test]
 fn lock_pays_the_treasury_all_but_a_capped_miner_fee() {
     let mut b = Bridge::new();
     let (_, id) = order_at_lock(&mut b, &[60_000_000, 45_000_000]);
@@ -2111,6 +2146,37 @@ fn prove_recovery(b: &Bridge, id: OrderId, sweep: &Transaction) -> Result<Order,
         id,
         finality_proof(sweep),
     ))
+}
+
+#[test]
+fn a_signed_lock_recovers_before_the_placeholder_is_proved() {
+    let mut b = Bridge::new();
+    let route = route_to_user(&b);
+    let first = payment(0xd1, &deposit_script(&route), &[80_000]);
+    let second = payment(0xd2, &deposit_script(&route), &[80_000]);
+    b.credit_ltc(&first).unwrap();
+    b.credit_ltc(&second).unwrap();
+    let opened = block_on(engine::open_order(&b.host, route.dest.route_id())).unwrap();
+    let id = state::orders(0, 10)
+        .into_iter()
+        .find(|(_, order)| order.route == route.dest.route_id())
+        .map(|(id, _)| id)
+        .or_else(|| opened.first().copied())
+        .expect("the deposits open an order");
+    sign(&b, id).unwrap();
+    b.prove_implementation();
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    let survivors = survivors_without(&b.order(id), &first);
+    sign_recovery(&b, id, survivors);
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Recover {
+            proven_at: None,
+            nonce: Some(0),
+            ..
+        })
+    ));
 }
 
 #[test]

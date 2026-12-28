@@ -1148,6 +1148,11 @@ impl World {
                     proven_at: None,
                     ..
                 }
+                | ToEthStep::Recover {
+                    nonce,
+                    proven_at: None,
+                    ..
+                }
                 | ToEthStep::Claim { nonce, .. },
             )
             | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => *nonce,
@@ -1191,11 +1196,18 @@ impl World {
                         self.violation("sign_eth of a claim without a proof".to_string())
                     })?
                 }
-                Step::ToEth(ToEthStep::Lock {
-                    nonce,
-                    proven_at: None,
-                    ..
-                })
+                Step::ToEth(
+                    ToEthStep::Lock {
+                        nonce,
+                        proven_at: None,
+                        ..
+                    }
+                    | ToEthStep::Recover {
+                        nonce,
+                        proven_at: None,
+                        ..
+                    },
+                )
                 | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => {
                     *nonce = Some(self.next_nonce);
                     b"call".to_vec()
@@ -1216,17 +1228,13 @@ impl World {
             self.gas.get_mut(&nonce).expect("the new entry").call = call;
             let gas = self.fees.bounds.expect("fee bounds").gas;
             let gas_limit = match &order.step {
-                Step::ToEth(ToEthStep::Lock { .. }) => gas.placeholder,
+                Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => gas.placeholder,
                 Step::ToEth(ToEthStep::Claim { .. }) => gas.claim,
                 Step::ToLtc(ToLtcStep::BeamOut { .. }) => gas.beam_out_base.saturating_add(
                     gas.beam_out_per_input
                         .saturating_mul(order.deposits.len() as u64),
                 ),
-                Step::ToEth(
-                    ToEthStep::Recover { .. }
-                    | ToEthStep::Delivered { .. }
-                    | ToEthStep::Abandoned { .. },
-                )
+                Step::ToEth(ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. })
                 | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => 0,
             };
             let cost = gas::authorized(
@@ -1364,6 +1372,60 @@ impl World {
                         variants,
                         lock,
                         placeholder_signs,
+                    })
+                } else {
+                    return Err(BridgeError::Waiting("no effect yet".to_string()));
+                }
+            }
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce: Some(nonce),
+                proven_at: None,
+                variants,
+                lock,
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            }) => {
+                if self.proves(proofs, &slots::head_slots(&placeholder))
+                    && self.eth_landed.contains(&placeholder.tx_id)
+                {
+                    if let Some(done) = lock {
+                        Step::ToEth(ToEthStep::Claim {
+                            placeholder,
+                            proven_at: proofs.block_number,
+                            lock: done,
+                            proof: None,
+                            nonce: None,
+                        })
+                    } else {
+                        Step::ToEth(ToEthStep::Recover {
+                            placeholder,
+                            salt,
+                            nonce: None,
+                            proven_at: Some(proofs.block_number),
+                            variants,
+                            lock: None,
+                            placeholder_signs,
+                            survivors,
+                            sweeps,
+                            sweep_inputs,
+                        })
+                    }
+                } else if clears(self, nonce) {
+                    Step::ToEth(ToEthStep::Recover {
+                        placeholder,
+                        salt,
+                        nonce: None,
+                        proven_at: None,
+                        variants,
+                        lock,
+                        placeholder_signs,
+                        survivors,
+                        sweeps,
+                        sweep_inputs,
                     })
                 } else {
                     return Err(BridgeError::Waiting("no effect yet".to_string()));
@@ -1520,11 +1582,15 @@ impl World {
                 let bounds = self.fees.bounds.expect("fee bounds");
                 let unpaid = matches!(
                     &order.step,
-                    Step::ToEth(ToEthStep::Lock {
-                        nonce: None,
-                        proven_at: None,
-                        ..
-                    })
+                    Step::ToEth(
+                        ToEthStep::Lock {
+                            proven_at: None,
+                            ..
+                        } | ToEthStep::Recover {
+                            proven_at: None,
+                            ..
+                        }
+                    )
                 );
                 let claim = rules::eth_cost_litoshis(
                     bounds.gas.claim,
@@ -1641,8 +1707,9 @@ impl World {
             ),
             Step::ToEth(ToEthStep::Recover {
                 placeholder,
-                proven_at,
+                proven_at: Some(proven_at),
                 variants,
+                lock: None,
                 ..
             }) if is_variant(&variants) => (
                 Step::ToEth(ToEthStep::Claim {
@@ -1651,6 +1718,32 @@ impl World {
                     lock,
                     proof: None,
                     nonce: None,
+                }),
+                2,
+            ),
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                lock: None,
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
+            }) if is_variant(&variants) => (
+                Step::ToEth(ToEthStep::Recover {
+                    placeholder,
+                    salt,
+                    nonce,
+                    proven_at: None,
+                    variants,
+                    lock: Some(lock),
+                    placeholder_signs,
+                    survivors,
+                    sweeps,
+                    sweep_inputs,
                 }),
                 2,
             ),
@@ -1790,21 +1883,58 @@ impl World {
             scroll_inputs: Vec::new(),
             signed_at: self.now,
         };
-        let (placeholder, proven_at, variants, mut sweeps, mut sweep_inputs) = match order.step {
+        let (
+            placeholder,
+            salt,
+            nonce,
+            proven_at,
+            variants,
+            lock,
+            placeholder_signs,
+            mut sweeps,
+            mut sweep_inputs,
+        ) = match order.step {
             Step::ToEth(ToEthStep::Lock {
                 placeholder,
-                proven_at: Some(proven_at),
-                variants,
-                ..
-            }) => (placeholder, proven_at, variants, Vec::new(), Vec::new()),
-            Step::ToEth(ToEthStep::Recover {
-                placeholder,
+                salt,
+                nonce,
                 proven_at,
                 variants,
+                lock: None,
+                placeholder_signs,
+            }) => (
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                None,
+                placeholder_signs,
+                Vec::new(),
+                Vec::new(),
+            ),
+            Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                lock,
+                placeholder_signs,
                 sweeps,
                 sweep_inputs,
                 ..
-            }) => (placeholder, proven_at, variants, sweeps, sweep_inputs),
+            }) => (
+                placeholder,
+                salt,
+                nonce,
+                proven_at,
+                variants,
+                lock,
+                placeholder_signs,
+                sweeps,
+                sweep_inputs,
+            ),
             _ => unreachable!("checked above"),
         };
         sweeps.push(sweep);
@@ -1813,8 +1943,12 @@ impl World {
             id,
             Step::ToEth(ToEthStep::Recover {
                 placeholder,
+                salt,
+                nonce,
                 proven_at,
                 variants,
+                lock,
+                placeholder_signs,
                 survivors,
                 sweeps,
                 sweep_inputs,
@@ -1831,7 +1965,11 @@ impl World {
         let order = self.order(id)?;
         let txid = txid_of(&proof.tx);
         let Step::ToEth(ToEthStep::Recover {
-            sweeps, survivors, ..
+            sweeps,
+            survivors,
+            nonce,
+            proven_at,
+            ..
         }) = order.step
         else {
             return Err(BridgeError::WrongStep("not recovering".to_string()));
@@ -1858,7 +1996,13 @@ impl World {
             amount: value,
         });
         let _ = survivors;
-        self.set_step(id, Step::ToEth(ToEthStep::Abandoned { nonce: None }));
+        let abandoned_nonce = if proven_at.is_none() { nonce } else { None };
+        self.set_step(
+            id,
+            Step::ToEth(ToEthStep::Abandoned {
+                nonce: abandoned_nonce,
+            }),
+        );
         self.order(id)
     }
 }

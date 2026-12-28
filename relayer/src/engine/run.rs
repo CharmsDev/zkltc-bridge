@@ -1082,12 +1082,26 @@ impl<'a, P: Ports> Run<'a, P> {
                 claim_failed,
             };
             let mut order = snapshot.clone();
+            let mut placeholder_ready = placeholder_broadcast_ready(&order.order.step, confirmed);
             for plan in decide::plans(&order.order, &facts) {
                 if plan == Plan::Wait(Wait::Delivered) {
                     continue;
                 }
+                if is_lock_plan(&plan) && !placeholder_ready {
+                    match self.placeholder_on_chain(&order).await {
+                        Ok(true) => placeholder_ready = true,
+                        Ok(false) => continue,
+                        Err(err) => {
+                            self.record(Action::Order { id: *id, plan }, Err(err))?;
+                            continue;
+                        }
+                    }
+                }
                 let signed_eth = plan == Plan::SignEth;
                 let result = self.execute(*id, &order, &plan, view, drive).await;
+                if signed_eth && result.is_ok() {
+                    placeholder_ready = true;
+                }
                 self.record(Action::Order { id: *id, plan }, result)?;
                 if signed_eth {
                     match self.ports.bridge().order(*id).await {
@@ -1296,6 +1310,32 @@ impl<'a, P: Ports> Run<'a, P> {
             ))
         })?;
         Ok(format!("signed nonce {}; {sent}", signed.nonce))
+    }
+
+    /// Rebroadcasts the signed placeholder. `true` once Ethereum accepts it or already has it.
+    async fn placeholder_on_chain(&self, order: &OrderView) -> Result<bool, Stop> {
+        let Some(nonce) = step_nonce(&order.order.step) else {
+            return Ok(false);
+        };
+        let entries = self.ports.bridge().gas_ledger(nonce, 1).await?;
+        let Some(raw) = entries
+            .into_iter()
+            .find(|entry| entry.nonce == nonce)
+            .and_then(|entry| {
+                entry
+                    .tx
+                    .variants
+                    .last()
+                    .and_then(|variant| variant.raw.clone())
+            })
+        else {
+            return Ok(false);
+        };
+        match self.broadcast_eth(&raw).await {
+            Ok(_) => Ok(true),
+            Err(stop) if stop.exhausts_budget() => Err(stop),
+            Err(_) => Ok(false),
+        }
     }
 
     async fn broadcast_eth(&self, raw: &[u8]) -> Result<String, Stop> {
@@ -1897,11 +1937,18 @@ impl<'a, P: Ports> Run<'a, P> {
                 holder.is_some_and(|holder| step_nonce(&holder.order.step) == Some(entry.nonce));
             let signs = holder.map_or(Err(BudgetWait::Exhausted), |holder| {
                 let budget = match &holder.order.step {
-                    Step::ToEth(ToEthStep::Lock {
-                        proven_at: None,
-                        placeholder_signs,
-                        ..
-                    }) => placeholder_signs,
+                    Step::ToEth(
+                        ToEthStep::Lock {
+                            proven_at: None,
+                            placeholder_signs,
+                            ..
+                        }
+                        | ToEthStep::Recover {
+                            proven_at: None,
+                            placeholder_signs,
+                            ..
+                        },
+                    ) => placeholder_signs,
                     _ => &holder.order.signs,
                 };
                 rules::sign_due(budget, self.now)
@@ -2016,11 +2063,55 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
     }
 }
 
+/// Whether a lock plan may run: the placeholder is proved, its nonce confirmed, or this tick
+/// has not yet learned that the signed placeholder is missing from Ethereum.
+fn placeholder_broadcast_ready(step: &Step, confirmed: u64) -> bool {
+    match step {
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: Some(_), ..
+            }
+            | ToEthStep::Recover {
+                proven_at: Some(_), ..
+            },
+        ) => true,
+        Step::ToEth(
+            ToEthStep::Lock {
+                nonce: Some(nonce),
+                proven_at: None,
+                ..
+            }
+            | ToEthStep::Recover {
+                nonce: Some(nonce),
+                proven_at: None,
+                ..
+            },
+        ) => *nonce < confirmed,
+        Step::ToEth(ToEthStep::Lock { .. } | ToEthStep::Recover { .. }) => false,
+        _ => true,
+    }
+}
+
+fn is_lock_plan(plan: &Plan) -> bool {
+    matches!(
+        plan,
+        Plan::NewVariant
+            | Plan::FinishVariant { .. }
+            | Plan::Rebroadcast { .. }
+            | Plan::ProveFinal { .. }
+    )
+}
+
 /// The gas wallet nonce an Ethereum step holds.
 fn step_nonce(step: &Step) -> Option<u64> {
     match step {
         Step::ToEth(
             ToEthStep::Lock {
+                nonce,
+                proven_at: None,
+                ..
+            }
+            | ToEthStep::Recover {
                 nonce,
                 proven_at: None,
                 ..

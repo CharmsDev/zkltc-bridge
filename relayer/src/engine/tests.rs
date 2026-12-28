@@ -356,12 +356,34 @@ fn credits_an_ethereum_deposit_once_and_opens_its_order() {
 }
 
 #[test]
+fn an_unfunded_placeholder_does_not_lock() {
+    let (world, id) = to_eth_order(placeholder_step(None));
+    let fakes = Fakes::new(world);
+    fakes
+        .world
+        .borrow_mut()
+        .eth_refused
+        .insert(b"tx 0.0".to_vec());
+    let report = fakes.tick();
+    assert!(
+        calls(&fakes, "sign_lock").is_empty(),
+        "{:?}",
+        report.entries
+    );
+    assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
+
+    fakes.world.borrow_mut().eth_refused.clear();
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_lock"), [format!("sign_lock {id}")]);
+}
+
+#[test]
 fn lock_fee_uses_the_placeholder_charge_from_the_same_tick() {
     let (mut world, id) = to_eth_order(placeholder_step(None));
     {
         let order = &mut world.orders.get_mut(&id).unwrap().order;
         order.authorized.eth_litoshis = 0;
-        order.fee = 1_450_000;
+        order.fee = 1_950_000;
         order.net = order.gross - order.fee;
     }
     world.eth_fees.max_fee_per_gas *= 2;
@@ -791,7 +813,10 @@ fn signs_a_replacement_when_fees_rise() {
         Some(Plan::Wait(Wait::Mined { nonce: 0 }))
     );
     assert_eq!(calls(&fakes, "sign_eth"), [format!("sign_eth {id}")]);
-    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.1"]);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast tx 0.1"]
+    );
     assert!(calls(&fakes, "cancel_eth").is_empty());
 }
 
@@ -805,7 +830,10 @@ fn rebroadcasts_when_fees_hold() {
     let (fakes, _) = held_nonce(current, 100, signs);
     run(&fakes);
     assert!(calls(&fakes, "sign_eth").is_empty());
-    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast tx 0.0"]);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast tx 0.0"]
+    );
 }
 
 fn gas_outcome(report: &Report, nonce: u64) -> Option<Outcome> {
@@ -836,7 +864,11 @@ fn rebroadcasts_the_cancel_when_the_node_refuses_the_variant() {
     let report = run(&fakes);
     assert_eq!(
         calls(&fakes, "eth.broadcast"),
-        ["eth.broadcast cancel 0.0", "eth.broadcast tx 0.0"]
+        [
+            "eth.broadcast tx 0.0",
+            "eth.broadcast cancel 0.0",
+            "eth.broadcast tx 0.0"
+        ]
     );
     let outcome = gas_outcome(&report, 0);
     assert!(
@@ -871,7 +903,10 @@ fn cancels_a_stuck_nonce_once_the_holder_cannot_sign() {
     run(&fakes);
     assert!(calls(&fakes, "sign_eth").is_empty());
     assert_eq!(calls(&fakes, "cancel_eth"), ["cancel_eth 0"]);
-    assert_eq!(calls(&fakes, "eth.broadcast"), ["eth.broadcast cancel 0.0"]);
+    assert_eq!(
+        calls(&fakes, "eth.broadcast"),
+        ["eth.broadcast tx 0.0", "eth.broadcast cancel 0.0"]
+    );
 }
 
 #[test]

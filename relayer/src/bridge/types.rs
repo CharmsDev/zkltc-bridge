@@ -200,8 +200,12 @@ pub enum ToEthStep {
     },
     Recover {
         placeholder: EthUtxoRef,
-        proven_at: u64,
+        salt: [u8; 32],
+        nonce: Option<u64>,
+        proven_at: Option<u64>,
         variants: Vec<LtcSigned>,
+        lock: Option<LtcFinal>,
+        placeholder_signs: SignBudget,
         survivors: Vec<LtcOutPoint>,
         sweeps: Vec<LtcSigned>,
         sweep_inputs: Vec<Vec<LtcOutPoint>>,

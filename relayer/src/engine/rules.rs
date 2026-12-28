@@ -227,15 +227,19 @@ fn raises_rate(prev: &LtcSigned, miner_fee: u64, vsize: u64) -> bool {
         > u128::from(prev.miner_fee) * u128::from(vsize)
 }
 
-/// Whether the placeholder still needs a transaction that no live nonce has paid for.
-fn placeholder_unpaid(order: &Order) -> bool {
+/// Whether the placeholder is still unproven, so a later attempt may still need gas.
+fn placeholder_unproven(order: &Order) -> bool {
     matches!(
         &order.step,
-        Step::ToEth(ToEthStep::Lock {
-            nonce: None,
-            proven_at: None,
-            ..
-        })
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                ..
+            } | ToEthStep::Recover {
+                proven_at: None,
+                ..
+            }
+        )
     )
 }
 
@@ -255,7 +259,7 @@ pub fn lock_miner_fee(
         order.inputs.eth_max_fee_per_gas,
         order.inputs.litoshis_per_eth,
     );
-    let placeholder = if placeholder_unpaid(order) {
+    let placeholder = if placeholder_unproven(order) {
         eth_cost_litoshis(
             placeholder_gas,
             order.inputs.eth_max_fee_per_gas,
@@ -860,7 +864,7 @@ mod tests {
                 claim_gas,
                 placeholder_gas,
             ),
-            Some(800_000 - 100_000 - 340_000 - BEAM_DUST)
+            Some(800_000 - 100_000 - 340_000 - 200_000 - BEAM_DUST)
         );
     }
 

@@ -197,8 +197,12 @@ fn to_eth_steps() -> Vec<ToEthStep> {
         },
         ToEthStep::Recover {
             placeholder: utxo_ref(0x43),
-            proven_at: 21_000_000,
+            salt: [0x41; 32],
+            nonce: None,
+            proven_at: Some(21_000_000),
             variants: vec![ltc_signed()],
+            lock: None,
+            placeholder_signs: budget::SignBudget::default(),
             survivors: vec![outpoint(0xd1)],
             sweeps: vec![ltc_signed()],
             sweep_inputs: vec![vec![outpoint(0xd1)]],

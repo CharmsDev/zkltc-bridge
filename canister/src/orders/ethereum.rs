@@ -15,8 +15,8 @@ use crate::{
     gas::{self, CANCEL_GAS, EthFees},
     light::{self, EthProofs, ProvenState},
     model::{
-        DepositId, Destination, EthState, EthTxRef, EthVariant, ImplementationProof, LtcSigned,
-        Order, OrderId, Route, SpendSignature, Step, ToEthStep, ToLtcStep,
+        DepositId, Destination, EthState, EthTxRef, EthVariant, ImplementationProof, LtcOutPoint,
+        LtcSigned, Order, OrderId, Route, SpendSignature, Step, ToEthStep, ToLtcStep,
     },
     state,
 };
@@ -72,6 +72,11 @@ fn step_nonce(step: &mut Step) -> Option<&mut Option<u64>> {
             proven_at: None,
             ..
         })
+        | Step::ToEth(ToEthStep::Recover {
+            nonce,
+            proven_at: None,
+            ..
+        })
         | Step::ToEth(ToEthStep::Claim { nonce, .. })
         | Step::ToEth(ToEthStep::Abandoned { nonce })
         | Step::ToLtc(ToLtcStep::BeamOut { nonce, .. }) => Some(nonce),
@@ -81,11 +86,18 @@ fn step_nonce(step: &mut Step) -> Option<&mut Option<u64>> {
 
 fn placeholder_budget(order: &mut Order) -> Option<&mut SignBudget> {
     match &mut order.step {
-        Step::ToEth(ToEthStep::Lock {
-            proven_at: None,
-            placeholder_signs,
-            ..
-        }) => Some(placeholder_signs),
+        Step::ToEth(
+            ToEthStep::Lock {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            }
+            | ToEthStep::Recover {
+                proven_at: None,
+                placeholder_signs,
+                ..
+            },
+        ) => Some(placeholder_signs),
         _ => None,
     }
 }
@@ -158,12 +170,20 @@ fn order_call(
         .ok_or_else(|| Error::Waiting("fee bounds are unset".to_string()))?
         .gas;
     match &order.step {
-        Step::ToEth(ToEthStep::Lock {
-            salt,
-            nonce,
-            proven_at: None,
-            ..
-        }) => Ok(OrderCall {
+        Step::ToEth(
+            ToEthStep::Lock {
+                salt,
+                nonce,
+                proven_at: None,
+                ..
+            }
+            | ToEthStep::Recover {
+                salt,
+                nonce,
+                proven_at: None,
+                ..
+            },
+        ) => Ok(OrderCall {
             call: eth::transact_calldata(&eth::placeholder_spell(gas_wallet), *salt, &[], &[]),
             gas_limit: gas.placeholder,
             nonce: *nonce,
@@ -584,6 +604,16 @@ enum Outcome {
         placeholder_signs: SignBudget,
         proven_at: u64,
     },
+    ProveRecoverPlaceholder {
+        placeholder: EthUtxoRef,
+        salt: [u8; 32],
+        variants: Vec<LtcSigned>,
+        placeholder_signs: SignBudget,
+        proven_at: u64,
+        survivors: Vec<LtcOutPoint>,
+        sweeps: Vec<LtcSigned>,
+        sweep_inputs: Vec<Vec<LtcOutPoint>>,
+    },
     ClearNonce,
     Unchanged,
 }
@@ -638,7 +668,52 @@ fn eth_outcome(
         },
         Step::ToEth(ToEthStep::Lock {
             proven_at: Some(_), ..
+        })
+        | Step::ToEth(ToEthStep::Recover {
+            proven_at: Some(_), ..
         }) => Ok(Outcome::Unchanged),
+        Step::ToEth(ToEthStep::Recover {
+            placeholder,
+            salt,
+            nonce,
+            proven_at: None,
+            variants,
+            lock,
+            placeholder_signs,
+            survivors,
+            sweeps,
+            sweep_inputs,
+        }) => match proven_head(proven, proxy, &placeholder.tx_id)? {
+            Some(head)
+                if head.owner == gas_wallet
+                    && head.kind == Kind::Empty
+                    && head.tx_id == placeholder.tx_id
+                    && head.index == 0 =>
+            {
+                if let Some(done) = lock {
+                    Ok(Outcome::Advance(Step::ToEth(ToEthStep::Claim {
+                        placeholder: *placeholder,
+                        proven_at: block,
+                        lock: done.clone(),
+                        proof: None,
+                        nonce: None,
+                    })))
+                } else {
+                    Ok(Outcome::ProveRecoverPlaceholder {
+                        placeholder: *placeholder,
+                        salt: *salt,
+                        variants: variants.clone(),
+                        placeholder_signs: *placeholder_signs,
+                        proven_at: block,
+                        survivors: survivors.clone(),
+                        sweeps: sweeps.clone(),
+                        sweep_inputs: sweep_inputs.clone(),
+                    })
+                }
+            }
+            None if passed(nonce) => Ok(Outcome::ClearNonce),
+            _ => Ok(Outcome::Unchanged),
+        },
         Step::ToEth(ToEthStep::Claim {
             placeholder,
             proven_at,
@@ -720,6 +795,30 @@ pub async fn prove_eth(host: &impl Host, id: OrderId, proofs: EthProofs) -> Resu
                 variants,
                 lock: None,
                 placeholder_signs,
+            });
+            state::put_order(id, order.clone());
+        }
+        Outcome::ProveRecoverPlaceholder {
+            placeholder,
+            salt,
+            variants,
+            placeholder_signs,
+            proven_at,
+            survivors,
+            sweeps,
+            sweep_inputs,
+        } => {
+            order.step = Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce: None,
+                proven_at: Some(proven_at),
+                variants,
+                lock: None,
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
             });
             state::put_order(id, order.clone());
         }

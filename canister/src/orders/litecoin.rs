@@ -468,7 +468,8 @@ pub async fn prove_ltc_final(
         })
         | Step::ToEth(ToEthStep::Recover {
             placeholder,
-            proven_at,
+            proven_at: Some(proven_at),
+            lock: None,
             ..
         }) => {
             if let Step::ToEth(ToEthStep::Recover {
@@ -495,6 +496,33 @@ pub async fn prove_ltc_final(
                 lock: done,
                 proof: None,
                 nonce: None,
+            });
+            settle_deposits(&order, id);
+            credit_treasury_output(host, &tx, 2, &treasury);
+        }
+        Step::ToEth(ToEthStep::Recover {
+            placeholder,
+            salt,
+            nonce,
+            proven_at: None,
+            variants,
+            placeholder_signs,
+            survivors,
+            sweeps,
+            sweep_inputs,
+            lock: None,
+        }) => {
+            order.step = Step::ToEth(ToEthStep::Recover {
+                placeholder,
+                salt,
+                nonce,
+                proven_at: None,
+                variants,
+                lock: Some(done),
+                placeholder_signs,
+                survivors,
+                sweeps,
+                sweep_inputs,
             });
             settle_deposits(&order, id);
             credit_treasury_output(host, &tx, 2, &treasury);

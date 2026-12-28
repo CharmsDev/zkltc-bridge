@@ -144,12 +144,37 @@ pub fn plans(order: &Order, facts: &Facts) -> Vec<Plan> {
                 }
             }
             ToEthStep::Recover {
-                variants, sweeps, ..
+                placeholder,
+                nonce,
+                proven_at,
+                variants,
+                sweeps,
+                placeholder_signs,
+                ..
             } => {
+                let mut out = Vec::new();
+                if proven_at.is_none() {
+                    out.push(eth_step(
+                        *nonce,
+                        facts,
+                        placeholder_signs,
+                        Plan::SignEth,
+                        Plan::ProveEth { utxo: *placeholder },
+                    ));
+                }
                 if sweeps.iter().any(|sweep| sweep.raw.is_some()) {
+                    out.push(Plan::Wait(Wait::Recovery));
+                } else {
+                    out.push(ltc_step(order, variants, facts));
+                }
+                let live: Vec<Plan> = out
+                    .into_iter()
+                    .filter(|plan| *plan != Plan::Wait(Wait::Delivered))
+                    .collect();
+                if live.is_empty() {
                     vec![Plan::Wait(Wait::Recovery)]
                 } else {
-                    vec![ltc_step(order, variants, facts)]
+                    live
                 }
             }
             ToEthStep::Claim {

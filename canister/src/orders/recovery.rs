@@ -3,10 +3,9 @@ use std::collections::BTreeSet;
 use bitcoin::{OutPoint, ScriptBuf, consensus, hashes::Hash};
 
 use super::{
-    Error, Guard, Host, Lock, Wallet, audit, charge, claim_cost, credit_deposit, current_inputs,
-    deposit_path, gas_wallet_address, load_order, load_route, open_orders, rejected,
-    require_controller, require_relayer, sign_batches, step_advanced, waiting, wallet_key,
-    wrong_step,
+    Error, Guard, Host, Lock, Wallet, audit, charge, credit_deposit, current_inputs, deposit_path,
+    gas_wallet_address, load_order, load_route, open_orders, rejected, require_controller,
+    require_relayer, sign_batches, step_advanced, waiting, wallet_key, wrong_step,
 };
 use crate::{
     audit::AuditEvent,
@@ -36,8 +35,12 @@ fn lock_signed(order: &Order) -> bool {
 
 struct RecoverParts {
     placeholder: crate::eth::EthUtxoRef,
-    proven_at: u64,
+    salt: [u8; 32],
+    nonce: Option<u64>,
+    proven_at: Option<u64>,
     variants: Vec<LtcSigned>,
+    lock: Option<crate::model::LtcFinal>,
+    placeholder_signs: crate::budget::SignBudget,
     survivors: Vec<LtcOutPoint>,
     sweeps: Vec<LtcSigned>,
     sweep_inputs: Vec<Vec<LtcOutPoint>>,
@@ -47,38 +50,47 @@ fn recover_parts(order: &Order) -> Result<RecoverParts, Error> {
     match &order.step {
         Step::ToEth(ToEthStep::Recover {
             placeholder,
+            salt,
+            nonce,
             proven_at,
             variants,
+            lock,
+            placeholder_signs,
             survivors,
             sweeps,
             sweep_inputs,
         }) => Ok(RecoverParts {
             placeholder: *placeholder,
+            salt: *salt,
+            nonce: *nonce,
             proven_at: *proven_at,
             variants: variants.clone(),
+            lock: lock.clone(),
+            placeholder_signs: *placeholder_signs,
             survivors: survivors.clone(),
             sweeps: sweeps.clone(),
             sweep_inputs: sweep_inputs.clone(),
         }),
         Step::ToEth(ToEthStep::Lock {
             placeholder,
-            proven_at: Some(proven_at),
+            salt,
+            nonce,
+            proven_at,
             variants,
             lock: None,
-            ..
+            placeholder_signs,
         }) => Ok(RecoverParts {
             placeholder: *placeholder,
+            salt: *salt,
+            nonce: *nonce,
             proven_at: *proven_at,
             variants: variants.clone(),
+            lock: None,
+            placeholder_signs: *placeholder_signs,
             survivors: Vec::new(),
             sweeps: Vec::new(),
             sweep_inputs: Vec::new(),
         }),
-        Step::ToEth(ToEthStep::Lock {
-            proven_at: None, ..
-        }) => Err(Error::Waiting(
-            "the placeholder is not proved yet".to_string(),
-        )),
         _ => Err(wrong_step(order)),
     }
 }
@@ -135,14 +147,14 @@ fn same_inputs(recorded: &[LtcOutPoint], survivors: &[LtcOutPoint]) -> bool {
 /// The miner fee a recovery sweep may pay: the order fee less authorized Ethereum gas, the
 /// lock's dust, and the claim's reserved gas, so a lock that still confirms can still reach Claim.
 fn recovery_fee_remaining(order: &Order) -> u64 {
-    let claim_gas = state::fee_state()
-        .bounds
-        .map_or(0, |bounds| bounds.gas.claim);
+    let bounds = state::fee_state().bounds;
+    let claim_gas = bounds.map_or(0, |bounds| bounds.gas.claim);
+    let placeholder_gas = bounds.map_or(0, |bounds| bounds.gas.placeholder);
     order
         .fee
         .saturating_sub(order.authorized.eth_litoshis)
         .saturating_sub(order.authorized.dust)
-        .saturating_sub(claim_cost(order, claim_gas))
+        .saturating_sub(super::lock_eth_reserve(order, placeholder_gas, claim_gas))
 }
 
 fn raises_rate(prev: &LtcSigned, new: &LtcVariant) -> bool {
@@ -213,8 +225,12 @@ pub async fn sign_lock_recovery(
     let inputs = survivor_inputs(&order, &survivors)?;
     let RecoverParts {
         placeholder,
+        salt,
+        nonce,
         proven_at,
         variants,
+        lock,
+        placeholder_signs,
         survivors: recorded_survivors,
         sweeps,
         sweep_inputs,
@@ -327,8 +343,12 @@ pub async fn sign_lock_recovery(
         state::set_fee_state(fee_state);
         order.step = Step::ToEth(ToEthStep::Recover {
             placeholder,
+            salt,
+            nonce,
             proven_at,
             variants,
+            lock,
+            placeholder_signs,
             survivors: survivors.clone(),
             sweeps: next_sweeps,
             sweep_inputs: next_inputs,
@@ -487,7 +507,15 @@ pub async fn prove_lock_recovery(
         }
     }
     state::remove_recovery_conflict_from(id);
-    order.step = Step::ToEth(ToEthStep::Abandoned { nonce: None });
+    let nonce = match &order.step {
+        Step::ToEth(ToEthStep::Recover {
+            nonce,
+            proven_at: None,
+            ..
+        }) => *nonce,
+        _ => None,
+    };
+    order.step = Step::ToEth(ToEthStep::Abandoned { nonce });
     order.signs = Default::default();
     state::put_order(id, order.clone());
     step_advanced(host, id, &order);
