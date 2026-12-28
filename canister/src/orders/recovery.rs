@@ -213,9 +213,12 @@ pub async fn sign_lock_recovery(
     let now = host.now();
     let last_inputs = sweep_inputs.last().map(Vec::as_slice).unwrap_or(&[]);
     let named: BTreeSet<_> = survivors.iter().copied().collect();
-    if sweep_inputs
+    if sweeps
         .iter()
-        .any(|previous| previous.iter().all(|outpoint| !named.contains(outpoint)))
+        .zip(sweep_inputs.iter())
+        .any(|(sweep, previous)| {
+            lock_variant_signed(sweep) && previous.iter().all(|outpoint| !named.contains(outpoint))
+        })
     {
         return Err(Error::Rejected(
             "a replacement recovery sweep must spend an input of every earlier sweep".to_string(),

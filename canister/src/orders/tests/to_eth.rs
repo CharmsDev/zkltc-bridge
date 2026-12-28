@@ -2245,6 +2245,30 @@ fn recovery_refuses_a_sweep_that_shares_no_input_with_an_earlier_sweep() {
 }
 
 #[test]
+fn an_unsigned_recovery_sweep_does_not_block_a_later_survivor_set() {
+    let mut b = Bridge::new();
+    let (_, id, deposit) = order_at_lock_from_three_deposits(&mut b);
+    let (tx, spell) = ltc_fx::lock_tx(&lock_rules(&b, id, LOCK_FEERATE), 2_500);
+    sign_lock(&b, id, &tx, &spell).unwrap();
+    b.host.signatures_left.set(Some(0));
+    assert!(
+        block_on(engine::sign_lock_recovery(
+            &b.host,
+            id,
+            vec![outpoint(&deposit, 1)]
+        ))
+        .is_err()
+    );
+    b.host.signatures_left.set(None);
+    let Step::ToEth(ToEthStep::Recover { sweeps, .. }) = b.order(id).step else {
+        panic!("the failed recovery still records the sweep");
+    };
+    assert!(sweeps.iter().all(|sweep| sweep.raw.is_none()));
+    b.advance(crate::budget::MIN_INTERVAL_SECS);
+    sign_recovery(&b, id, vec![outpoint(&deposit, 2)]);
+}
+
+#[test]
 fn a_recovered_sweep_leaves_its_spent_deposit_settled() {
     let mut b = Bridge::new();
     let first = route_to_user(&b);
