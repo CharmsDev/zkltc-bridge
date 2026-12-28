@@ -1378,6 +1378,20 @@ impl<'a, P: Ports> Run<'a, P> {
         variants: &[LtcSigned],
         view: &View,
     ) -> Result<String, Stop> {
+        for deposit in &order.order.deposits {
+            let DepositId::Ltc(outpoint) = deposit else {
+                continue;
+            };
+            match self.ports.litecoin().tx_status(&outpoint.txid).await? {
+                TxStatus::Confirmed { .. } => {}
+                TxStatus::Mempool | TxStatus::Unknown => {
+                    return Err(Stop::Idle(format!(
+                        "deposit {} is no longer confirmed",
+                        display_hex(&outpoint.txid)
+                    )));
+                }
+            }
+        }
         let DepositAddress::Litecoin(deposit_script) =
             view.route(&order.order.route)?.route.deposit.clone()
         else {
