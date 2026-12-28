@@ -1287,3 +1287,62 @@ fn recovers_surviving_deposits_of_a_signed_lock_after_a_reorg() {
         [format!("prove_lock_recovery {id}")]
     );
 }
+
+#[test]
+fn a_confirmed_recovery_sweep_is_not_replaced() {
+    let mut world = World::new();
+    let missing = world.pay(1, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    let survivor = world.pay(2, &[(deposit_script(), DEPOSIT)], Seen::Confirmed(LTC_TIP));
+    let missing_out = LtcOutPoint {
+        txid: missing,
+        vout: 0,
+    };
+    let survivor_out = LtcOutPoint {
+        txid: survivor,
+        vout: 0,
+    };
+    let lock = world.spend(&[missing_out, survivor_out], Seen::Mempool);
+    let lock_raw = world.ltc[&lock].raw.clone();
+    let id = world.add_order(
+        TO_ETH,
+        &[
+            (DepositId::Ltc(missing_out), DEPOSIT),
+            (DepositId::Ltc(survivor_out), DEPOSIT),
+        ],
+        Step::ToEth(ToEthStep::Lock {
+            placeholder: EthUtxoRef {
+                tx_id: PLACEHOLDER,
+                index: 0,
+            },
+            proven_at: ETH_BLOCK,
+            variants: vec![LtcSigned {
+                txid: lock,
+                raw: Some(lock_raw),
+                inputs: vec![],
+                miner_fee: 1_000,
+                vsize_bound: 200,
+                scroll_inputs: vec![],
+                signed_at: NOW,
+            }],
+        }),
+    );
+    world.set_seen(&missing, Seen::Dropped);
+    world.set_seen(&lock, Seen::Dropped);
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let sweep = match step(&fakes, id) {
+        Step::ToEth(ToEthStep::Recover { sweeps, .. }) => sweeps[0].txid,
+        other => panic!("{other:?}"),
+    };
+    fakes
+        .world
+        .borrow_mut()
+        .set_seen(&sweep, Seen::Confirmed(LTC_TIP));
+    let before = calls(&fakes, "sign_lock_recovery").len();
+    run(&fakes);
+    assert_eq!(calls(&fakes, "sign_lock_recovery").len(), before);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Recover { .. })
+    ));
+}

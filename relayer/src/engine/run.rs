@@ -605,7 +605,12 @@ impl<'a, P: Ports> Run<'a, P> {
                     }
                 }
             }
-            if missing && !survivors.is_empty() {
+            let signed_sweep = matches!(
+                &order.order.step,
+                Step::ToEth(ToEthStep::Recover { sweeps, .. })
+                    if sweeps.iter().any(|sweep| sweep.raw.is_some())
+            );
+            if missing && !survivors.is_empty() && !signed_sweep {
                 match self
                     .ports
                     .bridge()
@@ -662,6 +667,8 @@ impl<'a, P: Ports> Run<'a, P> {
                 } else {
                     recorded
                 };
+                // A confirmed sweep already spent the inputs. Older unknown sweeps must not
+                // request another signature while that sweep waits for finality.
                 let mut confirmed = false;
                 let mut pending = None;
                 for sweep in &sweeps {
