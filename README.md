@@ -12,7 +12,7 @@ The user pays one fee out of the bridged amount. Let `c` be the order's `total_c
 | --- | --- |
 | Bridge canister | `qg3zf-4qaaa-aaaao-qqq6q-cai` |
 | UI canister | `qb27r-riaaa-aaaao-qqq6a-cai` ([https://ltc-eth.charms.dev](https://ltc-eth.charms.dev), [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io)) |
-| zkLTC wasm | [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm). SHA-256 `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, equal to the zkLTC vk. |
+| zkLTC wasm | [https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm](https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm). SHA-256 `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, equal to the zkLTC vk. Source file `ui/public/zkltc.wasm`. |
 | Litecoin PNG | [https://ltc-eth.charms.dev/litecoin.png](https://ltc-eth.charms.dev/litecoin.png). SHA-256 `346df2d7dde34e046dc1e7579cd48cc18bf9cb767e3e467f130e35c10358bd79`. Source file `ui/public/litecoin.png`. This file must not change. |
 | Relayer Worker | `zkltc-bridge-relayer` at [https://bridge-relayer.charms.dev](https://bridge-relayer.charms.dev). Cron every minute. |
 | Relayer cycles wallet | `k26bi-uqaaa-aaaak-qzqoq-cai`. Pays `charms_blobs` when the relayer publishes a spell. |
@@ -47,7 +47,7 @@ The bridge canister stores the identity as the write-once `zkltc_identity` pin. 
 | --- | --- |
 | `canister/` | `bridge` canister (Rust). Owns all bridge state and keys. |
 | `relayer/` | Stateless Cloudflare Worker (Rust, workers-rs). Moves data between Litecoin, Ethereum, and the canister. |
-| `ui/` | Static Vite and TypeScript site, served by the `ui` asset canister. `ui/public/litecoin.png` is the official Litecoin colour PNG. |
+| `ui/` | Static Vite and TypeScript site, served by the `ui` asset canister. `ui/public/litecoin.png` is the official Litecoin colour PNG. `ui/public/zkltc.wasm` is the zkLTC app the relayer fetches. |
 | `icp.yaml` | icp-cli project: both canisters and their install arguments per environment. |
 | `.github/workflows/ci.yml` | CI for the canister, relayer, UI, and a local icp-cli deploy. |
 
@@ -88,6 +88,17 @@ The UI is also served at [https://ltc-eth.charms.dev](https://ltc-eth.charms.dev
 The zkLTC ERC-20 metadata on Ethereum points at `https://ltc-eth.charms.dev/litecoin.png`, with imageHash `346df2d7dde34e046dc1e7579cd48cc18bf9cb767e3e467f130e35c10358bd79`. Keep `ui/public/litecoin.png` in the build, byte-identical to that hash. This file must not change. A later UI deploy that drops or replaces it breaks that metadata.
 
 `ui/public/zkltc-32.svg` is the 32×32 token logo served at `https://ltc-eth.charms.dev/zkltc-32.svg`. Keep that file byte-identical to the live bytes.
+
+The relayer fetches the zkLTC app from `https://qb27r-riaaa-aaaao-qqq6a-cai.icp0.io/zkltc.wasm`. Keep `ui/public/zkltc.wasm` in the build. Vite copies `ui/public/` into `ui/dist`. `npm run build --prefix ui` fails unless `ui/dist/zkltc.wasm` is present and its SHA-256 is `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`. A clean-checkout `icp sync ui` without that file deletes `/zkltc.wasm` from the UI canister, and the relayer cannot prove.
+
+Rebuild the wasm from [CharmsDev/zkltc](https://github.com/CharmsDev/zkltc) at `0695a990` with Rust 1.101.0 and the `wasm32-wasip1` target:
+
+```bash
+cargo build --locked --release --target wasm32-wasip1
+sha256sum target/wasm32-wasip1/release/zkltc.wasm
+```
+
+The rebuilt file must match the pinned hash. Copy it to `ui/public/zkltc.wasm`.
 
 Build the UI with the relayer origin set, then sync the already built assets:
 
