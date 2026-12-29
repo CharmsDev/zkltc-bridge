@@ -14,7 +14,8 @@
     "pretest": "npm run generate",
     "test": "node --test --experimental-test-module-mocks \"src/**/*.test.ts\"",
     "prebuild": "npm run generate",
-    "build": "vite build"
+    "build": "vite build",
+    "postbuild": "node check-zkltc-wasm.mjs"
   },
   "devDependencies": {
     "@icp-sdk/bindgen": "0.4.1",
