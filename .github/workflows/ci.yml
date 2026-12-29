@@ -99,6 +99,8 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - name: Check ui/dist/zkltc.wasm
+        run: node check-zkltc-wasm.mjs dist/zkltc.wasm
 
   icp:
     runs-on: ubuntu-latest
@@ -164,6 +166,11 @@ jobs:
 
       - name: Check the ui canister serves the page
         run: curl -sSf "http://$(icp canister status ui --id-only).localhost:8000/" | grep -F "zkLTC Bridge"
+
+      - name: Check the ui canister serves zkltc.wasm
+        run: |
+          curl -sSf "http://$(icp canister status ui --id-only).localhost:8000/zkltc.wasm" -o "$RUNNER_TEMP/zkltc.wasm"
+          node ui/check-zkltc-wasm.mjs "$RUNNER_TEMP/zkltc.wasm"
 
       - if: always()
         run: icp network stop
