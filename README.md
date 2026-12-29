@@ -47,7 +47,7 @@ The bridge canister stores the identity as the write-once `zkltc_identity` pin. 
 | --- | --- |
 | `canister/` | `bridge` canister (Rust). Owns all bridge state and keys. |
 | `relayer/` | Stateless Cloudflare Worker (Rust, workers-rs). Moves data between Litecoin, Ethereum, and the canister. |
-| `ui/` | Static Vite and TypeScript site, served by the `ui` asset canister. `ui/public/litecoin.png` is the official Litecoin colour PNG. `ui/public/zkltc.wasm` is the zkLTC app the relayer fetches. `ui/public/og.png` is the 1200×630 social preview. The favicon files are the official LitVM icon. |
+| `ui/` | Static Vite and TypeScript site, served by the `ui` asset canister. `ui/public/litecoin.png` is the official Litecoin colour PNG. `ui/public/zkltc.wasm` is the zkLTC app the relayer fetches. `ui/public/og.png` is the 1200×630 dark social preview. The favicon files are the official LitVM icon. |
 | `icp.yaml` | icp-cli project: both canisters and their install arguments per environment. |
 | `.github/workflows/ci.yml` | CI for the canister, relayer, UI, and a local icp-cli deploy. |
 
@@ -85,7 +85,7 @@ Canisters use icp-cli, never `dfx`. The `ic` environment in `icp.yaml` holds the
 
 The UI is also served at [https://ltc-eth.charms.dev](https://ltc-eth.charms.dev). Keep `ui/public/.well-known/ic-domains` in the build. Vite copies `ui/public/` into `ui/dist`, and the canister serves that file as uploaded. A clean-checkout `icp sync ui` without the file drops the custom domain. No `.ic-assets.json5` is needed.
 
-Keep `ui/public/og.png` in the build. The page sets `og:image` to `https://ltc-eth.charms.dev/og.png`. Keep the LitVM favicon files `favicon.ico`, `favicon-32.png`, `litvm-icon.svg`, `litvm-icon-light.svg`, and `apple-touch-icon.png` in `ui/public/` as well.
+Keep `ui/public/og.png` in the build. The page sets `og:image` to `https://ltc-eth.charms.dev/og.png`. That file is the dark 1200×630 card. Keep the LitVM favicon files `favicon.ico`, `favicon-32.png`, `litvm-icon.svg`, `litvm-icon-light.svg`, and `apple-touch-icon.png` in `ui/public/` as well.
 
 The zkLTC ERC-20 metadata on Ethereum points at `https://ltc-eth.charms.dev/litecoin.png`, with imageHash `346df2d7dde34e046dc1e7579cd48cc18bf9cb767e3e467f130e35c10358bd79`. Keep `ui/public/litecoin.png` in the build, byte-identical to that hash. This file must not change. A later UI deploy that drops or replaces it breaks that metadata.
 

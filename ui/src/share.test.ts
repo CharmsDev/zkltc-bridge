@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { inflateSync } from "node:zlib";
 
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 const description =
@@ -10,6 +11,22 @@ const image = "https://ltc-eth.charms.dev/og.png";
 function pngSize(bytes: Buffer): { width: number; height: number } {
   assert.equal(bytes.subarray(0, 8).toString("binary"), "\x89PNG\r\n\x1a\n");
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
+function pngFirstRgb(bytes: Buffer): [number, number, number] {
+  assert.equal(bytes[24], 8);
+  assert.equal(bytes[25], 2);
+  const idat: Buffer[] = [];
+  let offset = 8;
+  while (offset < bytes.length) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.subarray(offset + 4, offset + 8).toString("ascii");
+    if (type === "IDAT") idat.push(bytes.subarray(offset + 8, offset + 8 + length));
+    if (type === "IEND") break;
+    offset += 12 + length;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  return [raw[1] ?? 0, raw[2] ?? 0, raw[3] ?? 0];
 }
 
 test("the page exposes Open Graph and Twitter preview tags for the custom domain", () => {
@@ -29,9 +46,12 @@ test("the page exposes Open Graph and Twitter preview tags for the custom domain
   assert.match(html, new RegExp(`name="twitter:image" content="${image}"`));
 });
 
-test("the preview image is a 1200 by 630 PNG", async () => {
+test("the preview image is a 1200 by 630 dark PNG", async () => {
   const png = await readFile(new URL("../public/og.png", import.meta.url));
   assert.deepEqual(pngSize(png), { width: 1200, height: 630 });
+  assert.ok(png.length < 300_000);
+  const [r, g, b] = pngFirstRgb(png);
+  assert.ok(r < 40 && g < 40 && b < 40);
 });
 
 test("the page links the LitVM favicon set", async () => {
