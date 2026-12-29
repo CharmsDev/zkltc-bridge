@@ -37,7 +37,13 @@ export default defineConfig(({ mode }) => {
       "VITE_RELAYER_ORIGIN must be an https origin for production builds. For a local build without a relayer, run vite build --mode development.",
     );
   }
+  if (origin !== undefined) {
+    process.env.VITE_RELAYER_ORIGIN = origin;
+  }
   return {
+    ...(origin === undefined
+      ? {}
+      : { define: { "import.meta.env.VITE_RELAYER_ORIGIN": JSON.stringify(origin) } }),
     plugins: [
       {
         name: "relayer-connect-src",
