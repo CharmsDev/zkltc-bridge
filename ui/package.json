@@ -12,10 +12,13 @@
     "pretypecheck": "npm run generate",
     "typecheck": "tsc",
     "pretest": "npm run generate",
-    "test": "node --test --experimental-test-module-mocks \"src/**/*.test.ts\"",
+    "test": "node --test --experimental-test-module-mocks \"src/**/*.test.ts\" relayer-origin.test.mjs",
     "prebuild": "npm run generate",
     "build": "vite build",
-    "postbuild": "node check-zkltc-wasm.mjs"
+    "postbuild": "node check-zkltc-wasm.mjs && node check-relayer-origin.mjs",
+    "prebuild:dev": "npm run generate",
+    "build:dev": "vite build --mode development",
+    "postbuild:dev": "node check-zkltc-wasm.mjs"
   },
   "devDependencies": {
     "@icp-sdk/bindgen": "0.4.1",
