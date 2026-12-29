@@ -21,7 +21,7 @@ This document explains how the bridge moves Litecoin to Ethereum as zkLTC and ba
 | `scrolls_ethereum` | `j2w4j-gqaaa-aaaay-aagia-cai` |
 | teeVM | `tacke-5iaaa-aaaay-aae4q-cai` |
 | Charms proxy, Ethereum mainnet | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
-| Charms implementation | Live pin `0xce7dB74EA5A0da5C0F0A0dF718b3CeCfbB4A771a`, with its `APPLY().ETH_VERIFIER_PUBKEY()`, which must be nonzero (see Proof support). Controllers can change the pair. |
+| Charms implementation | Live pin `0x823b48DDCbC05bcE4D173Bd1F58764101BE48d84`, with its `APPLY().ETH_VERIFIER_PUBKEY()`, which must be nonzero (see Proof support). Controllers can change the pair. |
 | Spell vk | Live pin `24b4bc9285031c655b0eb2f24c7869a7c833b78cabed73888ce26b85ff0dc672`. Write-once config. |
 | v16 Falcon public key | Pinned on the live canister. `config` returns the 1,793-byte key. Write-once config. |
 | Header relayer | <https://headers.charms.dev>, keeps `finality_litecoin` fresh |
@@ -345,6 +345,8 @@ The relayer also keeps the unsigned bytes of each Litecoin variant it builds in 
 ## UI
 
 The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/static-site` recipe deploys it to a `dfinity/certified-assets` canister, so the HTTP gateway serves certified responses. The UI calls the `bridge` canister, and sends the relayer each destination it opens a route to. It needs no wallet connection. The LitVM logo and the zkLTC Bridge title in the header are one link to `/`. That load drops any `chain` and `address` query and shows the choose view.
+
+The HTML head names the custom domain in Open Graph and Twitter tags. `og:image` is `https://ltc-eth.charms.dev/og.png`, a 1200×630 PNG in `ui/public/og.png`. The favicon set is the official LitVM icon: `favicon.ico`, `favicon-32.png`, `litvm-icon.svg`, `litvm-icon-light.svg`, and `apple-touch-icon.png`.
 
 The live UI is also at `https://ltc-eth.charms.dev`, a custom domain on canister `qb27r-riaaa-aaaao-qqq6a-cai`. Cloudflare holds three DNS-only records for that hostname:
 

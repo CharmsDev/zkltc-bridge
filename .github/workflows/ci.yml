@@ -165,7 +165,16 @@ jobs:
           test "$config_after" = "$config_before"
 
       - name: Check the ui canister serves the page
-        run: curl -sSf "http://$(icp canister status ui --id-only).localhost:8000/" | grep -F "zkLTC Bridge"
+        run: |
+          ui="http://$(icp canister status ui --id-only).localhost:8000"
+          curl -sSf "$ui/" | grep -F "zkLTC Bridge"
+          curl -sSf "$ui/" | grep -F 'property="og:image" content="https://ltc-eth.charms.dev/og.png"'
+          curl -sSfI "$ui/og.png" | grep -i "content-type: image/png"
+          curl -sSfI "$ui/favicon.ico" | grep -iE "content-type: image/(x-icon|vnd.microsoft.icon)"
+          curl -sSfI "$ui/favicon-32.png" | grep -i "content-type: image/png"
+          curl -sSfI "$ui/apple-touch-icon.png" | grep -i "content-type: image/png"
+          curl -sSfI "$ui/litvm-icon.svg" | grep -i "content-type: image/svg+xml"
+          curl -sSf "$ui/.well-known/ic-domains" | grep -Fx "ltc-eth.charms.dev"
 
       - name: Check the ui canister serves zkltc.wasm
         run: |
