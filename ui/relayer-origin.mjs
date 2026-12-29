@@ -17,20 +17,18 @@ export function parseRelayerOrigin(value, { allowHttp = false } = {}) {
   if (protocol !== "https" && !(allowHttp && protocol === "http")) {
     return undefined;
   }
-  const host = match[2].toLowerCase();
   const portRaw = match[3];
-  if (portRaw === undefined) {
-    return `${protocol}://${host}`;
+  if (portRaw !== undefined) {
+    const port = Number(portRaw);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return undefined;
+    }
   }
-  const port = Number(portRaw);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  try {
+    return new URL(trimmed).origin;
+  } catch {
     return undefined;
   }
-  const defaultPort = protocol === "https" ? 443 : 80;
-  if (port === defaultPort) {
-    return `${protocol}://${host}`;
-  }
-  return `${protocol}://${host}:${port}`;
 }
 
 export function httpsRelayerOrigin(value) {

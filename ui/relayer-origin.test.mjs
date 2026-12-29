@@ -4,6 +4,7 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseRelayerOrigin } from "./relayer-origin.mjs";
 
 const uiRoot = dirname(fileURLToPath(import.meta.url));
 const liveOrigin = "https://bridge-relayer.charms.dev";
@@ -28,6 +29,23 @@ async function builtJs() {
   return resolve(assets, name);
 }
 
+async function headersText() {
+  return readFile(resolve(uiRoot, "dist/_headers"), "utf8");
+}
+
+async function assertRejectedBeforeWrite(origin) {
+  const built = run(["run", "build"], liveOrigin);
+  assert.equal(built.status, 0, built.stdout + built.stderr);
+  const before = await headersText();
+  const result = run(["run", "build"], origin);
+  assertFailed(result);
+  assert.match(
+    result.stdout + result.stderr,
+    /VITE_RELAYER_ORIGIN must be an https origin for production builds/,
+  );
+  assert.equal(await headersText(), before);
+}
+
 test("production build fails without VITE_RELAYER_ORIGIN", () => {
   assertFailed(run(["run", "build"]));
 });
@@ -40,16 +58,19 @@ test("production build fails for a malformed origin", () => {
   assertFailed(run(["run", "build"], "not-a-url"));
 });
 
-test("production build fails for a semicolon in the host", () => {
-  const result = run(["run", "build"], "https://a;b.com");
-  assertFailed(result);
-  assert.match(result.stdout + result.stderr, /VITE_RELAYER_ORIGIN must be an https origin/);
+test("local http shorthand IPv4 normalizes to the URL origin", () => {
+  assert.equal(
+    parseRelayerOrigin("http://127.1:8787", { allowHttp: true }),
+    "http://127.0.0.1:8787",
+  );
 });
 
-test("production build fails for a percent-encoded semicolon in the host", () => {
-  const result = run(["run", "build"], "https://a%3Bb.com");
-  assertFailed(result);
-  assert.match(result.stdout + result.stderr, /VITE_RELAYER_ORIGIN must be an https origin/);
+test("production build fails for a semicolon in the host", async () => {
+  await assertRejectedBeforeWrite("https://a;b.com");
+});
+
+test("production build fails for a percent-encoded semicolon in the host", async () => {
+  await assertRejectedBeforeWrite("https://a%3Bb.com");
 });
 
 test("postbuild check fails for a semicolon in the host", () => {
