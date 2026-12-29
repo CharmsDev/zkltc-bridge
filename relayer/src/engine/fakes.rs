@@ -1448,9 +1448,21 @@ impl World {
                 proven_at,
                 lock,
                 proof,
-                nonce: Some(nonce),
+                nonce,
             }) => {
-                if clears(self, nonce) {
+                if self.proves(proofs, &slots::head_slots(&placeholder))
+                    && self.claimed.contains(&id)
+                {
+                    Step::ToEth(ToEthStep::Delivered {
+                        placeholder,
+                        claim: placeholder,
+                        lock,
+                        nonce,
+                        proven_at,
+                        tx_hash: [0; 32],
+                        settled_at: Some(proofs.block_number),
+                    })
+                } else if nonce.is_some_and(|nonce| clears(self, nonce)) {
                     Step::ToEth(ToEthStep::Claim {
                         placeholder,
                         proven_at,
@@ -1493,6 +1505,8 @@ impl World {
             Step::ToEth(ToEthStep::Delivered {
                 placeholder,
                 claim,
+                lock,
+                nonce,
                 proven_at,
                 tx_hash,
                 settled_at: None,
@@ -1503,9 +1517,21 @@ impl World {
                     Step::ToEth(ToEthStep::Delivered {
                         placeholder,
                         claim,
+                        lock,
+                        nonce,
                         proven_at,
                         tx_hash,
                         settled_at: Some(proofs.block_number),
+                    })
+                } else if nonce.is_some_and(|nonce| clears(self, nonce))
+                    && !self.claimed.contains(&id)
+                {
+                    Step::ToEth(ToEthStep::Claim {
+                        placeholder,
+                        proven_at,
+                        lock,
+                        proof: None,
+                        nonce: None,
                     })
                 } else {
                     return Err(BridgeError::Waiting("no effect yet".to_string()));
@@ -1704,10 +1730,14 @@ impl World {
             Step::ToEth(ToEthStep::Claim {
                 placeholder,
                 proven_at,
+                lock,
+                nonce,
                 ..
-            }) => Step::ToEth(ToEthStep::Delivered {
+            }) if nonce.is_some() => Step::ToEth(ToEthStep::Delivered {
                 placeholder,
                 claim: placeholder,
+                lock,
+                nonce,
                 proven_at,
                 tx_hash: tx,
                 settled_at: None,

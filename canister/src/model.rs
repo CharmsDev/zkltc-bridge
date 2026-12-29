@@ -257,6 +257,10 @@ pub enum ToEthStep {
     Delivered {
         placeholder: EthUtxoRef,
         claim: EthUtxoRef,
+        /// The certified lock, kept so a reorg that leaves the placeholder live can return to Claim.
+        lock: LtcFinal,
+        /// The claim nonce, kept so a finalized proof can see that a cancel took it.
+        nonce: Option<u64>,
         /// The finalized block that proved the placeholder, kept so settlement can require a
         /// later block.
         proven_at: u64,
@@ -436,6 +440,8 @@ impl From<OrderV1> for Order {
                 Step::ToEth(ToEthStep::Delivered {
                     placeholder: claim,
                     claim,
+                    lock: settled_lock(),
+                    nonce: None,
                     proven_at: 0,
                     tx_hash: [0; 32],
                     settled_at: Some(spent_at),
@@ -487,6 +493,16 @@ pub struct LtcInputSig {
 /// A compact `r ‖ s` secp256k1 signature.
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LtcSignature(#[serde(with = "serde_bytes")] pub [u8; 64]);
+
+/// Placeholder lock stored on a Delivered record that was already settled before this layout.
+/// Those orders never return to Claim, so the lock is unused.
+fn settled_lock() -> LtcFinal {
+    LtcFinal {
+        txid: [0; 32],
+        block_height: 0,
+        signature: vec![],
+    }
+}
 
 /// A Litecoin transaction `finality_litecoin` certified final.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -819,6 +835,8 @@ impl From<ToEthStepV2> for ToEthStep {
             ToEthStepV2::Delivered { claim, spent_at } => Self::Delivered {
                 placeholder: claim,
                 claim,
+                lock: settled_lock(),
+                nonce: None,
                 proven_at: 0,
                 tx_hash: [0; 32],
                 settled_at: Some(spent_at),
@@ -1113,6 +1131,8 @@ pub(crate) mod samples {
             ..to_eth(ToEthStep::Delivered {
                 placeholder: placeholder(),
                 claim: placeholder(),
+                lock: ltc_final(),
+                nonce: None,
                 proven_at: 0,
                 tx_hash: [0; 32],
                 settled_at: Some(0),
@@ -1187,6 +1207,8 @@ pub(crate) mod samples {
                         tx_id: [0x44; 32],
                         index: 0,
                     },
+                    lock: ltc_final(),
+                    nonce: None,
                     proven_at: 0,
                     tx_hash: [0; 32],
                     settled_at: Some(21_000_100),
@@ -1466,7 +1488,13 @@ mod tests {
     fn reads_v2_records() {
         check_fixture("route_v2", route());
         check_fixture("controls_v2", controls());
-        for (name, order) in orders() {
+        for (name, mut order) in orders() {
+            if name == "delivered_eth" {
+                let Step::ToEth(ToEthStep::Delivered { lock, .. }) = &mut order.step else {
+                    panic!("delivered_eth");
+                };
+                *lock = settled_lock();
+            }
             check_fixture(&format!("order_v2_{name}"), order);
         }
     }

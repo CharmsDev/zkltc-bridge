@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     eth::{self, EthUtxoRef},
-    model::{Destination, EthTxRef, Order, OrderId, Step, ToEthStep, ToLtcStep},
+    model::{Destination, Order, OrderId, Step, ToEthStep, ToLtcStep},
     state,
 };
 
@@ -22,6 +22,7 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
         Step::ToEth(ToEthStep::Claim {
             placeholder,
             proven_at,
+            lock,
             nonce,
             ..
         }) => {
@@ -33,6 +34,8 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
             order.step = Step::ToEth(ToEthStep::Delivered {
                 placeholder,
                 claim: claim_output(&order, placeholder)?,
+                lock,
+                nonce,
                 proven_at,
                 tx_hash: tx,
                 settled_at: None,
@@ -85,15 +88,18 @@ fn claim_output(order: &Order, placeholder: EthUtxoRef) -> Result<EthUtxoRef, Er
     })
 }
 
-/// Whether `hash` is the keccak of a signed claim variant of `order`, including variants at a
-/// nonce the claim no longer holds. Placeholder and beam-out entries for the same order do not
-/// count.
+/// Whether `hash` is the keccak of a signed claim variant at the claim's current nonce.
+/// A cleared nonce means every earlier claim nonce failed, so those hashes are refused.
+/// Placeholder and beam-out entries for the same order do not count.
 fn claim_signed(
     order: &Order,
     id: OrderId,
     nonce: Option<u64>,
     hash: [u8; 32],
 ) -> Result<bool, Error> {
+    let Some(nonce) = nonce else {
+        return Ok(false);
+    };
     let Step::ToEth(ToEthStep::Claim { placeholder, .. }) = order.step else {
         return Ok(false);
     };
@@ -102,7 +108,7 @@ fn claim_signed(
         return Err(Error::Rejected("the route pays Litecoin".to_string()));
     };
     let spell = eth::claim_spell(&token()?, placeholder, dest, order.net);
-    let matches = |entry: &EthTxRef| {
+    Ok(state::gas_entry(nonce).is_some_and(|entry| {
         entry.order == id
             && eth::call_spell(&entry.call).as_ref() == Some(&spell)
             && entry.variants.iter().any(|variant| {
@@ -111,22 +117,5 @@ fn claim_signed(
                     .as_ref()
                     .is_some_and(|raw| eth::tx_hash(raw) == hash)
             })
-    };
-    if nonce.is_some_and(|nonce| state::gas_entry(nonce).is_some_and(|entry| matches(&entry))) {
-        return Ok(true);
-    }
-    let mut start = 0;
-    loop {
-        let page = state::gas_ledger(start, 100);
-        if page.iter().any(|(_, entry)| matches(entry)) {
-            return Ok(true);
-        }
-        let Some((last, _)) = page.last() else {
-            return Ok(false);
-        };
-        if page.len() < 100 {
-            return Ok(false);
-        }
-        start = last.saturating_add(1);
-    }
+    }))
 }

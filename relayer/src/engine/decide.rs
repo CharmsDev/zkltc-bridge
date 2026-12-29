@@ -675,6 +675,12 @@ mod tests {
                 Step::ToEth(ToEthStep::Delivered {
                     claim: PLACEHOLDER,
                     placeholder: PLACEHOLDER,
+                    lock: LtcFinal {
+                        txid: [3; 32],
+                        block_height: 10,
+                        signature: vec![],
+                    },
+                    nonce: None,
                     proven_at: 0,
                     tx_hash: [0; 32],
                     settled_at: Some(0),

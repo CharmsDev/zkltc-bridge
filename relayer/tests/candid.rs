@@ -216,6 +216,8 @@ fn to_eth_steps() -> Vec<ToEthStep> {
         ToEthStep::Delivered {
             claim: utxo_ref(0x45),
             placeholder: utxo_ref(0x45),
+            lock: ltc_final(),
+            nonce: Some(4),
             proven_at: 21_000_000,
             tx_hash: [0x46; 32],
             settled_at: Some(21_000_100),

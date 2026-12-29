@@ -77,6 +77,8 @@ const steps = {
       Delivered: {
         claim: ethUtxo,
         placeholder: ethUtxo,
+        lock: ltcFinal,
+        nonce: [],
         proven_at: 0n,
         tx_hash: bytes(32),
         settled_at: [0n],

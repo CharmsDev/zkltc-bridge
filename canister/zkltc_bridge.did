@@ -322,6 +322,10 @@ type ToEthStep = variant {
   Delivered : record {
     claim : EthUtxoRef;
     placeholder : EthUtxoRef;
+    // The certified lock, kept so a reorg that leaves the placeholder live can return to Claim.
+    lock : LtcFinal;
+    // The claim nonce, kept so a finalized proof can see that a cancel took it.
+    nonce : opt nat64;
     // The finalized block that proved the placeholder, kept so settlement can require a
     // later block.
     proven_at : nat64;

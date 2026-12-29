@@ -301,8 +301,13 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     );
 
     let hash = eth::tx_hash(&claim.raw);
-    let proven_at = match b.order(id).step {
-        Step::ToEth(ToEthStep::Claim { proven_at, .. }) => proven_at,
+    let (proven_at, lock, nonce) = match b.order(id).step {
+        Step::ToEth(ToEthStep::Claim {
+            proven_at,
+            lock,
+            nonce,
+            ..
+        }) => (proven_at, lock, nonce),
         _ => panic!("the order is at claim"),
     };
     let order = engine::report_delivered(&b.host, id, hash).unwrap();
@@ -314,6 +319,8 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
                 tx_id: claim_spell.tx_id(1, proxy(), None),
                 index: 0,
             },
+            lock,
+            nonce,
             proven_at,
             tx_hash: hash,
             settled_at: None,
@@ -2718,6 +2725,68 @@ fn a_claim_still_delivers_after_the_claim_gas_setting_changes() {
     b.as_controller(|host| engine::set_fee_bounds(host, bounds))
         .unwrap();
     engine::report_delivered(&b.host, id, eth::tx_hash(&claim.raw)).unwrap();
+}
+
+#[test]
+fn a_claim_report_refuses_a_hash_from_a_cleared_nonce() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    let first = block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    b.chain.set_gas_nonce(first.nonce + 1);
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Claim { nonce: None, .. })
+    ));
+    b.advance(600);
+    let second = block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    assert_ne!(first.nonce, second.nonce);
+    assert!(matches!(
+        engine::report_delivered(&b.host, id, eth::tx_hash(&first.raw)),
+        Err(Error::Rejected(_))
+    ));
+    engine::report_delivered(&b.host, id, eth::tx_hash(&second.raw)).unwrap();
+}
+
+#[test]
+fn a_delivered_claim_returns_to_claim_when_a_cancel_takes_the_nonce() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    let claim = block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    engine::report_delivered(&b.host, id, eth::tx_hash(&claim.raw)).unwrap();
+    b.chain.set_gas_nonce(claim.nonce + 1);
+    b.chain.finalize();
+    let order = prove(&b, id, &placeholder).unwrap();
+    assert!(matches!(
+        order.step,
+        Step::ToEth(ToEthStep::Claim {
+            nonce: None,
+            proof: None,
+            ..
+        })
+    ));
+    b.advance(600);
+    let again = block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    assert_eq!(again.nonce, claim.nonce + 1);
+}
+
+#[test]
+fn a_finalized_claim_settles_without_a_delivery_report() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    b.chain.set_head(&placeholder, None);
+    b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: Some(_),
+            ..
+        })
+    ));
 }
 
 #[test]

@@ -622,7 +622,7 @@ enum Outcome {
 /// wallet's nonce passed it at that block and the step's transaction did not take effect.
 fn eth_outcome(
     order: &Order,
-    _route: &Route,
+    route: &Route,
     proven: &ProvenState,
     gas_wallet: EthAddress,
 ) -> Result<Outcome, Error> {
@@ -704,10 +704,31 @@ fn eth_outcome(
             _ => Ok(Outcome::Unchanged),
         },
         Step::ToEth(ToEthStep::Claim {
-            placeholder, nonce, ..
+            placeholder,
+            proven_at,
+            lock,
+            nonce,
+            ..
         }) => {
             let live = proven_head(proven, proxy, &placeholder.tx_id)?.is_some();
-            if live && passed(nonce) {
+            if !live && block > *proven_at {
+                Ok(Outcome::Advance(Step::ToEth(ToEthStep::Delivered {
+                    placeholder: *placeholder,
+                    claim: {
+                        let (chain_id, proxy) = chain();
+                        EthUtxoRef {
+                            tx_id: claim_spell(order, route, *placeholder)?
+                                .tx_id(chain_id, proxy, None),
+                            index: 0,
+                        }
+                    },
+                    lock: lock.clone(),
+                    nonce: *nonce,
+                    proven_at: *proven_at,
+                    tx_hash: [0; 32],
+                    settled_at: Some(block),
+                })))
+            } else if live && passed(nonce) {
                 Ok(Outcome::ClearNonce)
             } else {
                 Ok(Outcome::Unchanged)
@@ -716,6 +737,8 @@ fn eth_outcome(
         Step::ToEth(ToEthStep::Delivered {
             placeholder,
             claim,
+            lock,
+            nonce,
             proven_at,
             tx_hash,
             settled_at: None,
@@ -725,9 +748,19 @@ fn eth_outcome(
                 Ok(Outcome::Advance(Step::ToEth(ToEthStep::Delivered {
                     placeholder: *placeholder,
                     claim: *claim,
+                    lock: lock.clone(),
+                    nonce: *nonce,
                     proven_at: *proven_at,
                     tx_hash: *tx_hash,
                     settled_at: Some(block),
+                })))
+            } else if live && passed(nonce) {
+                Ok(Outcome::Advance(Step::ToEth(ToEthStep::Claim {
+                    placeholder: *placeholder,
+                    proven_at: *proven_at,
+                    lock: lock.clone(),
+                    proof: None,
+                    nonce: None,
                 })))
             } else {
                 Ok(Outcome::Unchanged)

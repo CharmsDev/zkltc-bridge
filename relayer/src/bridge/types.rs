@@ -219,6 +219,8 @@ pub enum ToEthStep {
     Delivered {
         claim: EthUtxoRef,
         placeholder: EthUtxoRef,
+        lock: LtcFinal,
+        nonce: Option<u64>,
         proven_at: u64,
         tx_hash: [u8; 32],
         settled_at: Option<u64>,

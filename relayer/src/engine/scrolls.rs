@@ -31,9 +31,10 @@ pub fn candidates(
                     vout: LOCK_SCROLL,
                 },
                 Step::ToLtc(ToLtcStep::Delivered {
-                    unlock, settled, ..
+                    settled: Some(done),
+                    ..
                 }) => LtcOutPoint {
-                    txid: settled.as_ref().map_or(*unlock, |done| done.txid),
+                    txid: done.txid,
                     vout: UNLOCK_REST,
                 },
                 Step::ToEth(
@@ -42,7 +43,11 @@ pub fn candidates(
                     | ToEthStep::Delivered { .. }
                     | ToEthStep::Abandoned { .. },
                 )
-                | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Unlock { .. }) => {
+                | Step::ToLtc(
+                    ToLtcStep::BeamOut { .. }
+                    | ToLtcStep::Unlock { .. }
+                    | ToLtcStep::Delivered { settled: None, .. },
+                ) => {
                     return None;
                 }
             };
@@ -169,9 +174,17 @@ mod tests {
             variants: vec![],
             settled: Some(done(7)),
         }));
+        let unconfirmed = view(Step::ToLtc(ToLtcStep::Delivered {
+            unlock: [8; 32],
+            anchor: outpoint(9, 2),
+            variants: vec![],
+            settled: None,
+        }));
         let delivered = view(Step::ToEth(ToEthStep::Delivered {
             claim: placeholder,
             placeholder,
+            lock: done(1),
+            nonce: None,
             proven_at: 0,
             tx_hash: [0; 32],
             settled_at: Some(0),
@@ -186,6 +199,7 @@ mod tests {
             (2, &unlocked),
             (3, &delivered),
             (4, &unlocking),
+            (6, &unconfirmed),
         ];
         let entry = |n: u8, vout| TreasuryEntry {
             outpoint: outpoint(n, vout),
