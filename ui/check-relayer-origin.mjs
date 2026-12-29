@@ -1,27 +1,9 @@
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadEnv } from "vite";
+import { httpsRelayerOrigin } from "./relayer-origin.mjs";
 
-function httpsOrigin(value) {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  if (trimmed === "") {
-    return undefined;
-  }
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "https:") {
-      return undefined;
-    }
-    return url.origin;
-  } catch {
-    return undefined;
-  }
-}
-
-const origin = httpsOrigin(loadEnv("production", process.cwd(), "VITE_").VITE_RELAYER_ORIGIN);
+const origin = httpsRelayerOrigin(loadEnv("production", process.cwd(), "VITE_").VITE_RELAYER_ORIGIN);
 if (origin === undefined) {
   console.error("VITE_RELAYER_ORIGIN must be an https origin");
   process.exit(1);

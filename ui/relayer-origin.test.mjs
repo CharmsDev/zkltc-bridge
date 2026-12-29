@@ -40,6 +40,38 @@ test("production build fails for a malformed origin", () => {
   assertFailed(run(["run", "build"], "not-a-url"));
 });
 
+test("production build fails for a semicolon in the host", () => {
+  const result = run(["run", "build"], "https://a;b.com");
+  assertFailed(result);
+  assert.match(result.stdout + result.stderr, /VITE_RELAYER_ORIGIN must be an https origin/);
+});
+
+test("production build fails for a percent-encoded semicolon in the host", () => {
+  const result = run(["run", "build"], "https://a%3Bb.com");
+  assertFailed(result);
+  assert.match(result.stdout + result.stderr, /VITE_RELAYER_ORIGIN must be an https origin/);
+});
+
+test("postbuild check fails for a semicolon in the host", () => {
+  const check = spawnSync("node", ["check-relayer-origin.mjs"], {
+    cwd: uiRoot,
+    env: { ...process.env, VITE_RELAYER_ORIGIN: "https://a;b.com" },
+    encoding: "utf8",
+  });
+  assertFailed(check);
+  assert.match(check.stdout + check.stderr, /VITE_RELAYER_ORIGIN must be an https origin/);
+});
+
+test("postbuild check fails for a percent-encoded semicolon in the host", () => {
+  const check = spawnSync("node", ["check-relayer-origin.mjs"], {
+    cwd: uiRoot,
+    env: { ...process.env, VITE_RELAYER_ORIGIN: "https://a%3Bb.com" },
+    encoding: "utf8",
+  });
+  assertFailed(check);
+  assert.match(check.stdout + check.stderr, /VITE_RELAYER_ORIGIN must be an https origin/);
+});
+
 test("production build embeds a mixed-case https origin", async () => {
   const result = run(["run", "build"], "https://Bridge-Relayer.charms.dev");
   assert.equal(result.status, 0, result.stdout + result.stderr);
