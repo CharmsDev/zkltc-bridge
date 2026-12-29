@@ -360,6 +360,8 @@ The zkLTC ERC-20 metadata on Ethereum uses `https://ltc-eth.charms.dev/litecoin.
 
 The relayer downloads the zkLTC app from the UI canister at `/zkltc.wasm`. The source file is `ui/public/zkltc.wasm`. Vite copies `ui/public/` into `ui/dist`. The bytes are the CharmsDev/zkltc build at `0695a990`. Their SHA-256 is `1cc52ae3ced5413dc0aed252a68f0b7f707cfbd8ab739b0bfba4f883013927c3`, the same value as `zkltc_vk`. `npm run build` in `ui/` fails if `ui/dist/zkltc.wasm` is missing or hashes to a different value. A UI sync from a clean checkout without that file drops `/zkltc.wasm`, and proving stops.
 
+A production UI build reads `VITE_RELAYER_ORIGIN` and writes that origin into the JS and into `connect-src` in `ui/dist/_headers`. `npm run build` fails unless the value is an https origin. The postbuild check `ui/check-relayer-origin.mjs` then fails if the built JS or `connect-src` does not contain that origin. `icp.yaml` runs `npm run build`, so `icp deploy ui` fails without the variable. A local build without a relayer uses `vite build --mode development`.
+
 ## Open questions
 
 These are real protocol or security gaps. Each has the default this design uses until someone decides otherwise.

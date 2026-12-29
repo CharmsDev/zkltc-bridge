@@ -21,8 +21,22 @@ function relayerOrigin(value: string | undefined): string | undefined {
   }
 }
 
+function httpsRelayerOrigin(value: string | undefined): string | undefined {
+  const origin = relayerOrigin(value);
+  if (origin === undefined || !origin.startsWith("https://")) {
+    return undefined;
+  }
+  return origin;
+}
+
 export default defineConfig(({ mode }) => {
-  const origin = relayerOrigin(loadEnv(mode, process.cwd(), "VITE_").VITE_RELAYER_ORIGIN);
+  const raw = loadEnv(mode, process.cwd(), "VITE_").VITE_RELAYER_ORIGIN;
+  const origin = mode === "production" ? httpsRelayerOrigin(raw) : relayerOrigin(raw);
+  if (mode === "production" && origin === undefined) {
+    throw new Error(
+      "VITE_RELAYER_ORIGIN must be an https origin for production builds. For a local build without a relayer, run vite build --mode development.",
+    );
+  }
   return {
     plugins: [
       {

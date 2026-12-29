@@ -62,6 +62,7 @@ cargo test --locked
 cargo test --locked --manifest-path relayer/Cargo.toml
 npm --prefix ui ci
 npm --prefix ui test
+export VITE_RELAYER_ORIGIN=https://bridge-relayer.charms.dev
 npm --prefix ui run build
 ```
 
@@ -69,13 +70,14 @@ Run both canisters on a local network:
 
 ```bash
 icp network start -d
+export VITE_RELAYER_ORIGIN=https://bridge-relayer.charms.dev
 icp deploy --yes
 icp canister call bridge config '()' --query
 ```
 
 The UI is then at `http://<ui canister id>.localhost:8000/`, where `icp canister status ui --id-only` prints the id.
 
-Set `VITE_RELAYER_ORIGIN` to the relayer origin before `npm run build --prefix ui` so the UI can `POST /destinations`. Leave it unset until a relayer is available. The deposit address still comes from `open_route`.
+`npm run build --prefix ui` is a production build. It fails unless `VITE_RELAYER_ORIGIN` is an https origin. That value is baked into the JS, and `ui/dist/_headers` `connect-src` must list it, or the postbuild check fails. For a local build without a relayer, run `npm run build:dev --prefix ui`, which is `vite build --mode development`. The deposit address still comes from `open_route`.
 
 ## Deploy
 
@@ -102,6 +104,8 @@ sha256sum target/wasm32-wasip1/release/zkltc.wasm
 
 The rebuilt file must match the pinned hash. Copy it to `ui/public/zkltc.wasm`.
 
+Set `VITE_RELAYER_ORIGIN` to `https://bridge-relayer.charms.dev` before any production UI build. `npm run build --prefix ui` fails if that variable is missing or is not https. `icp.yaml` runs that same build, so `icp deploy ui` and `icp deploy --yes` fail the same way. After a successful build, `ui/check-relayer-origin.mjs` fails if the JS bundle or `dist/_headers` `connect-src` does not contain the origin.
+
 Build the UI with the relayer origin set, then sync the already built assets:
 
 ```bash
@@ -111,7 +115,7 @@ npm run build --prefix ui
 icp sync ui -e ic
 ```
 
-`icp deploy ui` rebuilds from `icp.yaml`, which does not set `VITE_RELAYER_ORIGIN`. That build drops the origin, and the UI cannot `POST /destinations`.
+`icp deploy ui -e ic` rebuilds from `icp.yaml`. Export `VITE_RELAYER_ORIGIN` first, or that deploy fails.
 
 Deploy the relayer with Wrangler from `relayer/`. Set the secrets named in `relayer/wrangler.toml`. Do not put secret values in the repo or in docs.
 

@@ -99,6 +99,8 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+        env:
+          VITE_RELAYER_ORIGIN: https://bridge-relayer.charms.dev
       - name: Check ui/dist/zkltc.wasm
         run: node check-zkltc-wasm.mjs dist/zkltc.wasm
 
@@ -106,6 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DO_NOT_TRACK: '1'
+      VITE_RELAYER_ORIGIN: https://bridge-relayer.charms.dev
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
