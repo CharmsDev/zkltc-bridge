@@ -218,6 +218,7 @@ fn to_eth_steps() -> Vec<ToEthStep> {
             placeholder: utxo_ref(0x45),
             lock: ltc_final(),
             nonce: Some(4),
+            proof: Some(vec![0x44; 8]),
             proven_at: 21_000_000,
             tx_hash: [0x46; 32],
             settled_at: Some(21_000_100),
@@ -245,6 +246,9 @@ fn to_ltc_steps() -> Vec<ToLtcStep> {
             unlock: [0x55; 32],
             anchor: outpoint(0x51),
             variants: vec![ltc_signed()],
+            beam: model::EthFinal {
+                signature: vec![0x54; 64],
+            },
             settled: Some(ltc_final()),
         },
     ]

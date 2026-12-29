@@ -919,3 +919,56 @@ fn an_unlock_delivers_on_a_one_conf_report_then_settles_at_finality() {
         UtxoState::Spent(txid)
     );
 }
+
+#[test]
+fn reset_delivery_lets_an_unlock_sign_another_variant_on_the_same_anchor() {
+    let mut b = Bridge::new();
+    let (anchor, id) = order_at_unlock(&mut b);
+    let rules = unlock_rules(&b, id, UNLOCK_FEERATE);
+    let (scroll_txs, pair) = scrolls(0xa1, &[60_000_000, 50_000_000]);
+    let (tx, spell) = ltc_fx::unlock_tx(&rules, &pair, ltc_fx::UNLOCK_MINER_FEE);
+    let first = sign_unlock(&b, id, &tx, &spell, &scroll_txs).unwrap();
+    let first_id = first.compute_txid().to_byte_array();
+    engine::report_delivered(&b.host, id, first_id).unwrap();
+    assert!(matches!(
+        engine::reset_delivery(&b.host, id),
+        Err(Error::Unauthorized)
+    ));
+    b.as_controller(|host| engine::reset_delivery(host, id))
+        .unwrap();
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToLtc(ToLtcStep::Unlock { variants, .. }) if variants.iter().any(|variant| variant.txid == first_id)
+    ));
+    b.advance(600);
+    let (one_tx, one) = scrolls(0xb1, &[120_000_000]);
+    let (rescrolled, rescrolled_spell) = ltc_fx::unlock_tx(&rules, &one, 2_000);
+    let second = sign_unlock(&b, id, &rescrolled, &rescrolled_spell, &one_tx).unwrap();
+    assert_eq!(
+        second.input[0].previous_output,
+        first.input[0].previous_output
+    );
+    let order = block_on(engine::prove_ltc_final(
+        &b.host,
+        id,
+        finality_proof(&second),
+    ))
+    .unwrap();
+    assert!(matches!(
+        order.step,
+        Step::ToLtc(ToLtcStep::Delivered {
+            settled: Some(_),
+            ..
+        })
+    ));
+    assert_eq!(
+        state::treasury_utxo(&anchor).unwrap().state,
+        UtxoState::Spent(second.compute_txid().to_byte_array())
+    );
+    let again = block_on(engine::prove_ltc_final(&b.host, id, finality_proof(&first))).unwrap();
+    assert_eq!(again.step, order.step);
+    assert!(matches!(
+        b.as_controller(|host| engine::reset_delivery(host, id)),
+        Err(Error::Rejected(_))
+    ));
+}

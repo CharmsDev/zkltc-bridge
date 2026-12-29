@@ -446,6 +446,13 @@ fn reset_sign_budget(order: OrderId) -> Result<(), Error> {
     engine::reset_sign_budget(&IcHost::new(), order)
 }
 
+/// Moves an unsettled Delivered order back to Claim or Unlock so a replacement can be signed
+/// after a reorg. Signed variants stay, so a later confirmation cannot deliver twice.
+#[update]
+fn reset_delivery(order: OrderId) -> Result<(), Error> {
+    engine::reset_delivery(&IcHost::new(), order)
+}
+
 /// Lets a Recover order sign a sweep of the deposits that survive now, even when that sweep
 /// shares no input with an earlier signed sweep.
 #[update]

@@ -172,12 +172,14 @@ mod tests {
             unlock: [2; 32],
             anchor: outpoint(9, 2),
             variants: vec![],
+            beam: EthFinal { signature: vec![] },
             settled: Some(done(7)),
         }));
         let unconfirmed = view(Step::ToLtc(ToLtcStep::Delivered {
             unlock: [8; 32],
             anchor: outpoint(9, 2),
             variants: vec![],
+            beam: EthFinal { signature: vec![] },
             settled: None,
         }));
         let delivered = view(Step::ToEth(ToEthStep::Delivered {
@@ -185,6 +187,7 @@ mod tests {
             placeholder,
             lock: done(1),
             nonce: None,
+            proof: None,
             proven_at: 0,
             tx_hash: [0; 32],
             settled_at: Some(0),

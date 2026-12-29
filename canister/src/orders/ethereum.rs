@@ -708,7 +708,7 @@ fn eth_outcome(
             proven_at,
             lock,
             nonce,
-            ..
+            proof,
         }) => {
             let live = proven_head(proven, proxy, &placeholder.tx_id)?.is_some();
             if !live && block > *proven_at {
@@ -724,6 +724,7 @@ fn eth_outcome(
                     },
                     lock: lock.clone(),
                     nonce: *nonce,
+                    proof: proof.clone(),
                     proven_at: *proven_at,
                     tx_hash: [0; 32],
                     settled_at: Some(block),
@@ -739,6 +740,7 @@ fn eth_outcome(
             claim,
             lock,
             nonce,
+            proof,
             proven_at,
             tx_hash,
             settled_at: None,
@@ -750,6 +752,7 @@ fn eth_outcome(
                     claim: *claim,
                     lock: lock.clone(),
                     nonce: *nonce,
+                    proof: proof.clone(),
                     proven_at: *proven_at,
                     tx_hash: *tx_hash,
                     settled_at: Some(block),

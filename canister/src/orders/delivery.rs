@@ -3,9 +3,10 @@
 //! must name a transaction this order already signed for the delivery step.
 
 use super::{
-    Error, Guard, Host, Lock, chain, load_order, load_route, rejected, require_relayer,
-    step_advanced, token, wrong_step,
+    Error, Guard, Host, Lock, audit, chain, load_order, load_route, rejected, require_controller,
+    require_relayer, step_advanced, token, wrong_step,
 };
+use crate::audit::AuditEvent;
 use crate::{
     eth::{self, EthUtxoRef},
     model::{Destination, Order, OrderId, Step, ToEthStep, ToLtcStep},
@@ -24,7 +25,7 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
             proven_at,
             lock,
             nonce,
-            ..
+            proof,
         }) => {
             if !claim_signed(&order, id, nonce, tx)? {
                 return Err(rejected(
@@ -36,13 +37,16 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
                 claim: claim_output(&order, placeholder)?,
                 lock,
                 nonce,
+                proof,
                 proven_at,
                 tx_hash: tx,
                 settled_at: None,
             });
         }
         Step::ToLtc(ToLtcStep::Unlock {
-            anchor, variants, ..
+            anchor,
+            beam,
+            variants,
         }) => {
             if !variants
                 .iter()
@@ -56,6 +60,7 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
                 unlock: tx,
                 anchor,
                 variants,
+                beam,
                 settled: None,
             });
         }
@@ -75,6 +80,52 @@ pub fn report_delivered(host: &impl Host, id: OrderId, tx: [u8; 32]) -> Result<O
     Ok(order)
 }
 
+/// Moves an unsettled Delivered order back to Claim or Unlock so a controller can let the
+/// relayer sign a replacement after a reorg. Signed variants, the claim nonce, and the lock stay,
+/// so a variant that later confirms is still the only delivery.
+pub fn reset_delivery(host: &impl Host, id: OrderId) -> Result<(), Error> {
+    require_controller(host)?;
+    let _guard = Guard::acquire(Lock::Order(id))?;
+    let mut order = load_order(id)?;
+    order.step = match order.step {
+        Step::ToEth(ToEthStep::Delivered {
+            placeholder,
+            lock,
+            nonce,
+            proof,
+            proven_at,
+            settled_at: None,
+            ..
+        }) => Step::ToEth(ToEthStep::Claim {
+            placeholder,
+            proven_at,
+            lock,
+            proof,
+            nonce,
+        }),
+        Step::ToLtc(ToLtcStep::Delivered {
+            anchor,
+            variants,
+            beam,
+            settled: None,
+            ..
+        }) => Step::ToLtc(ToLtcStep::Unlock {
+            anchor,
+            beam,
+            variants,
+        }),
+        _ => {
+            return Err(rejected(
+                "only an unsettled Delivered order can return to its delivery step",
+            ));
+        }
+    };
+    order.signs = Default::default();
+    state::put_order(id, order);
+    controller_action(host, format!("reset_delivery {id}"));
+    Ok(())
+}
+
 fn claim_output(order: &Order, placeholder: EthUtxoRef) -> Result<EthUtxoRef, Error> {
     let route = load_route(&order.route)?;
     let Destination::Ethereum(dest) = route.dest else {
@@ -86,6 +137,10 @@ fn claim_output(order: &Order, placeholder: EthUtxoRef) -> Result<EthUtxoRef, Er
         tx_id: spell.tx_id(chain_id, proxy, None),
         index: 0,
     })
+}
+
+fn controller_action(host: &impl Host, detail: String) {
+    audit(host, AuditEvent::ControllerAction { detail });
 }
 
 /// Whether `hash` is the keccak of a signed claim variant at the claim's current nonce.

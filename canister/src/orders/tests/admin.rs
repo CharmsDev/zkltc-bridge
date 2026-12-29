@@ -149,6 +149,7 @@ fn controller_methods_refuse_relayers() {
             cold_address().1
         )));
         assert!(unauthorized(engine::reset_sign_budget(host, 0)));
+        assert!(unauthorized(engine::reset_delivery(host, 0)));
         assert!(unauthorized(engine::reset_recovery_sweeps(host, 0)));
         assert!(unauthorized(block_on(engine::withdraw_treasury(
             host,

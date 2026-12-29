@@ -301,13 +301,14 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
     );
 
     let hash = eth::tx_hash(&claim.raw);
-    let (proven_at, lock, nonce) = match b.order(id).step {
+    let (proven_at, lock, nonce, proof) = match b.order(id).step {
         Step::ToEth(ToEthStep::Claim {
             proven_at,
             lock,
             nonce,
+            proof,
             ..
-        }) => (proven_at, lock, nonce),
+        }) => (proven_at, lock, nonce, proof),
         _ => panic!("the order is at claim"),
     };
     let order = engine::report_delivered(&b.host, id, hash).unwrap();
@@ -321,6 +322,7 @@ fn ltc_to_zkltc_order_runs_to_delivery() {
             },
             lock,
             nonce,
+            proof,
             proven_at,
             tx_hash: hash,
             settled_at: None,
@@ -2780,6 +2782,56 @@ fn a_finalized_claim_settles_without_a_delivery_report() {
     block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
     b.chain.set_head(&placeholder, None);
     b.chain.finalize();
+    assert!(matches!(
+        prove(&b, id, &placeholder).unwrap().step,
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: Some(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn reset_delivery_lets_a_claim_sign_again_at_the_same_nonce() {
+    let mut b = Bridge::new();
+    let (id, _) = order_at_claim(&mut b);
+    let (placeholder, spell) = claim_parts(&b.order(id));
+    let first = block_on(engine::sign_eth(&b.host, id, Some(claim_proof(&spell)))).unwrap();
+    engine::report_delivered(&b.host, id, eth::tx_hash(&first.raw)).unwrap();
+    assert!(matches!(
+        engine::reset_delivery(&b.host, id),
+        Err(Error::Unauthorized)
+    ));
+    b.as_controller(|host| engine::reset_delivery(host, id))
+        .unwrap();
+    assert!(matches!(
+        b.order(id).step,
+        Step::ToEth(ToEthStep::Claim {
+            nonce: Some(nonce),
+            proof: Some(_),
+            ..
+        }) if nonce == first.nonce
+    ));
+    b.post(600, raised(fee_inputs(), 20));
+    let second = block_on(engine::sign_eth(&b.host, id, None)).unwrap();
+    assert_eq!(second.nonce, first.nonce);
+    assert_ne!(second.raw, first.raw);
+    engine::report_delivered(&b.host, id, eth::tx_hash(&first.raw)).unwrap();
+    b.chain.set_head(&placeholder, None);
+    b.chain.set_gas_nonce(first.nonce + 1);
+    b.chain.finalize();
+    let settled = prove(&b, id, &placeholder).unwrap();
+    assert!(matches!(
+        settled.step,
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: Some(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        b.as_controller(|host| engine::reset_delivery(host, id)),
+        Err(Error::Rejected(_))
+    ));
     assert!(matches!(
         prove(&b, id, &placeholder).unwrap().step,
         Step::ToEth(ToEthStep::Delivered {

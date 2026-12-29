@@ -681,6 +681,7 @@ mod tests {
                         signature: vec![],
                     },
                     nonce: None,
+                    proof: None,
                     proven_at: 0,
                     tx_hash: [0; 32],
                     settled_at: Some(0),
@@ -696,6 +697,7 @@ mod tests {
                         vout: 2,
                     },
                     variants: vec![],
+                    beam: EthFinal { signature: vec![] },
                     settled: Some(LtcFinal {
                         txid: [5; 32],
                         block_height: 1,
@@ -959,6 +961,7 @@ mod tests {
                 vout: 2,
             },
             variants: vec![signed(1)],
+            beam: EthFinal { signature: vec![] },
             settled: None,
         });
         assert_eq!(

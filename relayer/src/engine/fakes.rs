@@ -1458,6 +1458,7 @@ impl World {
                         claim: placeholder,
                         lock,
                         nonce,
+                        proof,
                         proven_at,
                         tx_hash: [0; 32],
                         settled_at: Some(proofs.block_number),
@@ -1507,6 +1508,7 @@ impl World {
                 claim,
                 lock,
                 nonce,
+                proof,
                 proven_at,
                 tx_hash,
                 settled_at: None,
@@ -1519,6 +1521,7 @@ impl World {
                         claim,
                         lock,
                         nonce,
+                        proof,
                         proven_at,
                         tx_hash,
                         settled_at: Some(proofs.block_number),
@@ -1732,18 +1735,21 @@ impl World {
                 proven_at,
                 lock,
                 nonce,
-                ..
+                proof,
             }) if nonce.is_some() => Step::ToEth(ToEthStep::Delivered {
                 placeholder,
                 claim: placeholder,
                 lock,
                 nonce,
+                proof,
                 proven_at,
                 tx_hash: tx,
                 settled_at: None,
             }),
             Step::ToLtc(ToLtcStep::Unlock {
-                anchor, variants, ..
+                anchor,
+                beam,
+                variants,
             }) if variants
                 .iter()
                 .any(|variant| variant.txid == tx && variant.raw.is_some()) =>
@@ -1752,6 +1758,7 @@ impl World {
                     unlock: tx,
                     anchor,
                     variants,
+                    beam,
                     settled: None,
                 })
             }
@@ -1856,12 +1863,15 @@ impl World {
                 2,
             ),
             Step::ToLtc(ToLtcStep::Unlock {
-                anchor, variants, ..
+                anchor,
+                beam,
+                variants,
             }) if is_variant(&variants) => (
                 Step::ToLtc(ToLtcStep::Delivered {
                     unlock: txid,
                     anchor,
                     variants,
+                    beam,
                     settled: Some(lock),
                 }),
                 1,
@@ -1870,12 +1880,14 @@ impl World {
                 unlock,
                 anchor,
                 variants,
+                beam,
                 settled: None,
             }) if is_variant(&variants) => (
                 Step::ToLtc(ToLtcStep::Delivered {
                     unlock,
                     anchor,
                     variants,
+                    beam,
                     settled: Some(lock),
                 }),
                 1,

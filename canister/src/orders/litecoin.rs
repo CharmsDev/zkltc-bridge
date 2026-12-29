@@ -575,12 +575,15 @@ pub async fn prove_ltc_final(
             credit_treasury_output(host, &tx, 2, &treasury);
         }
         Step::ToLtc(ToLtcStep::Unlock {
-            anchor, variants, ..
+            anchor,
+            beam,
+            variants,
         }) => {
             order.step = Step::ToLtc(ToLtcStep::Delivered {
                 unlock: txid,
                 anchor,
                 variants,
+                beam,
                 settled: Some(done),
             });
             settle_unlock(host, anchor, txid, &tx, &treasury);
@@ -589,12 +592,14 @@ pub async fn prove_ltc_final(
             unlock,
             anchor,
             variants,
+            beam,
             settled: None,
         }) => {
             order.step = Step::ToLtc(ToLtcStep::Delivered {
                 unlock,
                 anchor,
                 variants,
+                beam,
                 settled: Some(done),
             });
             settle_unlock(host, anchor, txid, &tx, &treasury);

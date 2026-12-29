@@ -852,6 +852,7 @@ fn reaches_a_scroll_behind_more_spent_candidates_than_one_tick_looks_up() {
                         vout: 0,
                     },
                     variants: vec![],
+                    beam: crate::bridge::types::EthFinal { signature: vec![] },
                     settled: Some(unlock),
                 }),
             );

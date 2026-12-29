@@ -261,6 +261,8 @@ pub enum ToEthStep {
         lock: LtcFinal,
         /// The claim nonce, kept so a finalized proof can see that a cancel took it.
         nonce: Option<u64>,
+        /// The claim proof, kept so a controller reset can sign a replacement at the same nonce.
+        proof: Option<Vec<u8>>,
         /// The finalized block that proved the placeholder, kept so settlement can require a
         /// later block.
         proven_at: u64,
@@ -305,6 +307,8 @@ pub enum ToLtcStep {
         anchor: LtcOutPoint,
         /// Signed unlock variants, kept so settlement can certify whichever one is final.
         variants: Vec<LtcSigned>,
+        /// The certified beam-out, kept so a controller reset can return the order to Unlock.
+        beam: EthFinal,
         /// `Some` once `finality_litecoin` has certified a signed unlock variant.
         settled: Option<LtcFinal>,
     },
@@ -442,6 +446,7 @@ impl From<OrderV1> for Order {
                     claim,
                     lock: settled_lock(),
                     nonce: None,
+                    proof: None,
                     proven_at: 0,
                     tx_hash: [0; 32],
                     settled_at: Some(spent_at),
@@ -685,6 +690,7 @@ impl From<ToLtcStepV1> for ToLtcStep {
                     vout: 0,
                 },
                 variants: vec![],
+                beam: EthFinal { signature: vec![] },
                 settled: Some(unlock),
             },
         }
@@ -837,6 +843,7 @@ impl From<ToEthStepV2> for ToEthStep {
                 claim,
                 lock: settled_lock(),
                 nonce: None,
+                proof: None,
                 proven_at: 0,
                 tx_hash: [0; 32],
                 settled_at: Some(spent_at),
@@ -1133,6 +1140,7 @@ pub(crate) mod samples {
                 claim: placeholder(),
                 lock: ltc_final(),
                 nonce: None,
+                proof: None,
                 proven_at: 0,
                 tx_hash: [0; 32],
                 settled_at: Some(0),
@@ -1209,6 +1217,7 @@ pub(crate) mod samples {
                     },
                     lock: ltc_final(),
                     nonce: None,
+                    proof: None,
                     proven_at: 0,
                     tx_hash: [0; 32],
                     settled_at: Some(21_000_100),
@@ -1242,6 +1251,7 @@ pub(crate) mod samples {
                         vout: 0,
                     },
                     variants: vec![],
+                    beam: EthFinal { signature: vec![] },
                     settled: Some(ltc_final()),
                 }),
             ),

@@ -583,6 +583,7 @@ fn only_relayers_and_controllers_reach_methods_that_spend_cycles() {
         );
         unauthorized::<Vec<u8>>(&b, sender, "withdraw_treasury", (vec![to_ltc.anchor],));
         unauthorized::<()>(&b, sender, "reset_sign_budget", (to_eth.id,));
+        unauthorized::<()>(&b, sender, "reset_delivery", (to_eth.id,));
         unauthorized::<()>(&b, sender, "reset_recovery_sweeps", (to_eth.id,));
     }
     let spent = balance - b.env.pic.cycle_balance(b.env.bridge);

@@ -221,6 +221,7 @@ pub enum ToEthStep {
         placeholder: EthUtxoRef,
         lock: LtcFinal,
         nonce: Option<u64>,
+        proof: Option<Vec<u8>>,
         proven_at: u64,
         tx_hash: [u8; 32],
         settled_at: Option<u64>,
@@ -247,6 +248,7 @@ pub enum ToLtcStep {
         unlock: [u8; 32],
         anchor: LtcOutPoint,
         variants: Vec<LtcSigned>,
+        beam: EthFinal,
         settled: Option<LtcFinal>,
     },
 }

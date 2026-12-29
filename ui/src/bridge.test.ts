@@ -79,6 +79,7 @@ const steps = {
         placeholder: ethUtxo,
         lock: ltcFinal,
         nonce: [],
+        proof: [],
         proven_at: 0n,
         tx_hash: bytes(32),
         settled_at: [0n],
@@ -90,7 +91,7 @@ const steps = {
   unlock: { ToLtc: { Unlock: { beam: { signature: bytes(64) }, anchor: outpoint, variants: [] } } },
   toLtcDelivered: {
     ToLtc: {
-      Delivered: { unlock: bytes(32), anchor: outpoint, variants: [], settled: [ltcFinal] },
+      Delivered: { unlock: bytes(32), anchor: outpoint, variants: [], beam: { signature: bytes(64) }, settled: [ltcFinal] },
     },
   },
 } satisfies Record<string, Step>;
