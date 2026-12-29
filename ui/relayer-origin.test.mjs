@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const uiRoot = dirname(fileURLToPath(import.meta.url));
@@ -80,4 +80,9 @@ test("postbuild check fails when connect-src omits the origin", async () => {
     encoding: "utf8",
   });
   assertFailed(check);
+});
+
+after(() => {
+  const rebuilt = run(["run", "build"], liveOrigin);
+  assert.equal(rebuilt.status, 0, rebuilt.stdout + rebuilt.stderr);
 });
