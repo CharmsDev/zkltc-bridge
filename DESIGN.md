@@ -346,6 +346,8 @@ The relayer also keeps the unsigned bytes of each Litecoin variant it builds in 
 
 The UI is a static Vite and TypeScript app on the `ui` canister. The `@dfinity/static-site` recipe deploys it to a `dfinity/certified-assets` canister, so the HTTP gateway serves certified responses. The UI calls the `bridge` canister, and sends the relayer each destination it opens a route to. It needs no wallet connection. The LitVM logo and the zkLTC Bridge title in the header are one link to `/`. That load drops any `chain` and `address` query and shows the choose view.
 
+The HTML head names the custom domain in Open Graph and Twitter tags. `og:image` is `https://ltc-eth.charms.dev/og.png`, a 1200×630 PNG in `ui/public/og.png`. The favicon set is the official LitVM icon: `favicon.ico`, `favicon-32.png`, `litvm-icon.svg`, `litvm-icon-light.svg`, and `apple-touch-icon.png`.
+
 The live UI is also at `https://ltc-eth.charms.dev`, a custom domain on canister `qb27r-riaaa-aaaao-qqq6a-cai`. Cloudflare holds three DNS-only records for that hostname:
 
 - CNAME `ltc-eth` to `ltc-eth.charms.dev.icp1.io`
