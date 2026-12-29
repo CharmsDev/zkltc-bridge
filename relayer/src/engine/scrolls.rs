@@ -30,8 +30,11 @@ pub fn candidates(
                     txid: lock.txid,
                     vout: LOCK_SCROLL,
                 },
-                Step::ToLtc(ToLtcStep::Delivered { unlock }) => LtcOutPoint {
-                    txid: unlock.txid,
+                Step::ToLtc(ToLtcStep::Delivered {
+                    settled: Some(done),
+                    ..
+                }) => LtcOutPoint {
+                    txid: done.txid,
                     vout: UNLOCK_REST,
                 },
                 Step::ToEth(
@@ -40,7 +43,11 @@ pub fn candidates(
                     | ToEthStep::Delivered { .. }
                     | ToEthStep::Abandoned { .. },
                 )
-                | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Unlock { .. }) => {
+                | Step::ToLtc(
+                    ToLtcStep::BeamOut { .. }
+                    | ToLtcStep::Unlock { .. }
+                    | ToLtcStep::Delivered { settled: None, .. },
+                ) => {
                     return None;
                 }
             };
@@ -161,10 +168,29 @@ mod tests {
             proof: None,
             nonce: None,
         }));
-        let unlocked = view(Step::ToLtc(ToLtcStep::Delivered { unlock: done(2) }));
+        let unlocked = view(Step::ToLtc(ToLtcStep::Delivered {
+            unlock: [2; 32],
+            anchor: outpoint(9, 2),
+            variants: vec![],
+            beam: EthFinal { signature: vec![] },
+            settled: Some(done(7)),
+        }));
+        let unconfirmed = view(Step::ToLtc(ToLtcStep::Delivered {
+            unlock: [8; 32],
+            anchor: outpoint(9, 2),
+            variants: vec![],
+            beam: EthFinal { signature: vec![] },
+            settled: None,
+        }));
         let delivered = view(Step::ToEth(ToEthStep::Delivered {
             claim: placeholder,
-            spent_at: 0,
+            placeholder,
+            lock: done(1),
+            nonce: None,
+            proof: None,
+            proven_at: 0,
+            tx_hash: [0; 32],
+            settled_at: Some(0),
         }));
         let unlocking = view(Step::ToLtc(ToLtcStep::Unlock {
             anchor: outpoint(9, 2),
@@ -176,6 +202,7 @@ mod tests {
             (2, &unlocked),
             (3, &delivered),
             (4, &unlocking),
+            (6, &unconfirmed),
         ];
         let entry = |n: u8, vout| TreasuryEntry {
             outpoint: outpoint(n, vout),
@@ -190,7 +217,7 @@ mod tests {
         assert_eq!(
             candidates(&orders, &treasury, &BTreeSet::new()),
             vec![
-                outpoint(2, 2),
+                outpoint(7, 2),
                 outpoint(1, 1),
                 outpoint(5, 1),
                 outpoint(3, 1)
@@ -202,7 +229,7 @@ mod tests {
                 &treasury,
                 &BTreeSet::from([outpoint(1, 1), outpoint(5, 1)])
             ),
-            vec![outpoint(2, 2), outpoint(3, 1)]
+            vec![outpoint(7, 2), outpoint(3, 1)]
         );
     }
 

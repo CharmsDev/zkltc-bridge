@@ -234,13 +234,17 @@ impl ToEth {
         signed
     }
 
-    /// Lands the claim, which spends the placeholder, in the next block and proves it.
-    pub fn deliver(&self, b: &mut Bridge, claim_nonce: u64) -> Order {
+    /// Reports the claim included, lands it, and settles delivery at a later finalized block.
+    pub fn deliver(&self, b: &mut Bridge, claim: &SignedEth) -> Order {
+        let hash = eth::tx_hash(&claim.raw);
         let (placeholder, _) = self.claim_spell(b);
+        let _: Order = b
+            .call::<Result<Order, Error>>("report_delivered", (self.id, hash.to_vec()))
+            .expect("the claim reports delivered");
         b.chain.set_head(&placeholder, None);
-        b.chain.set_gas_nonce(claim_nonce + 1);
+        b.chain.set_gas_nonce(claim.nonce + 1);
         b.finalize();
-        self.prove(b, &placeholder).expect("the claim proves")
+        self.prove(b, &placeholder).expect("the claim settles")
     }
 }
 

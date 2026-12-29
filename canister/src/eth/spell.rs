@@ -224,6 +224,13 @@ pub fn placeholder_anchor(gas_wallet: EthAddress, salt: &[u8; 32]) -> [u8; 32] {
     keccak256([[0; 12].as_slice(), &gas_wallet.bytes(), salt].concat()).0
 }
 
+/// The spell inside `transact` calldata, if `call` decodes.
+pub fn call_spell(call: &[u8]) -> Option<EthSpell> {
+    ICharms::transactCall::abi_decode(call)
+        .ok()
+        .map(|decoded| EthSpell(decoded.spell))
+}
+
 /// `transact(spell, salt, proof, signatures)` calldata. Each signature is `r ‖ s ‖ v`.
 pub fn transact_calldata(
     spell: &EthSpell,

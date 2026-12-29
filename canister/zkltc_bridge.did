@@ -321,8 +321,20 @@ type ToEthStep = variant {
   };
   Delivered : record {
     claim : EthUtxoRef;
-    // The finalized block where the placeholder's head is deleted.
-    spent_at : nat64;
+    placeholder : EthUtxoRef;
+    // The certified lock, kept so a reorg that leaves the placeholder live can return to Claim.
+    lock : LtcFinal;
+    // The claim nonce, kept so a finalized proof can see that a cancel took it.
+    nonce : opt nat64;
+    // The claim proof, kept so a controller reset can sign a replacement at the same nonce.
+    proof : opt blob;
+    // The finalized block that proved the placeholder, kept so settlement can require a
+    // later block.
+    proven_at : nat64;
+    // Hash of the signed claim transaction the relayer reported included.
+    tx_hash : blob;
+    // The finalized block where the placeholder's head is deleted. Absent until settlement.
+    settled_at : opt nat64;
   };
   Claim : record {
     lock : LtcFinal;
@@ -353,7 +365,17 @@ type ToLtcStep = variant {
     nonce : opt nat64;
     spend_sig : opt blob;
   };
-  Delivered : record { unlock : LtcFinal };
+  Delivered : record {
+    // The unlock variant the relayer reported included.
+    unlock : blob;
+    anchor : LtcOutPoint;
+    // Signed unlock variants, kept so settlement can certify whichever one is final.
+    variants : vec LtcSigned;
+    // The certified beam-out, kept so a controller reset can return the order to Unlock.
+    beam : EthFinal;
+    // Present once `finality_litecoin` has certified a signed unlock variant.
+    settled : opt LtcFinal;
+  };
   Unlock : record {
     beam : EthFinal;
     anchor : LtcOutPoint;
@@ -406,8 +428,13 @@ service : (InitArgs) -> {
   // Abandons a Recover order once `finality_litecoin` certifies its sweep.
   prove_lock_recovery : (nat64, FinalityProof) -> (Result_1);
   prove_ltc_final : (nat64, FinalityProof) -> (Result_1);
+  // Marks a Claim or Unlock order Delivered once the relayer reports that `tx` has one
+  // confirmation. `tx` is the Ethereum claim hash or the Litecoin unlock txid, 32 bytes.
+  report_delivered : (nat64, blob) -> (Result_1);
   // Lets a Recover order sign a sweep of the deposits that survive now, even when that
   // sweep shares no input with an earlier signed sweep.
+  // Moves an unsettled Delivered order back to Claim or Unlock. Controllers only.
+  reset_delivery : (nat64) -> (Result_6);
   reset_recovery_sweeps : (nat64) -> (Result_6);
   reset_sign_budget : (nat64) -> (Result_6);
   route : (blob) -> (opt RouteView) query;

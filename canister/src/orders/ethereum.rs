@@ -626,7 +626,7 @@ fn eth_outcome(
     proven: &ProvenState,
     gas_wallet: EthAddress,
 ) -> Result<Outcome, Error> {
-    let (chain_id, proxy) = chain();
+    let (_, proxy) = chain();
     let block = proven.block_number;
     let passed = |nonce: &Option<u64>| matches!((nonce, gas_nonce(proven, gas_wallet)), (Some(nonce), Some(at)) if at > *nonce);
     match &order.step {
@@ -706,21 +706,65 @@ fn eth_outcome(
         Step::ToEth(ToEthStep::Claim {
             placeholder,
             proven_at,
+            lock,
             nonce,
-            ..
+            proof,
         }) => {
             let live = proven_head(proven, proxy, &placeholder.tx_id)?.is_some();
             if !live && block > *proven_at {
-                let claim = claim_spell(order, route, *placeholder)?;
                 Ok(Outcome::Advance(Step::ToEth(ToEthStep::Delivered {
-                    claim: EthUtxoRef {
-                        tx_id: claim.tx_id(chain_id, proxy, None),
-                        index: 0,
+                    placeholder: *placeholder,
+                    claim: {
+                        let (chain_id, proxy) = chain();
+                        EthUtxoRef {
+                            tx_id: claim_spell(order, route, *placeholder)?
+                                .tx_id(chain_id, proxy, None),
+                            index: 0,
+                        }
                     },
-                    spent_at: block,
+                    lock: lock.clone(),
+                    nonce: *nonce,
+                    proof: proof.clone(),
+                    proven_at: *proven_at,
+                    tx_hash: [0; 32],
+                    settled_at: Some(block),
                 })))
             } else if live && passed(nonce) {
                 Ok(Outcome::ClearNonce)
+            } else {
+                Ok(Outcome::Unchanged)
+            }
+        }
+        Step::ToEth(ToEthStep::Delivered {
+            placeholder,
+            claim,
+            lock,
+            nonce,
+            proof,
+            proven_at,
+            tx_hash,
+            settled_at: None,
+        }) => {
+            let live = proven_head(proven, proxy, &placeholder.tx_id)?.is_some();
+            if !live && block > *proven_at {
+                Ok(Outcome::Advance(Step::ToEth(ToEthStep::Delivered {
+                    placeholder: *placeholder,
+                    claim: *claim,
+                    lock: lock.clone(),
+                    nonce: *nonce,
+                    proof: proof.clone(),
+                    proven_at: *proven_at,
+                    tx_hash: *tx_hash,
+                    settled_at: Some(block),
+                })))
+            } else if live && passed(nonce) {
+                Ok(Outcome::Advance(Step::ToEth(ToEthStep::Claim {
+                    placeholder: *placeholder,
+                    proven_at: *proven_at,
+                    lock: lock.clone(),
+                    proof: None,
+                    nonce: None,
+                })))
             } else {
                 Ok(Outcome::Unchanged)
             }
@@ -745,12 +789,18 @@ fn eth_outcome(
                 Ok(Outcome::Unchanged)
             }
         }
-        _ => Err(wrong_step(order)),
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: Some(_),
+            ..
+        })
+        | Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. }) => {
+            Ok(Outcome::Unchanged)
+        }
     }
 }
 
-/// Applies what one finalized block proves about the order: the placeholder exists (to Lock), the
-/// placeholder was spent by the claim (to Delivered), or the step's nonce confirmed without its
+/// Applies what one finalized block proves about the order: the placeholder exists (to Lock), a
+/// delivered claim's placeholder is spent (settlement), or the step's nonce confirmed without its
 /// transaction taking effect (the nonce clears and the same calldata signs again at a new one).
 /// A cleared nonce keeps the gas it authorized. A block does not show whether a cancel or the
 /// step's own reverted transaction took the nonce, and the gas wallet paid for either.

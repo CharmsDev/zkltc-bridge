@@ -132,7 +132,7 @@ fn upgrades_mid_flow_keep_every_query_and_both_orders_still_deliver() {
 
     let claim = to_eth.sign_claim(&b);
     assert!(matches!(
-        to_eth.deliver(&mut b, claim.nonce).step,
+        to_eth.deliver(&mut b, &claim).step,
         Step::ToEth(ToEthStep::Delivered { .. })
     ));
     let unlock = to_ltc.unlock(&b, &[60_000_000, 50_000_000]);

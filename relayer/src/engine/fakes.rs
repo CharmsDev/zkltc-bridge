@@ -174,6 +174,8 @@ pub struct World {
     pub hidden_records: BTreeSet<[u8; 32]>,
     /// Orders whose claim spent their placeholder.
     pub claimed: BTreeSet<OrderId>,
+    /// Raw Ethereum transactions the fake node accepted.
+    pub eth_broadcast: BTreeSet<Vec<u8>>,
     /// The gas wallet's account nonce.
     pub eth_nonce: u64,
     pub eth_fees: EthFees,
@@ -318,6 +320,7 @@ impl World {
             missing_receipts: BTreeSet::new(),
             hidden_records: BTreeSet::new(),
             claimed: BTreeSet::new(),
+            eth_broadcast: BTreeSet::new(),
             eth_nonce: 0,
             eth_fees: EthFees {
                 max_fee_per_gas: inputs.eth_max_fee_per_gas,
@@ -808,6 +811,11 @@ impl World {
                 let (id, proofs): (OrderId, EthProofs) = args(arg);
                 self.calls.push(format!("prove_eth {id}"));
                 encode(&self.prove_eth(id, &proofs))
+            }
+            "report_delivered" => {
+                let (id, tx): (OrderId, ByteBuf) = args(arg);
+                self.calls.push(format!("report_delivered {id}"));
+                encode(&self.report_delivered(id, &tx))
             }
             "certify_beam_out" => {
                 let (id, _proofs): (OrderId, Option<CertifyProofs>) = args(arg);
@@ -1440,19 +1448,22 @@ impl World {
                 proven_at,
                 lock,
                 proof,
-                nonce: Some(nonce),
+                nonce,
             }) => {
                 if self.proves(proofs, &slots::head_slots(&placeholder))
                     && self.claimed.contains(&id)
                 {
                     Step::ToEth(ToEthStep::Delivered {
-                        claim: EthUtxoRef {
-                            tx_id: [0xc1; 32],
-                            index: 0,
-                        },
-                        spent_at: proofs.block_number,
+                        placeholder,
+                        claim: placeholder,
+                        lock,
+                        nonce,
+                        proof,
+                        proven_at,
+                        tx_hash: [0; 32],
+                        settled_at: Some(proofs.block_number),
                     })
-                } else if clears(self, nonce) {
+                } else if nonce.is_some_and(|nonce| clears(self, nonce)) {
                     Step::ToEth(ToEthStep::Claim {
                         placeholder,
                         proven_at,
@@ -1488,6 +1499,43 @@ impl World {
             Step::ToEth(ToEthStep::Abandoned { nonce: Some(nonce) }) => {
                 if clears(self, nonce) {
                     Step::ToEth(ToEthStep::Abandoned { nonce: None })
+                } else {
+                    return Err(BridgeError::Waiting("no effect yet".to_string()));
+                }
+            }
+            Step::ToEth(ToEthStep::Delivered {
+                placeholder,
+                claim,
+                lock,
+                nonce,
+                proof,
+                proven_at,
+                tx_hash,
+                settled_at: None,
+            }) => {
+                if self.proves(proofs, &slots::head_slots(&placeholder))
+                    && self.claimed.contains(&id)
+                {
+                    Step::ToEth(ToEthStep::Delivered {
+                        placeholder,
+                        claim,
+                        lock,
+                        nonce,
+                        proof,
+                        proven_at,
+                        tx_hash,
+                        settled_at: Some(proofs.block_number),
+                    })
+                } else if nonce.is_some_and(|nonce| clears(self, nonce))
+                    && !self.claimed.contains(&id)
+                {
+                    Step::ToEth(ToEthStep::Claim {
+                        placeholder,
+                        proven_at,
+                        lock,
+                        proof: None,
+                        nonce: None,
+                    })
                 } else {
                     return Err(BridgeError::Waiting("no effect yet".to_string()));
                 }
@@ -1676,6 +1724,56 @@ impl World {
         Ok(ByteBuf::from(raw))
     }
 
+    fn report_delivered(&mut self, id: OrderId, tx: &[u8]) -> Result<Order, BridgeError> {
+        let tx: [u8; 32] = tx
+            .try_into()
+            .map_err(|_| BridgeError::Rejected("tx must be 32 bytes".to_string()))?;
+        let order = self.order(id)?;
+        let next = match order.step {
+            Step::ToEth(ToEthStep::Claim {
+                placeholder,
+                proven_at,
+                lock,
+                nonce,
+                proof,
+            }) if nonce.is_some() => Step::ToEth(ToEthStep::Delivered {
+                placeholder,
+                claim: placeholder,
+                lock,
+                nonce,
+                proof,
+                proven_at,
+                tx_hash: tx,
+                settled_at: None,
+            }),
+            Step::ToLtc(ToLtcStep::Unlock {
+                anchor,
+                beam,
+                variants,
+            }) if variants
+                .iter()
+                .any(|variant| variant.txid == tx && variant.raw.is_some()) =>
+            {
+                Step::ToLtc(ToLtcStep::Delivered {
+                    unlock: tx,
+                    anchor,
+                    variants,
+                    beam,
+                    settled: None,
+                })
+            }
+            Step::ToEth(ToEthStep::Delivered { .. }) | Step::ToLtc(ToLtcStep::Delivered { .. }) => {
+                return Ok(order);
+            }
+            _ => {
+                return Err(BridgeError::WrongStep("not a delivery step".to_string()));
+            }
+        };
+        self.set_budget(id, budget::SignBudget::default());
+        self.set_step(id, next);
+        self.order(id)
+    }
+
     fn prove_ltc_final(
         &mut self,
         id: OrderId,
@@ -1764,9 +1862,36 @@ impl World {
                 }),
                 2,
             ),
-            Step::ToLtc(ToLtcStep::Unlock { variants, .. }) if is_variant(&variants) => {
-                (Step::ToLtc(ToLtcStep::Delivered { unlock: lock }), 1)
-            }
+            Step::ToLtc(ToLtcStep::Unlock {
+                anchor,
+                beam,
+                variants,
+            }) if is_variant(&variants) => (
+                Step::ToLtc(ToLtcStep::Delivered {
+                    unlock: txid,
+                    anchor,
+                    variants,
+                    beam,
+                    settled: Some(lock),
+                }),
+                1,
+            ),
+            Step::ToLtc(ToLtcStep::Delivered {
+                unlock,
+                anchor,
+                variants,
+                beam,
+                settled: None,
+            }) if is_variant(&variants) => (
+                Step::ToLtc(ToLtcStep::Delivered {
+                    unlock,
+                    anchor,
+                    variants,
+                    beam,
+                    settled: Some(lock),
+                }),
+                1,
+            ),
             _ => {
                 return Err(BridgeError::WrongStep(
                     "not a variant of the step".to_string(),
@@ -2394,7 +2519,16 @@ impl Ethereum for Fake {
                 "insufficient funds".to_string(),
             ));
         }
+        world.eth_broadcast.insert(raw.to_vec());
         Ok(ethereum::Broadcast::Accepted)
+    }
+
+    async fn included(&self, tx_hash: [u8; 32]) -> anyhow::Result<bool> {
+        let world = self.0.borrow();
+        Ok(world.eth_broadcast.iter().any(|raw| {
+            alloy_primitives::keccak256(raw).0 == tx_hash
+                && fake_eth_nonce(raw).is_some_and(|nonce| world.eth_nonce > nonce)
+        }))
     }
 
     async fn fees(&self) -> anyhow::Result<EthFees> {
@@ -2737,6 +2871,13 @@ fn commitment(spell: &[u8]) -> [u8; 32] {
         output: vec![commitment_output(spell)],
     };
     spell_commitment_hash(&tx).expect("a commitment")
+}
+
+/// The nonce in a fake Ethereum transaction `tx {nonce}.{n}`.
+fn fake_eth_nonce(raw: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let rest = text.strip_prefix("tx ")?;
+    rest.split('.').next()?.parse().ok()
 }
 
 fn canister_fees(fees: &EthFees) -> gas::EthFees {

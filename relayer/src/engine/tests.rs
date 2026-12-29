@@ -71,7 +71,9 @@ fn step(fakes: &Fakes, id: OrderId) -> Step {
 fn variants(fakes: &Fakes, id: OrderId) -> Vec<LtcSigned> {
     match step(fakes, id) {
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
-        | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
+        | Step::ToLtc(ToLtcStep::Unlock { variants, .. } | ToLtcStep::Delivered { variants, .. }) => {
+            variants
+        }
         other => panic!("no variants at {other:?}"),
     }
 }
@@ -495,6 +497,11 @@ fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
         calls(&fakes, "eth.broadcast"),
         ["eth.broadcast tx 0.0", "eth.broadcast tx 1.0"]
     );
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Claim { .. })
+    ));
 
     {
         let mut world = fakes.world.borrow_mut();
@@ -505,7 +512,18 @@ fn drives_an_order_to_ethereum_from_placeholder_to_delivered() {
     run(&fakes);
     assert!(matches!(
         step(&fakes, id),
-        Step::ToEth(ToEthStep::Delivered { .. })
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: None,
+            ..
+        })
+    ));
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToEth(ToEthStep::Delivered {
+            settled_at: Some(_),
+            ..
+        })
     ));
 
     let report = run(&fakes);
@@ -595,11 +613,51 @@ fn drives_an_order_to_litecoin_from_beam_out_to_delivered() {
     run(&fakes);
     assert!(matches!(
         step(&fakes, id),
-        Step::ToLtc(ToLtcStep::Delivered { .. })
+        Step::ToLtc(ToLtcStep::Delivered { settled: None, .. })
+    ));
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToLtc(ToLtcStep::Delivered {
+            settled: Some(_),
+            ..
+        })
     ));
     let report = run(&fakes);
     assert_eq!(plan_of(&report, id), None);
     assert!(calls(&fakes, "credit_ltc").is_empty());
+}
+
+#[test]
+fn a_delivered_unlock_rebroadcasts_after_a_reorg_and_signs_no_replacement() {
+    let (world, id) = unlock_order();
+    let fakes = Fakes::new(world);
+    run(&fakes);
+    let unlock = variants(&fakes, id)[0].txid;
+    fakes
+        .world
+        .borrow_mut()
+        .set_seen(&unlock, Seen::Confirmed(LTC_TIP));
+    run(&fakes);
+    assert!(matches!(
+        step(&fakes, id),
+        Step::ToLtc(ToLtcStep::Delivered { settled: None, .. })
+    ));
+    {
+        let mut world = fakes.world.borrow_mut();
+        world.set_seen(&unlock, Seen::Dropped);
+        world.ltc_feerate *= 2;
+        world.now += 600;
+    }
+    let report = run(&fakes);
+    assert_eq!(
+        plan_of(&report, id),
+        Some(Plan::Rebroadcast {
+            txid: unlock,
+            replace: false,
+        })
+    );
+    assert_eq!(calls(&fakes, "sign_unlock").len(), 1);
 }
 
 #[test]
@@ -787,7 +845,16 @@ fn reaches_a_scroll_behind_more_spent_candidates_than_one_tick_looks_up() {
             world.add_order(
                 TO_LTC,
                 &[(deposit, DEPOSIT)],
-                Step::ToLtc(ToLtcStep::Delivered { unlock }),
+                Step::ToLtc(ToLtcStep::Delivered {
+                    unlock: txid,
+                    anchor: LtcOutPoint {
+                        txid: [0; 32],
+                        vout: 0,
+                    },
+                    variants: vec![],
+                    beam: crate::bridge::types::EthFinal { signature: vec![] },
+                    settled: Some(unlock),
+                }),
             );
             LtcOutPoint { txid, vout: 2 }
         })

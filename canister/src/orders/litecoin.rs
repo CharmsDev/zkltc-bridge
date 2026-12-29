@@ -116,7 +116,9 @@ fn deposit_values(order: &Order) -> Result<Vec<(LtcOutPoint, u64)>, Error> {
 fn variants(step: &Step) -> Option<&Vec<LtcSigned>> {
     match step {
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
-        | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => Some(variants),
+        | Step::ToLtc(ToLtcStep::Unlock { variants, .. } | ToLtcStep::Delivered { variants, .. }) => {
+            Some(variants)
+        }
         _ => None,
     }
 }
@@ -411,6 +413,20 @@ fn credit_treasury_output(host: &impl Host, tx: &Transaction, vout: u32, treasur
     );
 }
 
+fn settle_unlock(
+    host: &impl Host,
+    anchor: LtcOutPoint,
+    txid: [u8; 32],
+    tx: &Transaction,
+    treasury: &ScriptBuf,
+) {
+    if let Some(mut utxo) = state::treasury_utxo(&anchor) {
+        utxo.state = UtxoState::Spent(txid);
+        state::put_treasury_utxo(anchor, utxo);
+    }
+    credit_treasury_output(host, tx, 1, treasury);
+}
+
 fn settle_deposits(order: &Order, id: OrderId) {
     for deposit_id in &order.deposits {
         if let Some(mut deposit) = state::deposit(deposit_id) {
@@ -420,9 +436,10 @@ fn settle_deposits(order: &Order, id: OrderId) {
     }
 }
 
-/// Advances the order once `finality_litecoin` certifies one of its signed lock or unlock
-/// variants final: a lock moves to Claim, settles the deposits, and credits its treasury output;
-/// an unlock moves to Delivered, spends the anchor, and credits its treasury output.
+/// Settles a lock or unlock once `finality_litecoin` certifies one of its signed variants final:
+/// a lock moves to Claim, settles the deposits, and credits its treasury output; an unlock that
+/// is still in Unlock, or already Delivered after a 1-conf report, spends the anchor and credits
+/// its treasury output.
 pub async fn prove_ltc_final(
     host: &impl Host,
     id: OrderId,
@@ -557,14 +574,39 @@ pub async fn prove_ltc_final(
             settle_deposits(&order, id);
             credit_treasury_output(host, &tx, 2, &treasury);
         }
-        Step::ToLtc(ToLtcStep::Unlock { anchor, .. }) => {
-            order.step = Step::ToLtc(ToLtcStep::Delivered { unlock: done });
-            if let Some(mut utxo) = state::treasury_utxo(&anchor) {
-                utxo.state = UtxoState::Spent(txid);
-                state::put_treasury_utxo(anchor, utxo);
-            }
-            credit_treasury_output(host, &tx, 1, &treasury);
+        Step::ToLtc(ToLtcStep::Unlock {
+            anchor,
+            beam,
+            variants,
+        }) => {
+            order.step = Step::ToLtc(ToLtcStep::Delivered {
+                unlock: txid,
+                anchor,
+                variants,
+                beam,
+                settled: Some(done),
+            });
+            settle_unlock(host, anchor, txid, &tx, &treasury);
         }
+        Step::ToLtc(ToLtcStep::Delivered {
+            unlock,
+            anchor,
+            variants,
+            beam,
+            settled: None,
+        }) => {
+            order.step = Step::ToLtc(ToLtcStep::Delivered {
+                unlock,
+                anchor,
+                variants,
+                beam,
+                settled: Some(done),
+            });
+            settle_unlock(host, anchor, txid, &tx, &treasury);
+        }
+        Step::ToLtc(ToLtcStep::Delivered {
+            settled: Some(_), ..
+        }) => return Ok(order),
         _ => return Err(wrong_step(&order)),
     }
     order.signs = Default::default();

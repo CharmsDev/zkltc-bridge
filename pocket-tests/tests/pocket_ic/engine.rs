@@ -158,6 +158,8 @@ struct Ethereum {
     holders: Vec<(EthAddress, eth::EthUtxoRef)>,
     /// The calldata of each mined gas wallet transaction, by nonce.
     mined: BTreeMap<u64, Vec<u8>>,
+    /// Hashes of mined gas wallet transactions.
+    mined_hashes: BTreeSet<[u8; 32]>,
     /// The Charms transactions on chain, which the proxy's `Transaction` events record.
     records: BTreeSet<[u8; 32]>,
 }
@@ -192,6 +194,7 @@ impl World {
                 pending: BTreeMap::new(),
                 holders: Vec::new(),
                 mined: BTreeMap::new(),
+                mined_hashes: BTreeSet::new(),
                 records: BTreeSet::new(),
             }),
             spells: RefCell::new(BTreeMap::new()),
@@ -251,13 +254,16 @@ impl World {
             };
             let tx = txs.last().expect("a pending nonce has a transaction");
             let input = tx.tx().input().to_vec();
+            let hash = tx.hash().0;
             let entry = self.ledger_entry(nonce);
             if input == entry.tx.call {
                 self.apply(OrderId::from(entry.tx.order), nonce);
             }
             let mut bridge = self.bridge.borrow_mut();
             bridge.chain.set_gas_nonce(nonce + 1);
-            self.ethereum.borrow_mut().mined.insert(nonce, input);
+            let mut chain = self.ethereum.borrow_mut();
+            chain.mined.insert(nonce, input);
+            chain.mined_hashes.insert(hash);
         }
     }
 
@@ -475,6 +481,11 @@ impl ethereum_port::Ethereum for Eth {
             storage.extend(slots.iter().map(|slot| (*address, *slot)));
         }
         Ok(convert(&state.proofs(block, &accounts, &storage)))
+    }
+
+    async fn included(&self, tx_hash: [u8; 32]) -> anyhow::Result<bool> {
+        let chain = self.0.ethereum.borrow();
+        Ok(chain.mined_hashes.contains(&tx_hash))
     }
 
     async fn broadcast(&self, raw: &[u8]) -> anyhow::Result<ethereum_port::Broadcast> {
@@ -967,12 +978,12 @@ fn the_relayer_releases_zkltc_as_litecoin_from_a_locks_scroll() {
     sim.assert_stored(&address);
 
     let order = sim.world.bridge.borrow().order(1).order;
-    let Step::ToLtc(ToLtcStep::Delivered { unlock }) = order.step else {
+    let Step::ToLtc(ToLtcStep::Delivered { unlock, .. }) = order.step else {
         panic!("{log:#?}");
     };
     let litecoin = sim.world.litecoin.borrow();
     assert_eq!(litecoin.relayed.len(), 2, "a lock and an unlock: {log:#?}");
-    let (tx, _) = &litecoin.txs[&txid(&unlock.txid)];
+    let (tx, _) = &litecoin.txs[&txid(&unlock)];
     let paid: u64 = tx
         .output
         .iter()

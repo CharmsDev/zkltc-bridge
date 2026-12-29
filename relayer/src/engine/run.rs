@@ -1056,6 +1056,23 @@ impl<'a, P: Ports> Run<'a, P> {
                 Err(stop) => self.record(Action::Variants { id: *id }, Err(stop))?,
             }
         }
+        let mut claim_included = BTreeMap::new();
+        for (id, order) in &view.orders {
+            if matches!(order.order.step, Step::ToEth(ToEthStep::Claim { .. })) {
+                match self.included_claim(order).await {
+                    Ok(hash) => {
+                        claim_included.insert(*id, hash);
+                    }
+                    Err(stop) => self.record(
+                        Action::Order {
+                            id: *id,
+                            plan: Plan::Wait(Wait::Delivered),
+                        },
+                        Err(stop),
+                    )?,
+                }
+            }
+        }
         for (id, statuses) in &drive.statuses {
             let variants = live_variants(&view.orders[id].order.step);
             for (variant, status) in variants.iter().zip(statuses) {
@@ -1080,6 +1097,7 @@ impl<'a, P: Ports> Run<'a, P> {
                 variants: &statuses,
                 free_nonce: drive.in_flight < rules::MAX_IN_FLIGHT,
                 claim_failed,
+                claim_included: claim_included.get(id).copied().flatten(),
             };
             let mut order = snapshot.clone();
             let mut placeholder_ready = placeholder_broadcast_ready(&order.order.step, confirmed);
@@ -1121,7 +1139,10 @@ impl<'a, P: Ports> Run<'a, P> {
     /// What the chain shows for each variant of a lock or unlock step, newest first until one
     /// is confirmed or pending, which settles the older ones.
     async fn observe(&self, step: &Step) -> Result<Vec<VariantStatus>, Stop> {
-        let every_input = matches!(step, Step::ToLtc(ToLtcStep::Unlock { .. }));
+        let every_input = matches!(
+            step,
+            Step::ToLtc(ToLtcStep::Unlock { .. } | ToLtcStep::Delivered { .. })
+        );
         let variants = live_variants(step);
         let mut statuses = vec![VariantStatus::Dead; variants.len()];
         for (i, variant) in variants.iter().enumerate().rev() {
@@ -1168,6 +1189,30 @@ impl<'a, P: Ports> Run<'a, P> {
             }
         }
         Ok(VariantStatus::Dropped)
+    }
+
+    /// The hash of a signed claim variant that already has a receipt, if any.
+    async fn included_claim(&self, order: &OrderView) -> Result<Option<[u8; 32]>, Stop> {
+        let Step::ToEth(ToEthStep::Claim {
+            nonce: Some(nonce), ..
+        }) = order.order.step
+        else {
+            return Ok(None);
+        };
+        let entries = self.ports.bridge().gas_ledger(nonce, 1).await?;
+        let Some(entry) = entries.into_iter().find(|entry| entry.nonce == nonce) else {
+            return Ok(None);
+        };
+        for variant in entry.tx.variants.iter().rev() {
+            let Some(raw) = &variant.raw else {
+                continue;
+            };
+            let hash = keccak256(raw).0;
+            if self.ports.ethereum().included(hash).await? {
+                return Ok(Some(hash));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether a claim with the order's stored proof was mined and failed: a confirmed nonce
@@ -1251,6 +1296,10 @@ impl<'a, P: Ports> Run<'a, P> {
             Plan::ProveFinal { txid } => {
                 let proof = self.ports.litecoin().finality_proof(txid).await?;
                 let order = self.ports.bridge().prove_ltc_final(id, proof).await?;
+                Ok(format!("now {}", step_name(&order.step)))
+            }
+            Plan::ReportDelivered { tx } => {
+                let order = self.ports.bridge().report_delivered(id, *tx).await?;
                 Ok(format!("now {}", step_name(&order.step)))
             }
             Plan::Rebroadcast { txid, replace } => {
@@ -1936,6 +1985,17 @@ impl<'a, P: Ports> Run<'a, P> {
                 continue;
             }
             let holder = view.orders.get(&entry.tx.order);
+            if let Some(hash) = holder.and_then(|holder| delivered_claim(&holder.order.step)) {
+                let result = self.rebroadcast_delivered_claim(&entry, hash).await;
+                self.record(
+                    Action::Gas {
+                        nonce: entry.nonce,
+                        plan: GasPlan::Rebroadcast,
+                    },
+                    result,
+                )?;
+                continue;
+            }
             let holds =
                 holder.is_some_and(|holder| step_nonce(&holder.order.step) == Some(entry.nonce));
             let signs = holder.map_or(Err(BudgetWait::Exhausted), |holder| {
@@ -1983,6 +2043,28 @@ impl<'a, P: Ports> Run<'a, P> {
             )?;
         }
         Ok(())
+    }
+
+    /// Rebroadcasts the reported claim bytes and leaves any saved cancel unsent.
+    async fn rebroadcast_delivered_claim(
+        &self,
+        entry: &GasEntry,
+        hash: [u8; 32],
+    ) -> Result<String, Stop> {
+        let raw = entry
+            .tx
+            .variants
+            .iter()
+            .rev()
+            .find_map(|variant| {
+                variant
+                    .raw
+                    .as_ref()
+                    .filter(|raw| keccak256(raw).0 == hash)
+                    .cloned()
+            })
+            .ok_or_else(|| Stop::Idle("the delivered claim has no signed bytes".to_string()))?;
+        self.broadcast_eth(&raw).await
     }
 
     async fn run_gas(&self, entry: &GasEntry, plan: GasPlan) -> Result<String, Stop> {
@@ -2059,10 +2141,32 @@ fn live_variants(step: &Step) -> &[LtcSigned] {
         }
         Step::ToEth(ToEthStep::Lock { variants, .. } | ToEthStep::Recover { variants, .. })
         | Step::ToLtc(ToLtcStep::Unlock { variants, .. }) => variants,
+        Step::ToLtc(ToLtcStep::Delivered {
+            variants,
+            settled: None,
+            ..
+        }) => variants,
         Step::ToEth(
             ToEthStep::Claim { .. } | ToEthStep::Delivered { .. } | ToEthStep::Abandoned { .. },
         )
-        | Step::ToLtc(ToLtcStep::BeamOut { .. } | ToLtcStep::Delivered { .. }) => &[],
+        | Step::ToLtc(
+            ToLtcStep::BeamOut { .. }
+            | ToLtcStep::Delivered {
+                settled: Some(_), ..
+            },
+        ) => &[],
+    }
+}
+
+/// The claim hash a ToEth order reported delivered, while settlement is still open.
+fn delivered_claim(step: &Step) -> Option<[u8; 32]> {
+    match step {
+        Step::ToEth(ToEthStep::Delivered {
+            tx_hash,
+            settled_at: None,
+            ..
+        }) => Some(*tx_hash),
+        _ => None,
     }
 }
 
